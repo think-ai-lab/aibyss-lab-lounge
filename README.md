@@ -682,6 +682,7 @@ aibyss-lab-lounge/
   src/lab_lounge/
     events.py             # Event Envelope ビルダー + スキーマ検証
     bus.py                # Redis Streams publisher (XADD)
+    degradation.py        # 劣化（LLM / TTS / Redis などの失敗の連続）を数え、system.degraded で V2 の /status に知らせる
     pipeline.py           # utterance/llm/tts を順に発行
     graph.py              # LangGraph（simple node ｜ ReAct agent）
     llm.py / stt.py / tts.py    # LLM / STT / TTS アダプタ（複数プロバイダ）

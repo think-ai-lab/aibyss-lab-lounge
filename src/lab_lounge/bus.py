@@ -20,6 +20,8 @@ bus.py — Redis Streams Publisher
     L2_BUS_FAIL_OPEN が真 (既定) なら ERROR ログを残して先へ進み、偽ならターンを例外で止める
   - 諦めた event は再送しない。正史 (C2) と HUD (V2) に穴が開くことは許容する
     (ルカの決定: Redis の障害時は声を止めない)
+  - 失敗した publish は degradation の publish_fail に数える。Redis が止まっている間は帯へ送れないので、
+    戻って最初の publish が通った後に、失った件数を 1 回だけ送る (degradation.py を参照)
 """
 
 import json
@@ -32,6 +34,8 @@ from typing import Any
 import redis
 from redis.backoff import NoBackoff
 from redis.retry import Retry
+
+from . import degradation
 
 logger = logging.getLogger(__name__)
 
@@ -238,6 +242,13 @@ def _summarize_event(event: dict[str, Any]) -> str:
         meta_summary = f" [{', '.join(meta_parts)}]" if meta_parts else ""
         return f"character={char} status={prev}->{status}{meta_summary}"
 
+    if type_ == "system.degraded":
+        # 劣化の帯 (V2 の /status)。count 0 は回復。payload は 4 項目だけなので、そのまま並べる。
+        return (
+            f"kind={payload.get('kind', '?')} count={payload.get('count', '?')} "
+            f"model={payload.get('model') or '-'} status={payload.get('status') or '-'}"
+        )
+
     return "(no summary)"
 
 
@@ -263,7 +274,23 @@ def publish(event: dict) -> str:
         redis.ConnectionError / redis.TimeoutError: 接続できない、または上限の時間内に応答がない
         redis.RedisError: Redis がコマンドを拒んだ (メモリ不足など)
         ValueError: L2_BUS_* の値が数として読めない (preflight --static が起動前に FAIL にする)
+
+    Redis の障害 (上の RedisError と OSError) で失敗した publish は、degradation の publish_fail に数える。
+    成功すれば publish_fail の連続を終える (止まっていた間の件数が、そこで帯へ 1 回送られる)。
+    設定の誤り (ValueError) と、event が JSON にできない誤りは数えない (Redis の障害ではないため)。
     """
+    try:
+        msg_id = _publish_once(event)
+    except (redis.RedisError, OSError):
+        # WHY: event を 1 件失った。声は止めないが、正史と HUD に穴が開いたことを帯で知らせる。
+        degradation.record_failure("publish_fail")
+        raise
+    degradation.record_ok("publish_fail")
+    return msg_id
+
+
+def _publish_once(event: dict) -> str:
+    """publish の中身。XADD を 1 回だけ試す (例外と戻り値は publish と同じ)。"""
     _raise_if_backing_off()
     url = _redis_url()
     stream = _stream_key()
