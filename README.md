@@ -411,7 +411,7 @@ PASS 36 / FAIL 1 / WARN 2 / SKIP 1 / 本応答の tokens in=52310 out=840
 - `url/L2_TTS_VOICEVOX_URL` が WARN: 末尾の `/` は外す（本番は `//audio_query` へ送る）。`50021` の警告は Windows だけで、macOS / Linux では VOICEVOX の既定のまま使える
 - `pipeline` が WARN: 1 ターンの中で本番が握りつぶした警告があった（記憶の検索や bubble の発行など）。ERROR のログがあれば FAIL になる。行には件数だけを出すので、全文は `logs/preflight/` で読む
 - `pipeline` が FAIL で「音声の長さが 0 です」: TTS エンジンが空の音声を返している。本番の合成は例外にならないので、声が出ないまま 1 ターンが終わる
-- `tavily`、`embeddings`、`memory`、`pipeline` の `TimeoutError: <秒>s を超過`: 相手が応答を止めている。timeout のない経路なので、点検の壁時計で打ち切る（Tavily と埋め込みは 30 秒、1 ターンは 420 秒）
+- `tavily`、`embeddings`、`memory`、`pipeline` の `TimeoutError: <秒>s を超過`: 相手が応答を止めている。timeout のない経路なので、点検の壁時計で打ち切る（Tavily は本番の `web_search` と同じ 8 秒、埋め込みは 30 秒、1 ターンは 420 秒）
 - `model/collab-override` が WARN: `L2_ASK_CHARACTER_MODEL_OVERRIDE` があると、キャラの設定によらず協働先は全員 `L2_LLM_PROVIDER` のこのモデルを使う。意図した設定でなければ消す
 - `uv run` の `--no-sync` を外すと、実行前の同期で壊れた環境が黙って直り、版の検査が意味を失う
 - `import/anthropic` が FAIL で版は一致している: Windows のパス長の上限。anthropic は名前の長いファイルを含むので、`LongPathsEnabled` が無効なら venv のパスは約 126 文字以内に収める（anthropic 0.125 以降の目安。今の lock の 0.89 なら約 154 文字）
@@ -531,7 +531,7 @@ uv run --frozen --all-extras python -m lab_lounge.c2_probe timeouts --label past
 - **キャラクター・ルーティング** (`router.py`) — wake hint → 文字列一致 → LLM router（`L2_USE_LLM_ROUTER`）→ default の優先順で担当キャラを決定。
 - **挙手制自発介入 / Dispatcher** (`dispatcher.py`) — `bg-continuous` 上で「呼ばれていないが自分の関心領域に触れた」発話に対しキャラが自発的に挙手し、ルカが承認/却下する。状態機械は IDLE / RESPONDING / HANDRAISING。承認/却下/lapse（既定 300 秒）で解消し、`bubble.update`（raisehand 系）と `dispatcher.*` イベントで HUD に可視化。`L2_USE_HANDRAISE` で on/off。
 - **CharacterStatusManager** (`character_status.py`) — 全キャラの内部状態を 7 値（READY / THINKING / TOOL_CALLING / RAISEHAND / RAISEHAND_PROGRESSING / RAISEHAND_READY / TALKING）で一元管理。変化時に `character.status.update` を発行し、V2 の `/status` dashboard が可視化する。
-- **Agent モード / MCP ツール** (`graph.py`, `mcp_servers/`) — `L2_ENABLE_TOOLS=true` で LangGraph の ReAct エージェントが `ask_character`（他キャラへ質問）/ `web_search`（Tavily）/ `retrieve_memory`（C2 会話メモリ）を呼ぶ。
+- **Agent モード / MCP ツール** (`graph.py`, `mcp_servers/`) — `L2_ENABLE_TOOLS=true` で LangGraph の ReAct エージェントが `ask_character`（他キャラへ質問）/ `web_search`（Tavily）/ `retrieve_memory`（C2 会話メモリ）を呼ぶ。検索は補助なので、`web_search` は 8 秒（`L2_WEB_SEARCH_TIMEOUT_SEC`）で打ち切り、時間切れや API のエラーでは、エラーの本文を渡さずに「検索できませんでした」と返して会話を続ける。
 - **Retriever** (`retriever.py`) — `LocalRetriever`（seed corpus を numpy コサイン類似度で検索）/ `C2Retriever`（C2 の `/retrieve` を HTTP で叩く）/ `CompositeRetriever`（両者を RRF でマージ）。`L2_ENABLE_RAG` / `L2_USE_C2_RETRIEVER` で構成。
 - **フィラー** (`filler.py`) — 「えーっと」等のつなぎ発話を事前生成・キャッシュし、LLM 応答までの沈黙を埋める。VOICEPEAK キャラは emotion 付き。
 - **失敗のときの定型句と劣化の帯** (`filler.py`, `graph.py`, `degradation.py`) — LLM や TTS が失敗しても（課金切れ、429、拒否、出力の打ち切りなど）、API のエラー文や `None` を読み上げず、無音でターンを消さない。代わりにキャラの定型句（`data/filler_phrases/<slug>.txt` の `[degraded]` の節）を話す。定型句は前もって WAV を作っておけば合成せずに鳴る（`scripts/generate_filler_cache.py`）。失敗の連続は `system.degraded` として V2 の `/status` に赤い帯で出す（OBS の吹き出しには出さない）。

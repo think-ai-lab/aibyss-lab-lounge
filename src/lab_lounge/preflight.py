@@ -184,6 +184,8 @@ _NUMERIC_ENV = (
     ("L2_LLM_MAX_RETRIES", int),
     ("L2_AGENT_INVOKE_TIMEOUT_SEC", float),
     ("L2_AGENT_RECURSION_LIMIT", int),
+    # web_search ツールが検索のたびに読む。壊れていると、そのツールの呼び出しが例外になり、Agent の失敗になる。
+    ("L2_WEB_SEARCH_TIMEOUT_SEC", float),
     ("L2_C2_RETRIEVER_TOP_K", int),
     ("L2_C2_RETRIEVER_BUDGET_MS", float),
     ("L2_C2_RECENT_TOP_K", int),
@@ -266,8 +268,10 @@ _TRUNCATED_FINISH = {"length", "max_tokens", "MAX_TOKENS"}
 #      課金の上限を抑える値にする。
 _AGENT_RECURSION_LIMIT = 10
 
-# timeout のない経路の壁時計。Agent の 90 秒 + フォールバックの 80 秒 + TTS を上回る値にする。
-_TAVILY_DEADLINE_SEC = 30
+# timeout のない経路の壁時計。パイプラインは、Agent の 90 秒 + フォールバックの 80 秒 + TTS を上回る値にする。
+# Tavily は、本番の web_search の既定（mcp_servers/web_search.py の DEFAULT_TIMEOUT_SEC、L2_WEB_SEARCH_TIMEOUT_SEC）
+# と同じ 8 秒。点検は TavilySearch を直接呼ぶので、本番が持つ時間切れの外にあり、ここで同じ長さに切る。
+_TAVILY_DEADLINE_SEC = 8
 _EMBED_DEADLINE_SEC = 30
 _PIPELINE_DEADLINE_SEC = 420
 
@@ -1209,7 +1213,7 @@ def _numeric_env_use(name: str, characters: list[Any] | None) -> tuple[bool, boo
         return _raw_llm_routes_enabled(), True
     if name == "L2_LLM_MAX_RETRIES":
         return real_llm or _raw_llm_routes_enabled(), True
-    if name in ("L2_AGENT_INVOKE_TIMEOUT_SEC", "L2_AGENT_RECURSION_LIMIT"):
+    if name in ("L2_AGENT_INVOKE_TIMEOUT_SEC", "L2_AGENT_RECURSION_LIMIT", "L2_WEB_SEARCH_TIMEOUT_SEC"):
         return real_llm and _is_truthy(os.environ.get("L2_ENABLE_TOOLS")), True
     if name in ("L2_C2_RETRIEVER_TOP_K", "L2_C2_RETRIEVER_BUDGET_MS", "L2_C2_RECENT_TOP_K"):
         return _c2_retriever_enabled(), True
@@ -2087,8 +2091,9 @@ def _agent_problems(summary: dict[str, Any], logs: list[str]) -> list[str]:
 def _with_deadline(call: Callable[[], Any], seconds: float) -> Any:
     """call を別スレッドで流し、seconds を超えたら TimeoutError にする。
 
-    WHY: langchain_tavily と VOICEVOX は timeout なしで通信し、埋め込みは SDK の既定で
-         最長 30 分待つ。相手が応答を止めると、残りの行も要約も出ないまま点検が固まる。
+    WHY: 点検が直接呼ぶ langchain_tavily は timeout なしで通信し、埋め込みは SDK の既定で最長 30 分待つ。
+         パイプラインと協働の 1 往復も、各所の時間切れの外に待つ経路がありうる。
+         相手が応答を止めると、残りの行も要約も出ないまま点検が固まる。
          固まった worker は、コマンドラインでは _cli の os._exit で消える。
     """
     ctx = contextvars.copy_context()

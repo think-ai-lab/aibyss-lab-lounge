@@ -2139,6 +2139,7 @@ class TestNumericEnvCoverage:
         ("L2_LLM_MAX_RETRIES", {**_RAW_LLM_OFF, "L2_USE_REAL_LLM": "true"}),
         ("L2_AGENT_INVOKE_TIMEOUT_SEC", {"L2_USE_REAL_LLM": "true", "L2_ENABLE_TOOLS": "true"}),
         ("L2_AGENT_RECURSION_LIMIT", {"L2_USE_REAL_LLM": "true", "L2_ENABLE_TOOLS": "true"}),
+        ("L2_WEB_SEARCH_TIMEOUT_SEC", {"L2_USE_REAL_LLM": "true", "L2_ENABLE_TOOLS": "true"}),  # web_search ツールが読む
         ("L2_C2_RETRIEVER_TOP_K", _C2_ON),
         ("L2_C2_RETRIEVER_BUDGET_MS", _C2_ON),
         ("L2_C2_RECENT_TOP_K", _C2_ON),
@@ -2183,6 +2184,8 @@ class TestNumericEnvCoverage:
         ("L2_AGENT_INVOKE_TIMEOUT_SEC", {"L2_ENABLE_TOOLS": "true"}),  # ダミー LLM
         ("L2_AGENT_RECURSION_LIMIT", {"L2_USE_REAL_LLM": "true"}),  # ツールが無効なら Agent を作らない
         ("L2_AGENT_RECURSION_LIMIT", {"L2_ENABLE_TOOLS": "true"}),  # ダミー LLM
+        ("L2_WEB_SEARCH_TIMEOUT_SEC", {"L2_USE_REAL_LLM": "true"}),  # ツールが無効なら web_search を呼ばない
+        ("L2_WEB_SEARCH_TIMEOUT_SEC", {"L2_ENABLE_TOOLS": "true"}),  # ダミー LLM
         ("L2_C2_RETRIEVER_TOP_K", {**_C2_ON, "L2_USE_C2_RETRIEVER": "false"}),
         ("L2_C2_RETRIEVER_BUDGET_MS", {**_C2_ON, "L2_ENABLE_RAG": "false"}),
         ("L2_C2_RECENT_TOP_K", {**_C2_ON, "L2_USE_C2_RETRIEVER": "1"}),  # graph.py は "true" だけを真と読む
@@ -6715,6 +6718,12 @@ def _stall(release):
 class TestDeadlines:
     """timeout のない経路で相手が応答を止めても、残りの行と要約を出す。"""
 
+    def test_tavily_deadline_is_the_production_default(self):
+        """点検は TavilySearch を直接呼ぶので、本番の web_search が持つ時間切れと同じ長さで切る。"""
+        from lab_lounge.mcp_servers.web_search import DEFAULT_TIMEOUT_SEC
+
+        assert preflight._TAVILY_DEADLINE_SEC == DEFAULT_TIMEOUT_SEC == 8
+
     def test_stalled_tavily_is_one_fail_row(self, isolated, capture, monkeypatch):
         """langchain_tavily は timeout なしで通信する。"""
         pytest.importorskip("langchain_tavily")
@@ -6746,7 +6755,7 @@ class TestDeadlines:
         assert "TimeoutError" in _status(report, "embeddings").detail
 
     def test_stalled_pipeline_is_one_fail_row(self, isolated, capture, monkeypatch):
-        """VOICEVOX は timeout なしで通信する。"""
+        """パイプラインは、各所の時間切れの外にも待つ経路がありうる（TTS のエンジンなど）。全体にも上限を置く。"""
         monkeypatch.setattr(preflight, "_PIPELINE_DEADLINE_SEC", 0.2)
         release = threading.Event()
         report = preflight.Report()
