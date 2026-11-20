@@ -22,15 +22,22 @@ filler.py — フィラー音声管理
 
   - [opener]: 最初の 1 フレーズ（呼びかけへの反応）
   - [continue]: 2 フレーズ目以降（考え中の独り言、つなぎ）— ループ再生
+  - [bridge]: 本応答を待つ間のつなぎ
   - [closer]: 予約（現在未使用）
+  - [handraise]: 挙手のときの短いフレーズ
+  - [degraded]: 失敗のとき（LLM や TTS が答えられなかったとき）に読み上げる定型句（select_degraded_line）
   - ヘッダーなしの行は全て opener 扱い（後方互換）
   - 空行・先頭 # はスキップ
   - タブ区切りで emotion を付加可能（VOICEPEAK 用）
+  - 節の一覧は CATEGORIES の 1 か所。キャッシュの生成や選び方の dict もここから作る
+    （以前、節を足したときに dict の 1 つへ足し忘れ、KeyError で生成が止まった）
 
 【キャッシュ】
   data/filler_cache/{slug}/{category}_{index:02d}.wav に TTS 生成済み WAV を保存。
-  例: opener_00.wav, continue_00.wav, continue_01.wav
+  例: opener_00.wav, continue_00.wav, continue_01.wav, degraded_00.wav
   フレーズが変更されたら --force で再生成が必要。
+  degraded の WAV は失敗のときに合成せずに鳴らすためのもの（LLM も TTS も止まっていても鳴る）。
+  無ければ文面をその場で合成し、それも失敗したら音なしになる（prepare_degraded_audio）。
 
 【環境変数】
   L2_FILLER_ENABLED — フィラー音声の有効化 (デフォルト: true)
@@ -40,10 +47,12 @@ import json
 import logging
 import os
 import random
+import shutil
 import threading
 import wave
 from dataclasses import dataclass, field
 from pathlib import Path
+from uuid import uuid4
 
 from . import degradation
 from .llm import get_llm_timeout_config, read_sdk_reply
@@ -74,10 +83,13 @@ _FILLER_CACHE_DIR = Path(__file__).resolve().parent.parent.parent / "data" / "fi
 # その場で LLM に作らせたフィラーを合成した WAV の置き場所。
 _FILLER_AUDIO_DIR = Path(__file__).resolve().parent.parent.parent / "data" / "audio"
 
-_VALID_SECTIONS = {"opener", "continue", "bridge", "closer", "handraise"}
+# フレーズの節 (= キャッシュのカテゴリ) の一覧。並びはキャッシュを作る順。
 # "handraise" は Phase 0.5-A で追加。挙手 (interjection_candidate) 検知時に
 # L2 側で再生される短いキャラ声フレーズ。bubble.update(handraise) の text にも
 # 同じフレーズ実体が使われる (wav 再生とテキスト表示が同期)。
+# "degraded" は失敗のときの定型句 (select_degraded_line)。
+CATEGORIES: tuple[str, ...] = ("opener", "continue", "bridge", "closer", "handraise", "degraded")
+_VALID_SECTIONS = frozenset(CATEGORIES)
 
 
 def is_filler_enabled() -> bool:
@@ -101,25 +113,31 @@ class FillerPhraseSet:
     closer: list[FillerPhrase] = field(default_factory=list)
     handraise: list[FillerPhrase] = field(default_factory=list)
     # ↑ Phase 0.5-A 追加。挙手機能用の短いフレーズ (wav 兼 SE)。
+    degraded: list[FillerPhrase] = field(default_factory=list)
+    # ↑ 失敗のときの定型句。
+
+    def by_category(self) -> dict[str, list[FillerPhrase]]:
+        """カテゴリ名 (CATEGORIES の順) → フレーズの list。list はこのセットのものそのもの (写しではない)。
+
+        WHY 1 か所で対応づける: "continue" は Python の予約語なので属性は continue_。名前の対応を各所に
+        書くと、節を足したときにどこかで漏れる。
+        """
+        return {
+            "opener": self.opener,
+            "continue": self.continue_,
+            "bridge": self.bridge,
+            "closer": self.closer,
+            "handraise": self.handraise,
+            "degraded": self.degraded,
+        }
 
     @property
     def all_phrases(self) -> list[tuple[str, FillerPhrase]]:
         """(category, phrase) ペアのフラットリスト（キャッシュ生成用）。"""
-        items: list[tuple[str, FillerPhrase]] = []
-        for cat, lst in [("opener", self.opener),
-                         ("continue", self.continue_),
-                         ("bridge", self.bridge),
-                         ("closer", self.closer),
-                         ("handraise", self.handraise)]:
-            for p in lst:
-                items.append((cat, p))
-        return items
+        return [(cat, p) for cat, lst in self.by_category().items() for p in lst]
 
     def __len__(self) -> int:
-        return (
-            len(self.opener) + len(self.continue_) + len(self.bridge)
-            + len(self.closer) + len(self.handraise)
-        )
+        return sum(len(lst) for lst in self.by_category().values())
 
 
 def _parse_emotion(emotion_str: str) -> dict[str, int]:
@@ -143,8 +161,8 @@ def load_filler_phrases(slug: str) -> FillerPhraseSet:
     """
     data/filler_phrases/{slug}.txt からフレーズを読み込む。
 
-    [opener], [continue], [closer] セクションヘッダーで分類。
-    ヘッダーなしの行は全て opener 扱い（後方互換）。
+    [opener], [continue], [bridge], [closer], [handraise], [degraded] セクションヘッダーで分類。
+    ヘッダーなしの行は全て opener 扱い（後方互換）。知らない節は WARNING を出して無視する。
     ファイルが存在しない場合は空の FillerPhraseSet を返す。
     """
     phrases_file = _FILLER_PHRASES_DIR / f"{slug}.txt"
@@ -154,6 +172,7 @@ def load_filler_phrases(slug: str) -> FillerPhraseSet:
 
     lines = phrases_file.read_text(encoding="utf-8").splitlines()
     result = FillerPhraseSet()
+    sections = result.by_category()
     current_section = "opener"  # デフォルト（後方互換）
 
     for line in lines:
@@ -177,26 +196,12 @@ def load_filler_phrases(slug: str) -> FillerPhraseSet:
         if len(parts) > 1 and parts[1].strip():
             emotion = _parse_emotion(parts[1].strip())
 
-        phrase = FillerPhrase(text=text, emotion=emotion)
-
-        if current_section == "opener":
-            result.opener.append(phrase)
-        elif current_section == "continue":
-            result.continue_.append(phrase)
-        elif current_section == "bridge":
-            result.bridge.append(phrase)
-        elif current_section == "closer":
-            result.closer.append(phrase)
-        elif current_section == "handraise":
-            result.handraise.append(phrase)
+        sections[current_section].append(FillerPhrase(text=text, emotion=emotion))
 
     total = len(result)
     logger.debug(
-        "フィラーフレーズ読み込み: %s "
-        "(opener=%d continue=%d bridge=%d closer=%d handraise=%d total=%d)",
-        slug,
-        len(result.opener), len(result.continue_), len(result.bridge),
-        len(result.closer), len(result.handraise), total,
+        "フィラーフレーズ読み込み: %s (%s total=%d)",
+        slug, " ".join(f"{cat}={len(lst)}" for cat, lst in sections.items()), total,
     )
     if not result.continue_:
         logger.warning(
@@ -225,16 +230,14 @@ def get_cached_filler_paths(slug: str) -> dict[str, list[Path]]:
 
     Returns:
         {"opener": [...], "continue": [...], "bridge": [...], "closer": [...],
-         "handraise": [...]}
+         "handraise": [...], "degraded": [...]}  (CATEGORIES の全カテゴリ)
 
-    NOTE: カテゴリリストは ``_VALID_SECTIONS`` と同期させる。フェーズ 2 で
-    handraise セクションが追加されたが、本関数の cat tuple への反映が漏れて
-    いたため、Phase 0.5-A 実走で挙手 wav が認識されない不具合となっていた。
+    NOTE: カテゴリは CATEGORIES から作る。フェーズ 2 で handraise セクションが追加されたとき、
+    本関数のカテゴリの tuple への反映が漏れ、Phase 0.5-A 実走で挙手 wav が認識されない不具合となっていた。
     """
     cache_dir = _FILLER_CACHE_DIR / slug
     result: dict[str, list[Path]] = {}
-    # Phase 0.5-A フェーズ 2 で追加された "handraise" を含む全カテゴリを走査
-    for cat in ("opener", "continue", "bridge", "closer", "handraise"):
+    for cat in CATEGORIES:
         if cache_dir.is_dir():
             result[cat] = sorted(cache_dir.glob(f"{cat}_*.wav"))
         else:
@@ -257,20 +260,17 @@ def ensure_filler_cache(
     from .tts import synthesize
 
     phrase_set = load_filler_phrases(slug)
-    # Phase 0.5-A フェーズ 2 で追加された "handraise" を含む全カテゴリを初期化。
-    # 5 カテゴリのうち 1 つでも欠けると、phrase_set.all_phrases の反復中に
-    # KeyError (counters[cat]) で abort する不具合があった (実走で発見)。
-    _empty: dict[str, list[Path]] = {
-        "opener": [], "continue": [], "bridge": [], "closer": [], "handraise": [],
-    }
+    # 全カテゴリを CATEGORIES から初期化する。
+    # WHY: カテゴリを手で並べていた頃、1 つでも欠けると phrase_set.all_phrases の反復中に
+    # KeyError (counters[cat]) で abort する不具合があった (Phase 0.5-A の handraise、実走で発見)。
     if len(phrase_set) == 0:
         logger.warning("フィラーフレーズが定義されていません: %s", slug)
-        return dict(_empty)
+        return {cat: [] for cat in CATEGORIES}
 
     char = get_character(slug)
     if char is None:
         logger.warning("キャラクターが見つかりません: %s", slug)
-        return dict(_empty)
+        return {cat: [] for cat in CATEGORIES}
 
     cache_dir = _FILLER_CACHE_DIR / slug
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -280,12 +280,8 @@ def ensure_filler_cache(
         for old_file in cache_dir.glob("*.wav"):
             old_file.unlink()
 
-    result_paths: dict[str, list[Path]] = {
-        "opener": [], "continue": [], "bridge": [], "closer": [], "handraise": [],
-    }
-    counters: dict[str, int] = {
-        "opener": 0, "continue": 0, "bridge": 0, "closer": 0, "handraise": 0,
-    }
+    result_paths: dict[str, list[Path]] = {cat: [] for cat in CATEGORIES}
+    counters: dict[str, int] = dict.fromkeys(CATEGORIES, 0)
 
     for cat, entry in phrase_set.all_phrases:
         idx = counters[cat]
@@ -415,15 +411,7 @@ def select_filler_phrase(
     if not paths:
         return None, None, -1
 
-    phrase_set = load_filler_phrases(slug)
-    phrases_by_cat: dict[str, list[FillerPhrase]] = {
-        "opener": phrase_set.opener,
-        "continue": phrase_set.continue_,
-        "bridge": phrase_set.bridge,
-        "closer": phrase_set.closer,
-        "handraise": phrase_set.handraise,
-    }
-    phrases = phrases_by_cat.get(category, [])
+    phrases = load_filler_phrases(slug).by_category().get(category, [])
 
     if len(paths) == 1:
         phrase = phrases[0] if phrases else None
@@ -433,6 +421,138 @@ def select_filler_phrase(
     idx = random.choice(candidates)
     phrase = phrases[idx] if idx < len(phrases) else None
     return paths[idx], phrase, idx
+
+
+# ─── 失敗のときの定型句（[degraded]）─────────────────────────────────
+
+
+@dataclass
+class DegradedLine:
+    """失敗のときに読み上げる定型句 1 つ。
+
+    Attributes:
+        text:    文面。llm.final と tts.done の text にもこれを載せる（字幕用の別の文面は持たない）
+        emotion: VOICEPEAK 用の emotion（無ければ None）。その場で合成するときだけ使う
+        audio:   前もって作った WAV（data/filler_cache/<slug>/degraded_NN.wav）。無ければ None
+    """
+
+    text: str
+    emotion: dict[str, int] | None = None
+    audio: Path | None = None
+
+
+@dataclass
+class DegradedAudio:
+    """再生キューへ渡せる形に用意した定型句の音声。"""
+
+    url: str          # file:// URI（output_dir の中の写し、または合成した音声）
+    duration_ms: int
+    sample_rate: int
+    format: str = "wav"
+
+
+# キャラごとの直前の定型句の番号。同じ文面が続けて流れないようにする。
+# WHY ロックなし: 本応答のスレッドと run_loop の両方から触るが、ずれても「同じ文面が 2 回続く」だけで害がない。
+_last_degraded_index: dict[str, int] = {}
+
+
+def select_degraded_line(slug: str) -> DegradedLine | None:
+    """失敗のときの定型句を 1 つ選ぶ（直前と同じ文面は避ける）。
+
+    Args:
+        slug: キャラクター slug
+
+    Returns:
+        DegradedLine。[degraded] の節が無い（文面の無い）キャラは None（呼び出し元は音なしで続ける）
+
+    WAV はフレーズの番号と同じ番号のキャッシュ（degraded_NN.wav）を使う。フレーズを変えたら
+    ``scripts/generate_filler_cache.py --force`` で作り直す（番号がずれると、別の文面の音が鳴る）。
+    """
+    phrases = load_filler_phrases(slug).degraded
+    if not phrases:
+        return None
+    last = _last_degraded_index.get(slug)
+    candidates = [i for i in range(len(phrases)) if i != last] or [0]
+    idx = random.choice(candidates)
+    _last_degraded_index[slug] = idx
+    wav = _FILLER_CACHE_DIR / slug / f"degraded_{idx:02d}.wav"
+    phrase = phrases[idx]
+    return DegradedLine(text=phrase.text, emotion=phrase.emotion, audio=wav if wav.is_file() else None)
+
+
+def _wav_sample_rate(path: Path) -> int:
+    """WAV のサンプリングレートを返す。読めなければ 0。"""
+    try:
+        with wave.open(str(path), "rb") as wf:
+            return wf.getframerate()
+    except Exception:  # noqa: BLE001 - 記録用の値。読めなくても再生は続ける
+        return 0
+
+
+def prepare_degraded_audio(
+    slug: str,
+    line: DegradedLine,
+    output_dir: str | Path,
+    *,
+    allow_synthesis: bool = True,
+) -> DegradedAudio | None:
+    """定型句の音声を、再生キューへ渡せる形で用意する。
+
+    順番:
+      1. 前もって作った WAV があれば、output_dir へ写して返す（合成しない。LLM も TTS も止まっていても鳴る）
+      2. 無ければ、allow_synthesis のときだけ文面を TTS で合成する（成功すれば tts_error の回復、失敗は tts_error）
+      3. それも無理なら None（音なし。呼び出し元はログと帯だけで続ける）
+
+    WHY 写す: 再生キューの後始末（run_loop の _cleanup_audio）は、再生した WAV を消す。キャッシュの WAV を
+    そのまま渡すと 1 回で消え、次の失敗から鳴らなくなる。
+
+    Args:
+        slug:            キャラクター slug（合成の声を選ぶ）
+        line:            select_degraded_line の戻り値
+        output_dir:      写しや合成の置き場所（本応答の TTS と同じ tts_output_dir）
+        allow_synthesis: False なら合成しない（TTS が失敗した直後に、同じ TTS をもう一度待たないため）
+
+    Returns:
+        DegradedAudio。用意できなければ None。例外は外へ出さない
+    """
+    out_dir = Path(output_dir)
+    if line.audio is not None:
+        try:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            target = out_dir / f"degraded_{slug}_{uuid4().hex[:8]}.wav"
+            shutil.copyfile(line.audio, target)
+            return DegradedAudio(
+                url=target.resolve().as_uri(),
+                duration_ms=get_filler_duration_ms(target),
+                sample_rate=_wav_sample_rate(target),
+            )
+        except OSError as exc:
+            logger.warning("定型句の WAV を写せませんでした: [%s] %s — %s", slug, line.audio, exc)
+    if not allow_synthesis:
+        return None
+    from .characters import get_character
+    from .tts import provider_uses_emotion_json, synthesize
+
+    provider = None
+    try:
+        char = get_character(slug)
+        provider = char.tts_provider
+        if line.emotion and provider_uses_emotion_json(provider):
+            tts_text = json.dumps({"response": line.text, "emotion": line.emotion}, ensure_ascii=False)
+        else:
+            tts_text = line.text
+        out_dir.mkdir(parents=True, exist_ok=True)
+        result = synthesize(tts_text, provider=provider, voice=char.tts_voice, output_dir=str(out_dir))
+    except Exception as exc:  # noqa: BLE001 - 定型句の合成の失敗で、ターンを例外で終わらせない
+        logger.warning("定型句の合成に失敗しました (音なしで続けます): [%s] %s: %s", slug, type(exc).__name__, exc)
+        degradation.record_failure("tts_error", model=provider, status=degradation.http_status_of(exc))
+        return None
+    degradation.record_ok("tts_error")
+    if not result.audio_url:
+        return None
+    return DegradedAudio(
+        url=result.audio_url, duration_ms=result.duration_ms, sample_rate=result.sample_rate, format=result.format,
+    )
 
 
 _FILLER_PROMPTS: dict[str, str] = {

@@ -17,6 +17,10 @@ TTS で合成し、data/filler_cache/ にキャッシュする。
   # ドライラン（生成せず対象を表示）
   uv run python scripts/generate_filler_cache.py --dry-run
 
+【失敗のときの定型句】
+  [degraded] の節（data/filler_phrases/<slug>.txt）も同じく degraded_NN.wav に作る。
+  LLM や TTS が失敗したターンで、合成せずにこの WAV を鳴らす。文面を変えたら --force で作り直す。
+
 【前提】
   uv sync --extra tts
   VOICEPEAK がインストール済み（voicepeak キャラクター用）
@@ -63,6 +67,7 @@ def main() -> None:
 
     from lab_lounge.characters import get_all_characters, get_character
     from lab_lounge.filler import (
+        CATEGORIES,
         ensure_filler_cache,
         get_filler_duration_ms,
         load_filler_phrases,
@@ -87,14 +92,9 @@ def main() -> None:
             continue
 
         print(f"\n{'='*60}")
-        print(
-            f"  [{slug}] opener={len(phrase_set.opener)} "
-            f"continue={len(phrase_set.continue_)} "
-            f"bridge={len(phrase_set.bridge)} "
-            f"closer={len(phrase_set.closer)} "
-            f"handraise={len(phrase_set.handraise)} "
-            f"total={len(phrase_set)}"
-        )
+        # 節の一覧は filler.CATEGORIES の 1 か所 (失敗のときの定型句 degraded も含む)
+        counts = " ".join(f"{cat}={len(lst)}" for cat, lst in phrase_set.by_category().items())
+        print(f"  [{slug}] {counts} total={len(phrase_set)}")
         print(f"{'='*60}")
 
         for cat, phrase in phrase_set.all_phrases:
@@ -107,7 +107,7 @@ def main() -> None:
         # 生成実行
         paths_by_cat = ensure_filler_cache(slug, force=args.force)
 
-        for cat in ("opener", "continue", "bridge", "closer", "handraise"):
+        for cat in CATEGORIES:
             for p in paths_by_cat.get(cat, []):
                 duration = get_filler_duration_ms(p)
                 print(f"  → [{cat:>8}] {p.name}  ({duration} ms)")

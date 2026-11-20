@@ -1549,6 +1549,10 @@ class PipelineGraphState(TypedDict):
     llm_text: str
     llm_meta: dict
     tts_meta: dict
+    # 失敗のとき (Agent も諦めた、話す本文が空) に _generation_node が選んだ定型句。普段は None。
+    # {"kind": 劣化の種類, "text": 文面, "emotion": dict | None, "audio": キャッシュの WAV のパス | None}
+    # _tts_node はこれがあると、本文を合成せずに定型句を鳴らす。
+    degraded: "dict | None"
     events: Annotated[list[dict], operator.add]  # 各ノードで蓄積
 
 
@@ -1904,6 +1908,11 @@ def _generation_node(state: PipelineGraphState) -> dict:
     - retrieve_memory ツール用の contextvars をセットしてから Agent 実行
     - Agent がツールを自律判断 (retrieve_memory / web_search / なし)
     - rag_used / answer_mode は Agent 実行後に事後判定
+
+    失敗のとき (run_graph が諦めた結果を返した、または話す本文が空・JSON の断片など) は、本文の代わりに
+    キャラの定型句 (filler.select_degraded_line) を話す。llm.final には定型句の文面を載せ、
+    answer_mode="degraded" で区別する。本文が空だった種類は empty_response として帯に数える。
+    以前は空の本文をそのまま合成し、ターンが無音になった。
     """
     from .bus import publish_best_effort
     from .pipeline import _publish_bubble
@@ -1914,6 +1923,7 @@ def _generation_node(state: PipelineGraphState) -> dict:
     text = state["text"]
     common = state["common"]
     utt_event_id = state["events"][0]["event_id"]
+    degraded: dict | None = None
 
     if state["use_real_llm"]:
         # Phase 0.5-B-α: LLM 推論開始 → Thinking 反映 (HUD 用)。
@@ -2009,15 +2019,20 @@ def _generation_node(state: PipelineGraphState) -> dict:
             latency_ms=_llm_result.latency_ms,
             finish_reason=_llm_result.finish_reason,
         )
+        degraded = _degraded_line_for(state["character_slug"], _llm_result)
+        if degraded is not None:
+            llm_text = degraded["text"]
     else:
         llm_text = f"ダミー応答: {text}"
         llm_meta = {}
 
+    # 定型句のときだけ answer_mode="degraded" (既存の項目の新しい値)。普段のターンの llm.final は今までどおり。
+    answer_mode = {"answer_mode": "degraded"} if degraded is not None else {}
     # ログ強化 L-2: payload に character を含めて bus ログ + V2 受信側で識別容易に
     llm = build_llm_final(
         text=llm_text, seq=1, links=[utt_event_id],
         character=state["character_slug"],
-        **llm_meta, **common,
+        **llm_meta, **answer_mode, **common,
     )
     # Redis が落ちていても、この後の TTS へ進む (L2_BUS_FAIL_OPEN)。
     publish_best_effort(llm)
@@ -2028,15 +2043,79 @@ def _generation_node(state: PipelineGraphState) -> dict:
     if not state.get("suppress_bubble_answering", False):
         _publish_bubble("answering", state["character_slug"], common, links=[llm["event_id"]])
 
-    return {
+    update: dict[str, Any] = {
         "llm_text": llm_text,
         "llm_meta": llm_meta,
+        "degraded": degraded,
         "events": [llm],
+    }
+    if degraded is not None:
+        update["answer_mode"] = "degraded"
+    return update
+
+
+def _degraded_line_for(character_slug: str, result: LLMResult) -> dict | None:
+    """本文の代わりに定型句を話すべきなら、その定型句 (PipelineGraphState["degraded"] の形) を返す。
+
+    定型句にする場合:
+      - result.degraded がある (run_graph が拒否やフォールバックの失敗で諦めた。帯は記録済み)
+      - 話す本文が読み上げられない (空、None、JSON の断片、list の repr、エラー文)。empty_response として帯に数える
+    それ以外は None (本文をそのまま話す。empty_response の帯は回復する)。
+
+    [degraded] の節が無いキャラは文面が空になり、_tts_node は音なしで続ける (ログと帯だけ)。
+    """
+    kind = result.degraded
+    if kind is None:
+        problem = _unspeakable_reason(_spoken_text(result.text))
+        if problem is None:
+            degradation.record_ok("empty_response")
+            return None
+        kind = "empty_response"
+        logger.warning(
+            "話す本文がありません [character=%s]: %s (finish_reason=%s)。定型句で続けます。",
+            character_slug or "?", problem, result.finish_reason,
+        )
+        degradation.record_failure("empty_response", model=result.model)
+    return _pick_degraded_line(character_slug, kind)
+
+
+def _pick_degraded_line(character_slug: str, kind: str) -> dict:
+    """キャラの定型句を 1 つ選び、PipelineGraphState["degraded"] の形にして返す。
+
+    Returns:
+        {"kind", "text", "emotion", "audio"}。[degraded] の節が無いキャラは text が空 (音なしで続ける)
+    """
+    from .filler import select_degraded_line
+
+    line = select_degraded_line(character_slug) if character_slug else None
+    if line is None:
+        logger.warning(
+            "定型句がありません [character=%s] (data/filler_phrases/<slug>.txt に [degraded] の節を足してください)。"
+            "音なしで続けます。",
+            character_slug or "?",
+        )
+        return {"kind": kind, "text": "", "emotion": None, "audio": None}
+    logger.info("定型句で続けます [character=%s]: kind=%s text=%r", character_slug, kind, line.text)
+    return {
+        "kind": kind,
+        "text": line.text,
+        "emotion": line.emotion,
+        "audio": str(line.audio) if line.audio is not None else None,
     }
 
 
 def _tts_node(state: PipelineGraphState) -> dict:
-    """TTS ノード: OBS 立ち絵切り替え + 音声合成 + tts.done 発行。"""
+    """TTS ノード: OBS 立ち絵切り替え + 音声合成 + tts.done 発行。
+
+    失敗のとき:
+      - _generation_node が定型句を選んでいれば (state["degraded"])、本文を合成せずに定型句を鳴らす
+        (前もって作った WAV。無ければ文面を合成する)
+      - 本文の合成が失敗したら (例外)、tts_error として帯に数え、定型句の WAV を合成せずに鳴らす
+        (同じ TTS をもう一度待たない)。WAV が無ければ音なしで続ける (ログと帯だけ)
+    以前は _tts_node に try が無く、合成の例外がターンを「Pipeline 失敗」で落とした。
+    tts.done の text は、普段は今までどおり LLM の応答の文字列 (構造化の応答は JSON のまま)。
+    定型句を鳴らしたときは定型句の文面、音を用意できなかったときは空 (聞こえなかった文面を載せない)。
+    """
     from .bus import publish_best_effort
     from .events import build_tts_done
     from .tts import _parse_voicepeak_json
@@ -2046,11 +2125,21 @@ def _tts_node(state: PipelineGraphState) -> dict:
     llm_text = state["llm_text"]
     llm_event_id = state["events"][1]["event_id"]
     character_slug = state["character_slug"]
+    degraded = state.get("degraded")
+    spoken_text = llm_text
+    tts_meta: dict[str, Any]
 
     # LLM JSON 応答から response 本文 + pose を抽出
     # on_pose_ready コールバックがあれば遅延適用 (本命応答の再生開始タイミングで切替)
     # なければ従来通り即時切替 (run_once.py 等の互換性)
-    response_text, _, _, pose_value = _parse_voicepeak_json(llm_text)
+    # WHY try: parser は emotion や speed の値が数でない JSON で例外になる。同じ文字列は合成でも落ちるので、
+    #      ここでは本文なしとして続け、下の合成の失敗の道 (定型句) へ流す。
+    parse_error: Exception | None = None
+    try:
+        response_text, _, _, pose_value = _parse_voicepeak_json(llm_text)
+    except Exception as exc:  # noqa: BLE001
+        parse_error = exc
+        response_text, pose_value = "", None
     if state.get("on_pose_ready"):
         state["on_pose_ready"](character_slug, pose_value or "neutral")
     else:
@@ -2093,31 +2182,50 @@ def _tts_node(state: PipelineGraphState) -> dict:
         from .mcp_servers.ask_character import wait_bg_tts_complete
         wait_bg_tts_complete(common.get("session_id", ""))
 
-        from .tts import synthesize as _synthesize
-        _tts_result = _synthesize(
-            llm_text,
-            provider=state["tts_provider"],
-            voice=state["tts_voice"],
-            speaker=state["tts_speaker"],
-            output_dir=state["tts_output_dir"],
-            on_chunk_ready=state["on_tts_chunk_ready"],
-        )
-        tts_meta: dict[str, Any] = dict(
-            audio_url=_tts_result.audio_url,
-            chunk_audio_urls=_tts_result.chunk_audio_urls or None,
-            duration_ms=_tts_result.duration_ms,
-            voice=_tts_result.voice,
-            format=_tts_result.format,
-            sample_rate=_tts_result.sample_rate,
-            speaker=_tts_result.speaker,
-        )
+        if degraded is not None:
+            tts_meta, spoken_text = _speak_degraded_line(state, degraded, allow_synthesis=True)
+        else:
+            try:
+                if parse_error is not None:
+                    raise parse_error
+                from .tts import synthesize as _synthesize
+                _tts_result = _synthesize(
+                    llm_text,
+                    provider=state["tts_provider"],
+                    voice=state["tts_voice"],
+                    speaker=state["tts_speaker"],
+                    output_dir=state["tts_output_dir"],
+                    on_chunk_ready=state["on_tts_chunk_ready"],
+                )
+            except Exception as exc:  # noqa: BLE001 - 合成の失敗でターンを落とさず、定型句で続ける
+                logger.error(
+                    "TTS 合成失敗 [character=%s provider=%s]: %s: %s。定型句で続けます。",
+                    character_slug or "?", state["tts_provider"], type(exc).__name__, exc,
+                )
+                degradation.record_failure(
+                    "tts_error", model=state["tts_provider"], status=degradation.http_status_of(exc),
+                )
+                tts_meta, spoken_text = _speak_degraded_line(
+                    state, _pick_degraded_line(character_slug, "tts_error"), allow_synthesis=False,
+                )
+            else:
+                degradation.record_ok("tts_error")
+                tts_meta = dict(
+                    audio_url=_tts_result.audio_url,
+                    chunk_audio_urls=_tts_result.chunk_audio_urls or None,
+                    duration_ms=_tts_result.duration_ms,
+                    voice=_tts_result.voice,
+                    format=_tts_result.format,
+                    sample_rate=_tts_result.sample_rate,
+                    speaker=_tts_result.speaker,
+                )
     else:
         tts_meta = dict(speaker=state["tts_speaker"])
 
     # ログ強化 L-2: payload に character を含めて bus ログ + V2 受信側で識別容易に。
     # speaker (= voicepeak narrator) は既存フィールド、character (= aibyss slug) は新規。
     tts = build_tts_done(
-        text=llm_text, seq=2, links=[llm_event_id],
+        text=spoken_text, seq=2, links=[llm_event_id],
         character=character_slug,
         **tts_meta, **common,
     )
@@ -2131,6 +2239,51 @@ def _tts_node(state: PipelineGraphState) -> dict:
         "tts_meta": tts_meta,
         "events": [tts],
     }
+
+
+def _speak_degraded_line(state: PipelineGraphState, degraded: dict, *, allow_synthesis: bool) -> tuple[dict, str]:
+    """定型句の音声を用意して再生キューへ渡し、(tts.done の tts_meta, 読み上げた文面) を返す。
+
+    音声は filler.prepare_degraded_audio が用意する (前もって作った WAV の写し。無ければ allow_synthesis の
+    ときだけ合成)。用意できなければ音なしで、文面は空を返す (tts.done に、聞こえなかった文面を載せない)。
+
+    Args:
+        degraded:        PipelineGraphState["degraded"] の形の dict
+        allow_synthesis: WAV が無いときに合成してよいか (本文の合成が失敗した直後は False)
+    """
+    from pathlib import Path
+
+    from .filler import DegradedLine, prepare_degraded_audio
+
+    slug = state["character_slug"]
+    silent: dict[str, Any] = dict(audio_url="", duration_ms=0, speaker=state["tts_speaker"])
+    text = degraded.get("text") or ""
+    if not text:
+        return silent, ""
+    line = DegradedLine(
+        text=text,
+        emotion=degraded.get("emotion"),
+        audio=Path(degraded["audio"]) if degraded.get("audio") else None,
+    )
+    audio = prepare_degraded_audio(slug, line, state["tts_output_dir"], allow_synthesis=allow_synthesis)
+    if audio is None:
+        logger.warning(
+            "定型句の音声を用意できませんでした [character=%s kind=%s]。音なしで続けます。",
+            slug or "?", degraded.get("kind"),
+        )
+        return silent, ""
+    on_chunk = state.get("on_tts_chunk_ready")
+    if on_chunk is not None:
+        # 本応答の合成と同じ口 (run_loop の _on_tts_chunk) へ 1 チャンクとして渡す。フィラーを止めてから再生される。
+        on_chunk(audio.url, text, True, slug)
+    return dict(
+        audio_url=audio.url,
+        duration_ms=audio.duration_ms,
+        voice=state["tts_voice"],
+        format=audio.format,
+        sample_rate=audio.sample_rate,
+        speaker=state["tts_speaker"],
+    ), text
 
 
 # ─── パイプライングラフ構築 ──────────────────────────────────────

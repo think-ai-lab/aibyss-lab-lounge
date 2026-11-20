@@ -151,7 +151,7 @@ def test_anthropic_partial_text_with_max_tokens_is_a_success(fake_llm, caplog):
     assert results["filler"] == "None\n\n**理由**: 発話が問題提起の段階で、具"
     for which in _LOGGERS:
         assert not any("stop_reason=" in line for line in _warnings_of(caplog, which)), which
-    assert degradation.snapshot() == {}, "成功を失敗として数えている"
+    assert not {"router_none", "filler_none"} & set(degradation.snapshot()), "成功を失敗として数えている"
 
 
 def test_anthropic_refusal_logs_stop_reason(fake_llm, caplog):

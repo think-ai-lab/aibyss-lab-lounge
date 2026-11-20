@@ -716,3 +716,203 @@ class TestLoadMcpToolsDisableTools:
         names_none = {getattr(t, "name", "") for t in tools_none}
         names_default = {getattr(t, "name", "") for t in tools_default}
         assert names_none == names_default
+
+
+# ─── 失敗のときの定型句 (_generation_node / _tts_node) ─────────────────
+
+
+def _write_wav(path, *, seconds: float = 0.3, rate: int = 24000) -> None:
+    import wave
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(rate)
+        wf.writeframes(b"\x00\x00" * int(rate * seconds))
+
+
+class TestDegradedTurn:
+    """LLM や TTS が失敗したターンで、本文の代わりに定型句を話す (無音でターンを消さない)。
+
+    定型句は data/filler_phrases/<slug>.txt の [degraded] の節。WAV はテストの中の置き場所に作る。
+    """
+
+    @pytest.fixture()
+    def published(self):
+        events = []
+
+        def record(event):
+            events.append(event)
+            return "1-0"
+
+        with patch("lab_lounge.pipeline.publish", side_effect=record), patch("lab_lounge.bus.publish", side_effect=record):
+            yield events
+
+    @pytest.fixture()
+    def cache_dir(self, tmp_path, monkeypatch):
+        """mimi の定型句 3 つの WAV を置いたキャッシュ。"""
+        monkeypatch.setattr("lab_lounge.filler._FILLER_CACHE_DIR", tmp_path / "cache")
+        for idx in range(3):
+            _write_wav(tmp_path / "cache" / "mimi" / f"degraded_{idx:02d}.wav")
+        return tmp_path / "cache"
+
+    @staticmethod
+    def _state(tmp_path, **overrides):
+        from lab_lounge.graph import PipelineGraphState
+
+        state = PipelineGraphState(
+            text="テスト入力",
+            common=dict(stream_id="s1", session_id="ss1", trace_id="t1"),
+            speaker_hint="mimi", utterance_meta=None,
+            use_real_llm=True, llm_provider="openai", llm_model="gpt-5.5",
+            enable_rag=False, rag_top_k=3, kb_path="./data/index",
+            use_real_tts=False, tts_provider="irodori_vd", tts_voice="mimi", tts_speaker="mimi",
+            tts_output_dir=str(tmp_path / "audio"),
+            system_prompt=None, stream_context=None,
+            on_tts_chunk_ready=None, on_pose_ready=lambda *_: None,
+            suppress_bubble_answering=False, disable_tools=None, status_manager=None,
+            character_slug="mimi", rag_context=None, rag_used=False, retrieved_doc_ids=[],
+            retrieval_latency_ms=0, answer_mode="fallback", llm_text="", llm_meta={}, tts_meta={},
+            degraded=None,
+            events=[{"event_id": "11111111-2222-4333-8444-555555555555", "type": "utterance.final"}],
+        )
+        state.update(overrides)
+        return state
+
+    @staticmethod
+    def _mimi_lines():
+        from lab_lounge.filler import load_filler_phrases
+
+        return [p.text for p in load_filler_phrases("mimi").degraded]
+
+    def _generate(self, tmp_path, result: LLMResult):
+        from lab_lounge.graph import _generation_node
+
+        with patch("lab_lounge.graph.run_graph", return_value=result):
+            return _generation_node(self._state(tmp_path))
+
+    def test_given_up_result_becomes_a_degraded_line(self, tmp_path, cache_dir, published):
+        """run_graph が諦めた結果 (degraded あり) は、定型句の文面で llm.final を出す (answer_mode=degraded)。"""
+        given_up = LLMResult("", "gpt-5.5", 0, 0, 10, "error", degraded="agent_fallback")
+
+        update = self._generate(tmp_path, given_up)
+
+        assert update["llm_text"] in self._mimi_lines()
+        assert update["degraded"]["kind"] == "agent_fallback"
+        assert update["degraded"]["audio"].endswith(".wav")
+        (llm_final,) = [e for e in published if e["type"] == "llm.final"]
+        assert llm_final["payload"]["text"] == update["llm_text"]
+        assert llm_final["payload"]["answer_mode"] == "degraded"
+        assert update["answer_mode"] == "degraded"
+
+    @pytest.mark.parametrize("text", ["", '{"response": "", "pose": "neutral"}', '{"response": "切れた', "None"])
+    def test_unspeakable_text_becomes_a_degraded_line(self, tmp_path, cache_dir, published, text):
+        """話す本文が読み上げられない (空、空の response、JSON の断片、None) ときも定型句にし、empty_response に数える。"""
+        from lab_lounge import degradation
+
+        update = self._generate(tmp_path, LLMResult(text, "gpt-5.5", 1, 1, 10, "stop"))
+
+        assert update["llm_text"] in self._mimi_lines()
+        assert update["degraded"]["kind"] == "empty_response"
+        assert degradation.snapshot()["empty_response"]["model"] == "gpt-5.5"
+
+    def test_normal_text_is_unchanged(self, tmp_path, cache_dir, published):
+        """普段のターンの llm.final は今までどおり (answer_mode は既定の値、本文はそのまま)。"""
+        text = '{"response": "ごきげんよう", "speed": 100, "pose": "neutral"}'
+
+        update = self._generate(tmp_path, LLMResult(text, "gpt-5.5", 1, 1, 10, "stop"))
+
+        assert update["llm_text"] == text
+        assert update["degraded"] is None
+        assert "answer_mode" not in update
+        (llm_final,) = [e for e in published if e["type"] == "llm.final"]
+        assert llm_final["payload"]["answer_mode"] == "fallback"
+
+    def test_character_without_lines_continues_silently(self, tmp_path, published):
+        """[degraded] の節が無いキャラは、文面が空のまま続ける (音なし。ログと帯だけ)。"""
+        from lab_lounge.graph import _generation_node
+
+        state = self._state(tmp_path, character_slug="aruka", speaker_hint="aruka")
+        with patch("lab_lounge.graph.run_graph", return_value=LLMResult("", "m", 0, 0, 1, "error", degraded="agent_fallback")):
+            update = _generation_node(state)
+
+        assert update["llm_text"] == ""
+        assert update["degraded"] == {"kind": "agent_fallback", "text": "", "emotion": None, "audio": None}
+
+    def _tts(self, tmp_path, **overrides):
+        from lab_lounge.graph import _tts_node
+
+        state = self._state(tmp_path, use_real_tts=True, **overrides)
+        state["events"] = state["events"] + [{"event_id": "22222222-2222-4333-8444-555555555555", "type": "llm.final"}]
+        return _tts_node(state)
+
+    def test_degraded_line_is_played_from_the_cache_without_synthesis(self, tmp_path, cache_dir, published):
+        """定型句は合成せずに、キャッシュの WAV の写しを再生キューへ渡す。tts.done の text は定型句の文面。"""
+        line = self._mimi_lines()[1]
+        degraded = {"kind": "agent_fallback", "text": line, "emotion": {"happy": 40},
+                    "audio": str(cache_dir / "mimi" / "degraded_01.wav")}
+        chunks = []
+
+        with patch("lab_lounge.tts.synthesize") as synthesize:
+            update = self._tts(
+                tmp_path, llm_text=line, degraded=degraded,
+                on_tts_chunk_ready=lambda url, text, is_last, character: chunks.append((url, text, is_last, character)),
+            )
+
+        synthesize.assert_not_called()
+        ((url, text, is_last, character),) = chunks
+        assert (text, is_last, character) == (line, True, "mimi")
+        assert "degraded_mimi_" in url and str(cache_dir) not in url
+        assert update["events"][0]["payload"]["text"] == line
+        assert update["tts_meta"]["audio_url"] == url
+
+    def test_synthesis_failure_plays_the_cached_line(self, tmp_path, cache_dir, published, caplog):
+        """本文の合成が失敗したら、tts_error に数え、定型句の WAV を合成せずに鳴らす (ターンを落とさない)。"""
+        from lab_lounge import degradation
+
+        chunks = []
+        with patch("lab_lounge.tts.synthesize", side_effect=RuntimeError("TTS が止まっている")) as synthesize:
+            update = self._tts(
+                tmp_path, llm_text='{"response": "ごきげんよう", "pose": "neutral"}',
+                on_tts_chunk_ready=lambda *args: chunks.append(args),
+            )
+
+        assert synthesize.call_count == 1  # 本文の 1 回だけ。定型句は合成しない
+        assert len(chunks) == 1 and chunks[0][1] in self._mimi_lines()
+        assert update["events"][0]["payload"]["text"] == chunks[0][1]
+        assert degradation.snapshot()["tts_error"]["model"] == "irodori_vd"
+        assert any(r.getMessage().startswith("TTS 合成失敗 [character=mimi") for r in caplog.records)
+
+    def test_synthesis_failure_without_wav_is_silent(self, tmp_path, published, monkeypatch):
+        """WAV も無ければ音なしで続ける (tts.done は空の文面と空の audio_url)。"""
+        monkeypatch.setattr("lab_lounge.filler._FILLER_CACHE_DIR", tmp_path / "empty-cache")
+        chunks = []
+        with patch("lab_lounge.tts.synthesize", side_effect=RuntimeError("TTS が止まっている")):
+            update = self._tts(tmp_path, llm_text="こんにちは", on_tts_chunk_ready=lambda *args: chunks.append(args))
+
+        assert chunks == []
+        payload = update["events"][0]["payload"]
+        assert (payload["text"], payload["audio_url"], payload["duration_ms"]) == ("", "", 0)
+
+    def test_broken_json_is_treated_as_a_synthesis_failure(self, tmp_path, cache_dir, published):
+        """speed が数でない JSON は parser が例外になる。合成の失敗と同じく定型句へ (ターンを落とさない)。"""
+        from lab_lounge import degradation
+
+        with patch("lab_lounge.tts.synthesize") as synthesize:
+            update = self._tts(tmp_path, llm_text='{"response": "こんにちは", "speed": "fast"}')
+
+        synthesize.assert_not_called()
+        assert update["events"][0]["payload"]["text"] in self._mimi_lines()
+        assert "tts_error" in degradation.snapshot()
+
+    def test_successful_synthesis_recovers_tts_error(self, tmp_path, published):
+        from lab_lounge import degradation
+
+        degradation.record_failure("tts_error", model="irodori_vd")
+        result = MagicMock(audio_url="file:///T:/a.wav", chunk_audio_urls=[], duration_ms=100, voice="v",
+                           format="wav", sample_rate=24000, speaker="mimi")
+        with patch("lab_lounge.tts.synthesize", return_value=result):
+            self._tts(tmp_path, llm_text="こんにちは")
+
+        assert "tts_error" not in degradation.snapshot()

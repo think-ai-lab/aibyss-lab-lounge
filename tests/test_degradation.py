@@ -74,7 +74,7 @@ class TestFirstFailureAndRecovery:
         degradation.record_ok("tts_error")
 
         assert sent == [_payload("tts_error", 1, "irodori"), _payload("tts_error", 0)]
-        assert degradation.snapshot() == {}
+        assert "tts_error" not in degradation.snapshot()
 
     def test_ok_without_failure_sends_nothing(self, sent):
         degradation.record_ok("tts_error")
@@ -157,7 +157,7 @@ class TestNoisyKinds:
         degradation.record_failure(kind, model="gpt-5.4-mini")
 
         assert sent == []
-        assert degradation.snapshot() == {kind: {"count": 1, "model": "gpt-5.4-mini", "status": None, "sent": False}}
+        assert degradation.snapshot()[kind] == {"count": 1, "model": "gpt-5.4-mini", "status": None, "sent": False}
 
     def test_second_failure_is_sent(self, clock, sent, kind):
         degradation.record_failure(kind, model="gpt-5.4-mini")
@@ -171,7 +171,7 @@ class TestNoisyKinds:
         degradation.record_ok(kind)
 
         assert sent == []
-        assert degradation.snapshot() == {}
+        assert kind not in degradation.snapshot()
 
 
 # ─── tick ─────────────────────────────────────────────────────────
@@ -240,7 +240,7 @@ class TestPublishFail:
         degradation.record_ok("publish_fail")
 
         assert sent == [_payload("publish_fail", 3)]
-        assert degradation.snapshot() == {}
+        assert "publish_fail" not in degradation.snapshot()
 
     def test_counting_start_is_logged_once(self, clock, sent, caplog):
         """Redis が止まっている間は帯が出ないので、L2 のログに 1 回だけ残す。"""
@@ -263,7 +263,8 @@ class TestOwnPublishIsNotCounted:
         degradation.configure(publisher)
         degradation.record_failure("tts_error")
 
-        assert set(degradation.snapshot()) == {"tts_error"}
+        assert "tts_error" in degradation.snapshot()
+        assert "publish_fail" not in degradation.snapshot()
 
     def test_success_inside_own_publish_does_not_flush_publish_fail(self, clock):
         """自分の publish の成功で publish_fail の回数を送ると、送信の中で送信が入れ子になる。次の本流の publish に任せる。"""
@@ -304,7 +305,7 @@ class TestValues:
         degradation.record_ok("router_nnone")
 
         assert sent == []
-        assert degradation.snapshot() == {}
+        assert "router_nnone" not in degradation.snapshot()
         assert any(r.levelno == logging.ERROR and "router_nnone" in r.getMessage() for r in caplog.records)
 
     def test_model_and_status_are_cleaned_before_sending(self, clock, sent):
@@ -502,14 +503,14 @@ class TestBusCountsPublishFail:
         with pytest.raises(TypeError):
             bus_mod.publish({**SAMPLE_EVENT, "payload": {"text": object()}})
 
-        assert degradation.snapshot() == {}
+        assert "publish_fail" not in degradation.snapshot()
 
     def test_config_errors_are_not_counted(self, redis_client, monkeypatch):
         monkeypatch.setenv("L2_BUS_SOCKET_TIMEOUT_SEC", "abc")
         with pytest.raises(ValueError):
             bus_mod.publish(SAMPLE_EVENT)
 
-        assert degradation.snapshot() == {}
+        assert "publish_fail" not in degradation.snapshot()
 
     def test_own_publish_through_bus_is_not_counted(self, redis_client, clock):
         """帯を Redis へ送る publish の失敗は publish_fail に数えない（数えると、送るたびに数えて送る輪になる）。"""
@@ -518,7 +519,8 @@ class TestBusCountsPublishFail:
 
         degradation.record_failure("agent_fallback", model="gpt-5.5")
 
-        assert set(degradation.snapshot()) == {"agent_fallback"}
+        assert "agent_fallback" in degradation.snapshot()
+        assert "publish_fail" not in degradation.snapshot()
 
     def test_degraded_event_reaches_redis_in_the_schema(self, redis_client, clock):
         degradation.configure(_through_bus)

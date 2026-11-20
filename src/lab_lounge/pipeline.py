@@ -392,6 +392,8 @@ def _run_pipeline_graph(
         "llm_text": "",
         "llm_meta": {},
         "tts_meta": {},
+        # 失敗のときの定型句 (graph._generation_node が選ぶ。普段は None のまま)
+        "degraded": None,
         "events": [],
     }
 

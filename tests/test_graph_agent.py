@@ -761,7 +761,7 @@ class TestRunAgentChecksTheReply:
             _run_agent(_agent_returning(_ai([], stop="refusal")), "テスト", "model-x")
 
         fallback.assert_not_called()
-        assert degradation.snapshot() == {}, "協働先の失敗を本応答の帯に数えている (ask_character が collab_error で数える)"
+        assert "refusal" not in degradation.snapshot(), "協働先の失敗を本応答の帯に数えている (ask_character が collab_error で数える)"
 
 
 class TestFallbackFailure:
@@ -790,7 +790,7 @@ class TestFallbackFailure:
                 pytest.raises(RuntimeError, match="フォールバックも壊れた"):
             _run_agent(agent, "テスト", "model-x")
 
-        assert degradation.snapshot() == {}
+        assert "agent_fallback" not in degradation.snapshot()
 
     def test_refused_fallback_gives_up_as_refusal(self):
         """フォールバックの応答が拒否 (本文なし、SAFETY など) なら、拒否として諦める。"""
@@ -806,7 +806,7 @@ class TestFallbackFailure:
             result = _run_agent(agent, "テスト", "model-x", main_turn=True)
 
         assert (result.text, result.degraded) == ("", "refusal")
-        assert set(degradation.snapshot()) == {"agent_fallback", "refusal"}
+        assert {"agent_fallback", "refusal"} <= set(degradation.snapshot())
 
     def test_main_turn_success_recovers_the_band(self):
         from lab_lounge import degradation
