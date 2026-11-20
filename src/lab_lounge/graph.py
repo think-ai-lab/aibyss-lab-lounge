@@ -223,7 +223,7 @@ def _load_mcp_tools(
 
                 @lc_tool
                 def ask_character_tool(character_slug: str, question: str) -> str:
-                    """他のAITuberキャラクターに質問する。自分の専門外の質問や、別の視点が欲しい場合に使用する。character_slug は相手の識別子 (mimi/chisame/sakura/ruka/octamaid)。自分自身には質問しないこと。1 応答で最大 2 回まで。"""
+                    """他のAITuberキャラクターに質問する。自分の専門外の質問や、別の視点が欲しい場合に使用する。character_slug は相手の識別子 (mimi/chisame/sakura/octamaid)。自分自身には質問しないこと。1 応答で最大 2 回まで。"""
                     return ask_character(character_slug, question)
 
                 tools.append(ask_character_tool)

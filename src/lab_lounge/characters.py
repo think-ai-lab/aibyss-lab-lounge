@@ -11,7 +11,8 @@ characters.py — AITuber キャラクターレジストリ
   chisame  — 波心ちさめ (情報・知識担当)
   sakura   — 八重笠さくら (感情・道徳担当)
   octamaid — オクタメイド (補助員ボット)
-  ruka     — 坂東ルカ (メインパーソナリティ / ホスト)
+  ruka     — 坂東ルカ (配信者本人のキャラ。声はまだ無く、声で話す経路も無い = speaks=False)
+  aruka    — アルカ (AI ホスト。進行・整理役)
 
 【設計判断】
   環境変数は L2_DEFAULT_SPEAKER (デフォルトキャラクター slug) のみ。
@@ -57,6 +58,11 @@ class CharacterConfig:
     # 実ファイルがあれば常にそちらが優先される (このフォールバックは構造を保ったまま
     # 起動可能にするためのもの。詳細は CHARACTERS.md)。
     sample_fallback: str = "sample_logic.md"
+    # このキャラが声で話す経路を持つか。False のキャラは、協働の相手 (ask_character)、
+    # preflight の既定の点検、定型句の WAV づくり (scripts/generate_filler_cache.py の既定) から外す。
+    # WHY: 声の設定 (tts_provider / tts_voice) は必須の項目なので、「声がまだ無い」ことを値では表せない。
+    #      話す経路をこの 1 か所で閉じ、無い声で合成を試みて失敗する道を作らない。
+    speaks: bool = True
 
 
 # ─── キャラクター定義 ────────────────────────────────────────────────
@@ -139,12 +145,19 @@ CHARACTER_REGISTRY: dict[str, CharacterConfig] = {
         display_name="坂東ルカ",
         nickname="ルカ",
         wake_word=None,
-        tts_provider="voicepeak",
-        tts_voice="Frimomen",  # 暫定
+        # TTS: ほかのキャラと同じ irodori VoiceDesign にそろえる。ただし声はまだ無い
+        #   (reference_voices/voices.json に ruka の項目が無い)。ruka は配信者本人のキャラで、
+        #   呼びかけと挙手の振り分けからは router で外している。協働の相手からも speaks=False で外す。
+        #   機械的に話す必要が出たら、ルカ本人の声をサンプルに irodori で声を作り、voices.json に
+        #   ruka を足してから speaks を True にする。以前の暫定の声 (VOICEPEAK の Frimomen) は
+        #   破棄した (収録録画では、ルカの代わりにアルカが出演するため)。
+        tts_provider="irodori_vd",
+        tts_voice="ruka",
         system_prompt_file="system_ruka.txt",
         sample_fallback="sample_empath.md",  # 実キャラ資産が無い環境での代替サンプル (感情寄り)
         porcupine_model=None,
         aliases=["ルカ"],
+        speaks=False,
     ),
     "aruka": CharacterConfig(
         slug="aruka",

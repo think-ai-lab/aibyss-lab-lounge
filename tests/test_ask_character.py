@@ -130,6 +130,26 @@ class TestAskCharacterImpl:
         assert "エラー" in result
         assert "存在しません" in result
 
+    def test_character_without_a_voice_is_refused_before_anything_runs(self):
+        """声で話さないキャラ (ruka) には質問できず、協働先の Agent も導入セリフも動かない。"""
+        set_ask_character_context(caller_slug="mimi")
+        with patch("lab_lounge.mcp_servers.ask_character._generate_intro") as intro, \
+                patch("lab_lounge.mcp_servers.ask_character._run_collaboration_agent") as collab:
+            result = _ask_character_impl("ruka", "テスト質問")
+        assert "エラー" in result and "声で話さない" in result
+        intro.assert_not_called()
+        collab.assert_not_called()
+
+    def test_tool_descriptions_do_not_offer_a_character_without_a_voice(self):
+        """協働の道具の説明 (LLM が読む相手の一覧) に、声で話さないキャラを載せない。"""
+        import inspect
+
+        from lab_lounge import graph
+        from lab_lounge.mcp_servers import ask_character as module
+
+        for source in (inspect.getsource(module._register_tools), inspect.getsource(graph._load_mcp_tools)):
+            assert '"ruka"' not in source and "/ruka/" not in source
+
     def test_returns_response_text(self):
         """正常系: 協働先の応答テキストが返ること。"""
         set_ask_character_context(

@@ -79,9 +79,14 @@ def main() -> None:
         if char is None:
             print(f"キャラクターが見つかりません: {args.slug}", file=sys.stderr)
             raise SystemExit(1)
+        if not char.speaks:
+            # 声で話さないキャラ（characters.py の speaks=False）は、声が無いので WAV を作れない
+            print(f"  [{args.slug}] 声で話さないキャラなので作りません（characters.py の speaks=False）")
+            return
         slugs = [args.slug]
     else:
-        slugs = [c.slug for c in get_all_characters()]
+        # 声で話さないキャラ（speaks=False。例: ruka）は、声が無いので WAV を作らない
+        slugs = [c.slug for c in get_all_characters() if c.speaks]
 
     total_generated = 0
 

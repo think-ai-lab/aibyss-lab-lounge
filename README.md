@@ -172,8 +172,10 @@ cp .env.example .env   # 既定値のまま動作する。秘匿値（API キー
 | `chisame` | 波心ちさめ | ちさめさん | Google `gemini-3.1-pro-preview` | irodori VoiceDesign（chisame） |
 | `sakura` | 八重笠さくら | さくらさん | Anthropic `claude-sonnet-4-6` | irodori VoiceDesign（sakura） |
 | `octamaid` | オクタメイド | オクタメイド | 既定（OpenAI） | VOICEVOX（89 / Voidoll） |
-| `ruka` | 坂東ルカ | *(なし)* | 既定（OpenAI） | VOICEPEAK（Frimomen） |
+| `ruka` | 坂東ルカ | *(なし)* | 既定（OpenAI） | irodori VoiceDesign（ruka。声はまだ無い） |
 | `aruka` | アルカ（AIホスト） | アルカさん | 既定（OpenAI） | irodori VoiceDesign（aruka） |
+
+`ruka` は配信者本人のキャラで、声で話す経路を持たない（`characters.py` の `speaks=False`）。呼びかけと挙手の振り分け、協働の相手（`ask_character`）、`preflight` の既定の点検、定型句の WAV づくりから外れている。機械的に話す必要が出たら、本人の声をサンプルに irodori で声を作り、`reference_voices/voices.json` に `ruka` を足してから `speaks` を `True` にする。
 
 VOICEPEAK に戻すには `characters.py` の該当キャラの `tts_provider="voicepeak"` ＋ `tts_voice`（Asumi Ririse / Miyamai Moca / Haruno Sora）を編集する。
 
@@ -377,7 +379,7 @@ Redis と TTS エンジンは要らない（`tts/octamaid` はエンジンがな
 
 TTS まで通すときは `--no-pipeline` を外す。irodori のアンカー音声（`voices.json` と参照音声）は公開していないので、第三者は VOICEVOX を使う `octamaid` で試せる（本応答と filler は OpenAI、TTS は VOICEVOX。router と意図判定の既定は Anthropic）。
 
-**`--paid` が流さない経路**: 本応答が FAIL のキャラは `pipeline` を `SKIP` にします。同じ Agent を通すので情報が増えず、壊れた応答が続くと待ち時間と課金だけが増えるためです。呼び出し側の本応答が FAIL なら、その組の協働も同じ理由で `SKIP` にします。`L2_ENABLE_TOOLS` が無効なら本番は `ask_character` を使わないので、協働も `SKIP` にし、`tools` の WARN で配信前の合格に使えないと知らせます。同じく本番は `retrieve_memory` も使わないので、`embeddings`、`c2`、`memory` も `SKIP` にして課金しません（`L2_ENABLE_RAG` だけが真なら `--static` が「RAG は効きません」と `WARN` で知らせます）。ほかに、ルーティングの対象外の `pipeline/ruka` は常に `SKIP`、別枠のキャラの TTS エンジンが落ちていれば `pipeline` を `SKIP`、無効なフラグの経路（router、filler、Tavily、埋め込み、C2）も `SKIP` です。
+**`--paid` が流さない経路**: 本応答が FAIL のキャラは `pipeline` を `SKIP` にします。同じ Agent を通すので情報が増えず、壊れた応答が続くと待ち時間と課金だけが増えるためです。呼び出し側の本応答が FAIL なら、その組の協働も同じ理由で `SKIP` にします。`L2_ENABLE_TOOLS` が無効なら本番は `ask_character` を使わないので、協働も `SKIP` にし、`tools` の WARN で配信前の合格に使えないと知らせます。同じく本番は `retrieve_memory` も使わないので、`embeddings`、`c2`、`memory` も `SKIP` にして課金しません（`L2_ENABLE_RAG` だけが真なら `--static` が「RAG は効きません」と `WARN` で知らせます）。ほかに、名前を指定して流した `pipeline/ruka`（ルーティングの対象外）は常に `SKIP`、別枠のキャラの TTS エンジンが落ちていれば `pipeline` を `SKIP`、無効なフラグの経路（router、filler、Tavily、埋め込み、C2）も `SKIP` です。
 
 **`memory` の行**: 本番の `retrieve_memory` を、本番の組み立てと予算（`L2_C2_RETRIEVER_BUDGET_MS`、既定 800 ms）で 1 回流します。埋め込み 1 回分（C2 が有効なら C2 側の埋め込みも 1 回分）の課金が増えます。エラー文が返るか seed の検索が例外になると `FAIL`、C2 の打ち切りや HTTP エラーは `WARN` です（理由と ms を出します。1 回の遅さでは止めません）。戻り値は実発話を含むので、ms と件数と出どころの内訳だけを表示します。`c2` の行は 5 秒待って `search_mode` を見るだけなので、予算切れは `memory` でしか見えません。seed の索引（`L2_KB_PATH`、既定 `./data/index`）を読めないことは `--static` の `rag/index` で課金の前に分かります（未構築なら `scripts/build_index.py`）。埋め込みは OpenAI 固定なので、`--characters` で OpenAI のキャラを外しても `OPENAI_API_KEY` を確かめます。
 
@@ -391,20 +393,19 @@ TTS まで通すときは `--no-pipeline` を外す。irodori のアンカー音
 [PASS ] key/openai: set
 [INFO ] url/REDIS_URL: loopback:6379
 [WARN ] stream_context: data/stream_context/current.md は 2026-05-24 更新（160 日前）。今日の話として全キャラの prompt に入ります
-[FAIL*] filler/ruka: gpt-5.4-nano: None が返りました (空応答)
+[FAIL*] filler/aruka: gpt-5.4-nano: None が返りました (空応答)
 [PASS ] memory: 412ms docs=5 c2=2 c2-recent=1 seed=2
 [PASS ] main/mimi: gpt-5.5 7.9s api=chat source=structured_response in=13980 out=210 steps=1 called=-
-[SKIP ] pipeline/ruka: ルーティングの対象外
 [PASS ] collab/sakura->chisame: claude-sonnet-4-6 21.4s steps=2 called=ask_character_tool chunks=2
 
 PASS 36 / FAIL 1 / WARN 2 / SKIP 1 / 本応答の tokens in=52310 out=840
-  FAIL（別枠） filler/ruka
+  FAIL（別枠） filler/aruka
 判定: 合格 (exit 0)
 ```
 
 `api=` は応答が通った API（OpenAI は `chat` か `responses`、他はプロバイダの名前）。`called=` はモデルが呼んだツールで、渡したツールではない（構造化出力の受け取りに使うものは除く）。
 
-`[FAIL*]` の行と要約の「（別枠）」は、終了コードに影響しない FAIL の印で、配信に出ないキャラ（ruka / aruka）などに付く。要約の下に並ぶ `FAIL` が、印のないものを含めて今回の失敗の一覧。
+`[FAIL*]` の行と要約の「（別枠）」は、終了コードに影響しない FAIL の印で、必須でないキャラ（aruka）などに付く。声で話さないキャラ（ruka、`speaks=False`）は、`--characters ruka` と名前を指定しない限り流さない。要約の下に並ぶ `FAIL` が、印のないものを含めて今回の失敗の一覧。
 
 出力は配信中のコンソールや記録に貼られることがあるので、API キーは `set` / `unset` だけで、値、発話本文、接続先の host は表示しない（loopback の `127.0.0.1` などは調査の手がかりなので残す）。API の応答やモデルの出力に由来するエラーも、画面には型と status、短い `type` / `code` / `param` だけを出し、全文は `logs/preflight/`（gitignore 済み）に残す。手元の例外も、文言に載った相手の応答は切り、URL は `<URL>`、設定された接続先の host は `[HOST]`、ホームのパスは `~` と表示する。
 

@@ -992,7 +992,7 @@ class TestMainPaidPath:
         _write_real_env(isolated, L2_IRODORI_VOICES_JSON=str(voices))
         code, agent = self._main(isolated)
         assert code == preflight.EXIT_OK
-        assert agent.call_count == 6
+        assert agent.call_count == 5  # 声で話す 5 キャラ（ruka は speaks=False で既定の点検から外れる）
 
     def test_required_failure_is_one(self, isolated, voices):
         _write_real_env(isolated, L2_IRODORI_VOICES_JSON=str(voices))
@@ -1914,11 +1914,17 @@ class TestStaticFindings:
         assert _status(report, "tts-config/mimi").status == "FAIL"
 
     def test_missing_voicepeak_of_non_required_does_not_fail_the_run(self, isolated):
+        """必須でないキャラの VOICEPEAK が無くても、点検の全体は落とさない。
+
+        WHY 設定の写しで: 今 VOICEPEAK を使う実キャラはいないので、必須でない aruka の写しを VOICEPEAK にして確かめる
+        （仕組みは、VOICEPEAK に戻すキャラのために残っている）。
+        """
         os.environ["L2_USE_REAL_TTS"] = "true"
         os.environ["L2_TTS_VOICEPEAK_PATH"] = str(isolated / "no-such.exe")
+        character = dataclasses.replace(get_character("aruka"), tts_provider="voicepeak", tts_voice="Asumi Ririse")
         report = preflight.Report()
-        preflight._check_tts_config(report, [get_character("ruka")])
-        assert _status(report, "tts-config/ruka").status == "FAIL"
+        preflight._check_tts_config(report, [character])
+        assert _status(report, "tts-config/aruka").status == "FAIL"
         assert report.exit_code() == preflight.EXIT_OK
 
     def test_tts_config_is_skipped_for_dummy_mode(self, isolated):
@@ -2317,16 +2323,21 @@ class TestNumericEnvCoverage:
         "L2_VOICEPEAK_OUTPUT_RETRY_INTERVAL_SEC", "L2_VOICEPEAK_OUTPUT_RETRY_MAX_ATTEMPTS",
     ])
     def test_voicepeak_values_do_not_fail_the_run_for_a_character_off_the_air(self, isolated, name):
-        """VOICEPEAK を使うのは配信に出ない ruka だけなので、別枠の FAIL に留める。"""
+        """VOICEPEAK を使うのが配信に出ない（必須でない）キャラだけなら、別枠の FAIL に留める。
+
+        WHY 設定の写しで: 今 VOICEPEAK を使う実キャラはいない（ruka の暫定の声は破棄し、irodori にそろえた）。
+        仕組みは VOICEPEAK に戻すキャラのために残っているので、必須でない aruka の写しを VOICEPEAK にして確かめる。
+        """
         os.environ.update({name: _MARK, **_REAL_TTS})
+        off_air = dataclasses.replace(get_character("aruka"), tts_provider="voicepeak", tts_voice="Asumi Ririse")
+        with_off_air = preflight.Report()
+        preflight._check_numeric_env(with_off_air, [get_character("mimi"), off_air])
+        check = _status(with_off_air, f"flag/{name}")
+        assert (check.status, check.required) == ("FAIL", False)
+        assert with_off_air.exit_code() == preflight.EXIT_OK
         everyone = preflight.Report()
         preflight._check_numeric_env(everyone, get_all_characters())
-        check = _status(everyone, f"flag/{name}")
-        assert (check.status, check.required) == ("FAIL", False)
-        assert everyone.exit_code() == preflight.EXIT_OK
-        only_mimi = preflight.Report()
-        preflight._check_numeric_env(only_mimi, [get_character("mimi")])
-        assert _status(only_mimi, f"flag/{name}").status == "WARN"
+        assert _status(everyone, f"flag/{name}").status == "WARN"  # 今の実キャラは誰も VOICEPEAK を使わない
 
     @pytest.mark.parametrize("name", ["L2_HANDRAISE_LAPSE_SEC", "L2_HANDRAISE_LAPSE_UTTERANCE_COUNT"])
     def test_handraise_values_fail_even_with_handraise_off(self, isolated, name):
@@ -8365,7 +8376,14 @@ class TestServiceRowsDetails:
         mocks, _ = _run_paid_with_fakes(capture, with_pipeline=True)
         required = {call.args[1].slug: call.kwargs["required"] for call in mocks["check_tts_engine"].call_args_list}
         assert required["mimi"] is True
-        assert required["ruka"] is False
+        assert required["aruka"] is False
+        assert required["ruka"] is False  # この補助は全キャラを明示して渡す（main の既定では ruka は外れる）
+
+    def test_default_characters_leave_out_the_one_without_a_voice(self):
+        """--characters を省くと、声で話すキャラ全員。ruka（speaks=False）は外れ、名前を指定すれば流せる。"""
+        slugs = [character.slug for character in preflight._select_characters(None)]
+        assert "ruka" not in slugs and {"mimi", "chisame", "sakura", "octamaid", "aruka"} <= set(slugs)
+        assert [character.slug for character in preflight._select_characters("ruka")] == ["ruka"]
 
 
 class _Exited(BaseException):
@@ -8732,11 +8750,9 @@ class TestReadmeSample:
             if line.startswith("  FAIL"):
                 assert line in printed
 
-    def test_counts_fit_the_rows_that_always_exist(self):
-        """ruka が流れれば pipeline/ruka は必ず SKIP になる。SKIP 0 の例は本物の出力と食い違う。"""
-        sample = "\n".join(_readme_sample())
-        if "filler/ruka" in sample:
-            assert not re.search(r"SKIP 0\b", sample)
+    def test_sample_has_no_rows_of_a_character_without_a_voice(self):
+        """ruka（speaks=False）は既定の --paid では流れないので、抜粋に ruka の行を載せない（載せると本物の出力と食い違う）。"""
+        assert not any(row.group(3).endswith("/ruka") for row in _sample_rows())
 
     def test_rows_appear_in_a_real_run_in_the_same_order(self, isolated, voices, capsys):
         """抜粋の名前と順序が、実際の --paid の流れと同じであること。"""
@@ -8751,7 +8767,7 @@ class TestReadmeSample:
         by_name = {row.group(3): row for row in real}
         for row in _sample_rows():
             name = row.group(3)
-            if name in ("key/openai", "model/mimi", "pipeline/ruka"):
+            if name in ("key/openai", "model/mimi"):
                 assert by_name[name].group(0) == row.group(0)
             elif name.startswith(("filler/", "main/", "collab/")):
                 # 先頭の語がモデル名。FAIL の行はモデル名の直後に : が付く。

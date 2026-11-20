@@ -375,7 +375,6 @@ def _register_tools(mcp):
         - "mimi": ミミ・オクタヴィア（美学・価値観）
         - "chisame": 波心ちさめ（データ・論理）
         - "sakura": 八重笠さくら（感情・心理安全）
-        - "ruka": 坂東ルカ（論点整理・全体調整）
         - "octamaid": オクタメイド（補助・進行）
 
         自分自身の slug は指定しないこと。1 応答で最大 2 回まで。
@@ -414,6 +413,13 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
     except KeyError:
         logger.warning("未知のキャラクター slug: %s", character_slug)
         return f"エラー: キャラクター '{character_slug}' は存在しません。"
+
+    # 声で話さないキャラ (speaks=False。例: 配信者本人の ruka) には質問しない。
+    # WHY: 協働先の答えは、そのキャラの声で視聴者へ読み上げる。声の無いキャラに答えさせると、合成に
+    #      失敗するか、無い声のまま黙っているのに caller だけが「答えがあった」と受け取ってしまう。
+    if not target_char.speaks:
+        logger.warning("声で話さないキャラ (%s) への ask_character は受け付けません。", character_slug)
+        return f"エラー: {target_char.display_name}は声で話さない設定なので、質問できません。別のキャラクターを指定してください。"
 
     # 呼び出し元キャラの display_name を取得 (質問コンテキスト用)
     try:

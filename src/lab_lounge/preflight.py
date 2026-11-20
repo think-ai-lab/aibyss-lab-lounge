@@ -2790,7 +2790,10 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def _select_characters(raw: str | None) -> list[Any]:
-    """--characters を解釈する。省略時は全キャラ。
+    """--characters を解釈する。省略時は、声で話すキャラ全員。
+
+    WHY 声で話さないキャラ（speaks=False。例: ruka）を既定から外す: 本番でそのキャラが声の経路を通ることは無く、
+         声も無いので、点検すると必ず落ちる行が並ぶだけになる。名前を指定すれば、そのキャラも流せる。
 
     Raises:
         KeyError: 未知のキャラ（main が終了コード 64 にする）
@@ -2798,7 +2801,7 @@ def _select_characters(raw: str | None) -> list[Any]:
     from .characters import get_all_characters, get_character
 
     if raw is None:
-        return get_all_characters()
+        return [character for character in get_all_characters() if character.speaks]
     return [get_character(slug.strip()) for slug in raw.split(",") if slug.strip()]
 
 
