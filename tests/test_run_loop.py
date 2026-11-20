@@ -10,6 +10,8 @@ import threading
 import time
 from unittest.mock import MagicMock
 
+import pytest
+
 from lab_lounge.character_status import CharacterStatus, CharacterStatusManager
 from lab_lounge.run_loop import _run_playback_worker
 
@@ -1474,3 +1476,76 @@ class TestPipelineFailureTurn:
         speaking = [e["payload"] for e in published if e["type"] == "bubble.update" and e["payload"]["step"] == "speaking"]
         assert len(speaking) == 1 and speaking[0]["character"] == "sakura"
         assert degradation.snapshot()["pipeline_error"]["count"] == 1
+
+
+class TestNonBgContinuousBackendTurn:
+    """bg-continuous 以外の起動方式（keyboard、continuous など）でも、最初のターンが通ること。
+
+    WHY: ターンの中は、どの起動方式でも _current_on_tts_chunk などの list へ書き込む。この 3 つの list を
+         bg-continuous の分岐の中でしか作っていなかったので、keyboard 起動などは最初のターンで
+         UnboundLocalError になって止まった（本番は bg-continuous なので、配信には効かなかった）。
+    """
+
+    @staticmethod
+    def _patch_turn(monkeypatch, tmp_path):
+        """録音、STT、パイプライン、publish を差し替える。呼ばれたパイプラインの引数を集めて返す。"""
+        from types import SimpleNamespace
+
+        from lab_lounge import run_loop as run_loop_mod
+
+        calls: list[dict] = []
+        published: list = []
+
+        def fake_pipeline(text, **kwargs):
+            calls.append({"text": text, **kwargs})
+            return SimpleNamespace(
+                speaker="sakura", events=[{"type": "llm.final", "payload": {"text": "こんにちは、さくらです"}}],
+            )
+
+        monkeypatch.setattr(run_loop_mod, "_wait_for_enter", lambda: None)
+        monkeypatch.setattr(run_loop_mod, "record_to_file", lambda *args, **kwargs: str(tmp_path / "recorded.wav"))
+        monkeypatch.setattr(run_loop_mod, "_transcribe_audio", lambda path: ("さくら、こんにちは", None))
+        monkeypatch.setattr(run_loop_mod, "run_pipeline", fake_pipeline)
+        monkeypatch.setattr(run_loop_mod, "publish", published.append)
+        return calls, published
+
+    @pytest.mark.parametrize("skip_playback", [True, False], ids=["no-play", "with-playback"])
+    def test_keyboard_backend_runs_one_turn(self, tmp_path, monkeypatch, skip_playback):
+        from lab_lounge import run_loop as run_loop_mod
+
+        calls, published = self._patch_turn(monkeypatch, tmp_path)
+
+        run_loop_mod.run_loop(max_turns=1, wake_backend="keyboard", skip_playback=skip_playback)
+
+        (call,) = calls
+        assert call["text"] == "さくら、こんにちは"
+        assert call["status_manager"] is None  # bg-continuous でなければ、状態の管理は作らない（今までどおり）
+        if skip_playback:
+            # 再生しない構成では、再生の worker が走らないので、ターンの終わりに done の吹き出しを直接出す
+            assert [e["payload"]["step"] for e in published if e["type"] == "bubble.update"] == ["done"]
+
+    def test_continuous_backend_runs_one_turn(self, tmp_path, monkeypatch):
+        """listener を持つ方式（continuous など）も同じ。wake の結果に文字起こしがあれば、録音も STT も通らない。"""
+        from lab_lounge import run_loop as run_loop_mod
+        from lab_lounge.wake_word import WakeWordResult
+
+        calls, _ = self._patch_turn(monkeypatch, tmp_path)
+        monkeypatch.setattr(run_loop_mod, "record_to_file", lambda *a, **k: pytest.fail("録音は通らないはず"))
+        cleaned: list[bool] = []
+
+        class FakeListener:
+            def listen_once(self, timeout_seconds):
+                return WakeWordResult(
+                    keyword="さくら", character_slug="sakura", keyword_index=0, transcript="さくら、聞こえますか",
+                )
+
+            def cleanup(self):
+                cleaned.append(True)
+
+        monkeypatch.setattr(run_loop_mod, "_init_listener", lambda **kwargs: (FakeListener(), "continuous"))
+
+        run_loop_mod.run_loop(max_turns=1, wake_backend="continuous", skip_playback=True)
+
+        (call,) = calls
+        assert (call["text"], call["speaker_hint"]) == ("さくら、聞こえますか", "sakura")
+        assert cleaned == [True]

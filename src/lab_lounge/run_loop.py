@@ -910,6 +910,13 @@ def run_loop(
     # でしか動かないため、Manager 自体も bg-continuous 限定。それ以外の backend で
     # 「Talking 状態を出したい」要件が出たら別途対応。
     status_manager: "CharacterStatusManager | None" = None
+    # ターンごとの closure (_on_tts_chunk / _on_pose_ready / _playback_queue) の置き場所。
+    # WHY 分岐の外: ターンのループは、どの起動方式でもここへ書き込む (下の _current_on_tts_chunk[0] = ...)。
+    #      以前は bg-continuous の分岐の中でしか作っておらず、keyboard / continuous などの起動方式は、
+    #      最初のターンで UnboundLocalError になって止まっていた (本番は bg-continuous なので、配信には効かなかった)。
+    _current_on_tts_chunk: list = [None]
+    _current_on_pose_ready: list = [None]
+    _current_playback_queue: list = [None]
     if effective_backend == "bg-continuous":
         from .dispatcher import (
             DRAIN_MAX_AGE_SEC,
@@ -1096,9 +1103,7 @@ def run_loop(
         # F-3 では削除しない (= F-4 で旧 factory + bg_runner / on_handraise_approved
         # 経路の dead code を一括削除する設計)。F-3 完了時点では旧 factory も module
         # に残るが、wiring されないので呼ばれない。partial revert は wiring 戻しで瞬時。
-        _current_on_tts_chunk: list = [None]
-        _current_on_pose_ready: list = [None]
-        _current_playback_queue: list = [None]
+        # (この 3 つの list は、ターンのループが全方式で書き込むので、この分岐の前で作っている)
         # 案 R 用 dispatcher_ref (= late binding、Dispatcher 構築直後に [0] にセット)
         _dispatcher_ref: list = [None]
         (
