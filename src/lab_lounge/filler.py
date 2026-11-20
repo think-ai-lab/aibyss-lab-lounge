@@ -203,7 +203,11 @@ def load_filler_phrases(slug: str) -> FillerPhraseSet:
         "フィラーフレーズ読み込み: %s (%s total=%d)",
         slug, " ".join(f"{cat}={len(lst)}" for cat, lst in sections.items()), total,
     )
-    if not result.continue_:
+    # WHY opener があるときだけ: この警告は「opener の後に続ける continue が無いので、フィラーのループが
+    #      opener の 1 本で終わる」ことを知らせるもの。opener も無いキャラ（失敗のときの定型句 [degraded] だけを
+    #      置いた aruka や ruka）はループ自体が鳴らないので、知らせることがない。そのまま警告すると、
+    #      フィラーを選ぶたびに読み込み直すため、そのキャラのターンごとに意味のない警告が並ぶ。
+    if result.opener and not result.continue_:
         logger.warning(
             "[%s] [continue] セクションなし — フィラーループは opener のみで終了します",
             slug,

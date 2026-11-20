@@ -2,6 +2,7 @@
 test_filler.py — フィラー音声のテスト
 """
 
+import logging
 import sys
 import threading
 from pathlib import Path
@@ -596,11 +597,33 @@ def _write_wav(path: Path, *, seconds: float = 0.5, rate: int = 24000) -> None:
 class TestDegradedPhrases:
     """data/filler_phrases の [degraded] の節 (失敗のときの定型句)。"""
 
-    @pytest.mark.parametrize("slug", ["mimi", "chisame", "sakura", "octamaid"])
-    def test_four_characters_have_degraded_lines(self, slug):
+    @pytest.mark.parametrize("slug", ["mimi", "chisame", "sakura", "octamaid", "aruka", "ruka"])
+    def test_characters_have_degraded_lines(self, slug):
         phrases = load_filler_phrases(slug).degraded
         assert len(phrases) == 3
         assert all(p.text for p in phrases)
+
+    @pytest.mark.parametrize("slug", ["aruka", "ruka"])
+    def test_aruka_and_ruka_have_only_degraded_lines(self, slug):
+        """aruka と ruka は定型句だけ。opener などは無いままなので、ふだんのフィラーは今までどおり鳴らない。"""
+        counts = {cat: len(lst) for cat, lst in load_filler_phrases(slug).by_category().items()}
+        assert counts == {"opener": 0, "continue": 0, "bridge": 0, "closer": 0, "handraise": 0, "degraded": 3}
+
+    def test_degraded_only_file_does_not_warn_about_continue(self, tmp_path, caplog):
+        """opener の無いファイルでは、continue が無くても警告しない（フィラーのループ自体が鳴らないため）。"""
+        (tmp_path / "only.txt").write_text("[degraded]\n失礼しました\n", encoding="utf-8")
+        with patch("lab_lounge.filler._FILLER_PHRASES_DIR", tmp_path), \
+                caplog.at_level(logging.WARNING, logger="lab_lounge.filler"):
+            load_filler_phrases("only")
+        assert "セクションなし" not in caplog.text
+
+    def test_opener_without_continue_still_warns(self, tmp_path, caplog):
+        """opener があって continue が無いときは、今までどおり警告する（ループが opener の 1 本で終わるため）。"""
+        (tmp_path / "half.txt").write_text("[opener]\nええと\n", encoding="utf-8")
+        with patch("lab_lounge.filler._FILLER_PHRASES_DIR", tmp_path), \
+                caplog.at_level(logging.WARNING, logger="lab_lounge.filler"):
+            load_filler_phrases("half")
+        assert "[continue] セクションなし" in caplog.text
 
     def test_emotion_is_read_like_the_other_sections(self):
         phrases = load_filler_phrases("mimi").degraded
@@ -636,11 +659,18 @@ class TestSelectDegradedLine:
 
         assert line.text and line.audio is None
 
-    def test_character_without_the_section_is_none(self):
-        """[degraded] の節が無いキャラ (ファイルの無いキャラを含む) は None。呼び出し元は音なしで続ける。"""
+    def test_character_without_the_section_is_none(self, tmp_path):
+        """[degraded] の節が無いキャラ (ファイルの無いキャラを含む) は None。呼び出し元は音なしで続ける。
+
+        WHY 一時的なフォルダで: 実在の 6 キャラはどれも [degraded] を持つので、節の無いファイルと、
+        ファイルの無いキャラを、ここで作って確かめる。
+        """
         from lab_lounge.filler import select_degraded_line
 
-        assert select_degraded_line("aruka") is None
+        (tmp_path / "no_section.txt").write_text("[opener]\nええと\n[continue]\nつまり\n", encoding="utf-8")
+        with patch("lab_lounge.filler._FILLER_PHRASES_DIR", tmp_path):
+            assert select_degraded_line("no_section") is None
+            assert select_degraded_line("no_file_at_all") is None
 
     def test_same_line_is_not_repeated(self, monkeypatch):
         """同じ文面が続けて流れないようにする。"""

@@ -830,11 +830,16 @@ class TestDegradedTurn:
         assert llm_final["payload"]["answer_mode"] == "fallback"
 
     def test_character_without_lines_continues_silently(self, tmp_path, published):
-        """[degraded] の節が無いキャラは、文面が空のまま続ける (音なし。ログと帯だけ)。"""
+        """[degraded] の節が無いキャラは、文面が空のまま続ける (音なし。ログと帯だけ)。
+
+        WHY 定型句の置き場を空のフォルダへ向ける: 実在のキャラはどれも [degraded] を持つ (aruka と ruka も足した)
+        ので、節の無いキャラの形をここで作って確かめる。
+        """
         from lab_lounge.graph import _generation_node
 
         state = self._state(tmp_path, character_slug="aruka", speaker_hint="aruka")
-        with patch("lab_lounge.graph.run_graph", return_value=LLMResult("", "m", 0, 0, 1, "error", degraded="agent_fallback")):
+        with patch("lab_lounge.filler._FILLER_PHRASES_DIR", tmp_path / "no_phrases"), \
+                patch("lab_lounge.graph.run_graph", return_value=LLMResult("", "m", 0, 0, 1, "error", degraded="agent_fallback")):
             update = _generation_node(state)
 
         assert update["llm_text"] == ""
