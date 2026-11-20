@@ -177,7 +177,8 @@ def test_openai_bad_request_falls_back_with_the_status(agent_env):
     result = _run(agent_env, "mimi")
 
     assert result.text == "フォールバックです"
-    assert degradation.snapshot()["agent_fallback"] == {"count": 1, "model": model, "status": 400, "sent": True}
+    band = degradation.snapshot()["agent_fallback"]
+    assert (band["count"], band["model"], band["status"]) == (1, model, 400)
 
 
 @pytest.mark.parametrize("slug", ["mimi", "sakura"])

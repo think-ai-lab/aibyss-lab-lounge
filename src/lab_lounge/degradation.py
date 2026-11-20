@@ -23,6 +23,7 @@ degradation.py — 劣化の数え方と、V2 の /status への知らせ（syst
   - tick() は、続いている種類を 60 秒ごとに送り直す（V2 は 180 秒更新の無い帯を消すので、続いている間は残す）
   - publish_fail は Redis が止まっている間は送らない（送れないので、記録だけ）。戻って最初の publish が
     通った後に、回数を 1 回だけ送る。回復の 0 は送らない（V2 の 180 秒の失効で消える）
+  - publisher を登録する前に記録した失敗（起動の途中など）は、登録した時点で送る（configure）
 
 スレッド:
   - 録音、再生、Dispatcher、Agent の各スレッドから呼ばれる。状態はロック 1 本で守る
@@ -176,10 +177,24 @@ def configure(publisher: Publisher | None) -> None:
 
     WHY 登録制か: 劣化は router、filler、graph、bus など多くの場所で起きる。各所が Redis とセッションを
     知らなくて済むように、送り方は 1 か所（run_loop）で決める。登録が無ければ（テスト、preflight、probe）送らない。
+
+    登録の前に記録した失敗（起動の途中の OBS など）のうち、送る規則に届いていてまだ送っていないものは、
+    登録した時点ですぐ送る（publish_fail を除く）。登録の後の失敗を待たずに帯へ出すため。
     """
     global _publisher
+    now = _monotonic()
+    pending: list[dict] = []
     with _lock:
         _publisher = publisher
+        if publisher is not None:
+            for kind, streak in _streaks.items():
+                if kind == "publish_fail" or streak.sent_at is not None:
+                    continue
+                if streak.count >= _SEND_AFTER.get(kind, 1):
+                    pending.append(_payload(kind, streak.count, streak.model, streak.status))
+                    streak.sent_at = now
+    for payload in pending:
+        _publish(payload)
 
 
 def record_failure(kind: str, *, model: str | None = None, status: int | None = None) -> None:
@@ -212,8 +227,10 @@ def record_failure(kind: str, *, model: str | None = None, status: int | None = 
         elif streak.count >= _SEND_AFTER.get(kind, 1):
             if streak.sent_at is None:
                 started = True
-                payload = _payload(kind, streak.count, model, status)
-                streak.sent_at = now
+                # 送り先が無いうちは「送った」にしない。登録したとき (configure) に送る。
+                if _publisher is not None:
+                    payload = _payload(kind, streak.count, model, status)
+                    streak.sent_at = now
             elif now - streak.sent_at >= _MIN_INTERVAL_SEC:
                 payload = _payload(kind, streak.count, model, status)
                 streak.sent_at = now
@@ -223,7 +240,7 @@ def record_failure(kind: str, *, model: str | None = None, status: int | None = 
         else:
             logger.warning(
                 "劣化を記録しました: kind=%s count=%d model=%s status=%s",
-                kind, payload["count"] if payload else 0, model or "-", status if status is not None else "-",
+                kind, _SEND_AFTER.get(kind, 1), model or "-", status if status is not None else "-",
             )
     if payload is not None:
         _publish(payload)

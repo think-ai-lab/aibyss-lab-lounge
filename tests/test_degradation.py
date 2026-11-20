@@ -422,6 +422,28 @@ class TestThreads:
         assert len(sent) == 1  # 時計を止めているので、始まりの 1 回だけ
 
 
+class TestConfigureFlushesPending:
+    """登録の前に記録した失敗 (起動の途中の OBS など) は、登録した時点ですぐ送る。"""
+
+    def test_pending_failures_are_sent_on_configure(self, clock):
+        degradation.record_failure("obs_disconnected")
+        degradation.record_failure("router_none")   # 1 回だけ (2 回続く規則に届かない)
+        degradation.record_failure("publish_fail")  # Redis が戻るまで送らない
+        sent: list[dict] = []
+
+        degradation.configure(lambda _event_type, payload: sent.append(payload))
+
+        assert sent == [_payload("obs_disconnected", 1)]
+        degradation.record_ok("obs_disconnected")
+        assert sent[-1] == _payload("obs_disconnected", 0), "送った扱いになっていない (回復を送らない)"
+
+    def test_already_sent_streaks_are_not_resent(self, clock, sent):
+        degradation.record_failure("tts_error")
+        degradation.configure(lambda _event_type, payload: sent.append(payload))
+
+        assert sent == [_payload("tts_error", 1)]
+
+
 class TestReset:
     def test_reset_clears_state_and_publisher(self, clock, sent):
         degradation.record_failure("tts_error")

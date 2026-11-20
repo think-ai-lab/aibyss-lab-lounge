@@ -1322,3 +1322,155 @@ class TestCreateReplayRunnerAndCallbacks:
             f"dispatcher_ref 未設定の warning が 2 件出ていない: "
             f"{[r.message for r in caplog.records]}"
         )
+
+
+# ─── 劣化の帯 (system.degraded) と、失敗のターンの定型句 ───────────────
+
+
+def _write_wav(path, *, seconds: float = 0.2, rate: int = 24000) -> None:
+    import wave
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(rate)
+        wf.writeframes(b"\x00\x00" * int(rate * seconds))
+
+
+class TestDegradedPublisher:
+    """degradation.configure に渡す publisher (セッションの識別子をクロージャに閉じ込める)。"""
+
+    def test_builds_a_valid_event_with_the_session(self, monkeypatch):
+        from lab_lounge import run_loop as run_loop_mod
+        from lab_lounge.events import validate_event
+
+        published = []
+        monkeypatch.setattr(run_loop_mod, "publish", published.append)
+        publisher = run_loop_mod._make_degraded_publisher("stream-1", "session-1")
+
+        publisher("system.degraded", {"kind": "tts_error", "count": 2, "model": "irodori_vd", "status": None})
+
+        (event,) = published
+        validate_event(event)
+        assert (event["type"], event["stream_id"], event["session_id"]) == ("system.degraded", "stream-1", "session-1")
+        assert event["payload"] == {"kind": "tts_error", "count": 2, "model": "irodori_vd", "status": None}
+
+    def test_trace_id_is_new_each_time(self, monkeypatch):
+        """劣化は特定のターンに紐付かない (dispatcher.queue.update などと同じ)。"""
+        from lab_lounge import run_loop as run_loop_mod
+
+        published = []
+        monkeypatch.setattr(run_loop_mod, "publish", published.append)
+        publisher = run_loop_mod._make_degraded_publisher("stream-1", "session-1")
+        payload = {"kind": "tts_error", "count": 1, "model": None, "status": None}
+
+        publisher("system.degraded", payload)
+        publisher("system.degraded", payload)
+
+        assert published[0]["trace_id"] != published[1]["trace_id"]
+
+    def test_unknown_event_type_is_refused(self):
+        import pytest
+
+        from lab_lounge import run_loop as run_loop_mod
+
+        publisher = run_loop_mod._make_degraded_publisher("stream-1", "session-1")
+        with pytest.raises(ValueError):
+            publisher("bubble.update", {})
+
+
+class TestQueueDegradedLine:
+    """最後の砦 (Pipeline 失敗) で、キャラの定型句を再生キューへ渡す。"""
+
+    def test_cached_line_is_queued(self, tmp_path, monkeypatch):
+        from lab_lounge.filler import load_filler_phrases
+        from lab_lounge.run_loop import _queue_degraded_line
+
+        monkeypatch.setattr("lab_lounge.filler._FILLER_CACHE_DIR", tmp_path / "cache")
+        monkeypatch.setenv("L2_TTS_OUTPUT_DIR", str(tmp_path / "audio"))
+        for idx in range(3):
+            _write_wav(tmp_path / "cache" / "sakura" / f"degraded_{idx:02d}.wav")
+        chunks = []
+
+        spoken = _queue_degraded_line("sakura", lambda *args: chunks.append(args))
+
+        ((url, text, is_last, character),) = chunks
+        assert spoken == text
+        assert text in [p.text for p in load_filler_phrases("sakura").degraded]
+        assert (is_last, character) == (True, "sakura")
+        assert url.startswith("file:///") and "degraded_sakura_" in url
+
+    def test_unknown_or_missing_speaker_uses_the_default_character(self):
+        from lab_lounge.run_loop import _degraded_speaker
+
+        assert _degraded_speaker("mimi") == "mimi"
+        assert _degraded_speaker(None) == "octamaid"
+        assert _degraded_speaker("no-such-character") == "octamaid"
+
+    def test_nothing_when_playback_is_off(self):
+        from lab_lounge.run_loop import _queue_degraded_line
+
+        assert _queue_degraded_line("sakura", None) == ""
+
+    def test_nothing_without_audio(self, tmp_path, monkeypatch):
+        """WAV が無く、本物の TTS でもなければ合成しない (音なし。ログと帯だけ)。"""
+        from unittest.mock import patch
+
+        from lab_lounge.run_loop import _queue_degraded_line
+
+        monkeypatch.setattr("lab_lounge.filler._FILLER_CACHE_DIR", tmp_path / "empty-cache")
+        chunks = []
+        with patch("lab_lounge.tts.synthesize") as synthesize:
+            spoken = _queue_degraded_line("sakura", lambda *args: chunks.append(args))
+
+        assert (spoken, chunks) == ("", [])
+        synthesize.assert_not_called()
+
+
+class TestPipelineFailureTurn:
+    """run_loop の「Pipeline 失敗」の except (最後の砦) を、本番と同じ bg-continuous の経路で 1 ターン流して確かめる。
+
+    録音と Dispatcher のスレッドは起こさない (TestRunLoopBgContinuousWiring と同じ差し替え)。
+    wake を 1 回だけ返し、2 回目の待ちで KeyboardInterrupt (Ctrl+C と同じ道) にしてループを抜ける。
+    """
+
+    def test_failed_turn_plays_the_degraded_line_and_reports_the_band(self, tmp_path, monkeypatch):
+        from types import SimpleNamespace
+
+        from lab_lounge import degradation
+        from lab_lounge import dispatcher as dispatcher_mod
+        from lab_lounge import run_loop as run_loop_mod
+        from lab_lounge.wake_word import BackgroundContinuousListener, WakeWordResult
+
+        monkeypatch.setattr("lab_lounge.filler._FILLER_CACHE_DIR", tmp_path / "cache")
+        monkeypatch.setenv("L2_TTS_OUTPUT_DIR", str(tmp_path / "audio"))
+        for idx in range(3):
+            _write_wav(tmp_path / "cache" / "sakura" / f"degraded_{idx:02d}.wav")
+
+        monkeypatch.setattr(BackgroundContinuousListener, "start", lambda self, **kwargs: None)
+        wakes = [WakeWordResult(keyword="さくら", character_slug="sakura", keyword_index=0, transcript="さくら、こんにちは")]
+
+        class OneWakeDispatcher(dispatcher_mod.Dispatcher):
+            def wait_for_next_event(self, timeout):
+                if not wakes:
+                    raise KeyboardInterrupt
+                return wakes.pop()
+
+        monkeypatch.setattr(dispatcher_mod, "Dispatcher", OneWakeDispatcher)
+        published, played = [], []
+        monkeypatch.setattr(run_loop_mod, "run_pipeline", MagicMock(side_effect=RuntimeError("ターンが壊れた")))
+        monkeypatch.setattr(run_loop_mod, "play_audio_file", lambda url: played.append(url) or True)
+        monkeypatch.setattr(run_loop_mod, "publish", published.append)
+        # done の吹き出しの前の 5 秒と、フィラーを止めた後の 0.5 秒を待たない
+        monkeypatch.setattr(run_loop_mod, "time", SimpleNamespace(sleep=lambda _s: None, monotonic=time.monotonic))
+
+        run_loop_mod.run_loop(max_turns=1, wake_backend="bg-continuous", wake_timeout=0.1)
+
+        (url,) = played
+        assert "degraded_sakura_" in url
+        degraded = [e["payload"] for e in published if e["type"] == "system.degraded"]
+        assert degraded == [{"kind": "pipeline_error", "count": 1, "model": None, "status": None}]
+        speaking = [e["payload"] for e in published if e["type"] == "bubble.update" and e["payload"]["step"] == "speaking"]
+        assert len(speaking) == 1 and speaking[0]["character"] == "sakura"
+        assert degradation.snapshot()["pipeline_error"]["count"] == 1

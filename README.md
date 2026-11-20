@@ -534,6 +534,7 @@ uv run --frozen --all-extras python -m lab_lounge.c2_probe timeouts --label past
 - **Agent モード / MCP ツール** (`graph.py`, `mcp_servers/`) — `L2_ENABLE_TOOLS=true` で LangGraph の ReAct エージェントが `ask_character`（他キャラへ質問）/ `web_search`（Tavily）/ `retrieve_memory`（C2 会話メモリ）を呼ぶ。
 - **Retriever** (`retriever.py`) — `LocalRetriever`（seed corpus を numpy コサイン類似度で検索）/ `C2Retriever`（C2 の `/retrieve` を HTTP で叩く）/ `CompositeRetriever`（両者を RRF でマージ）。`L2_ENABLE_RAG` / `L2_USE_C2_RETRIEVER` で構成。
 - **フィラー** (`filler.py`) — 「えーっと」等のつなぎ発話を事前生成・キャッシュし、LLM 応答までの沈黙を埋める。VOICEPEAK キャラは emotion 付き。
+- **失敗のときの定型句と劣化の帯** (`filler.py`, `graph.py`, `degradation.py`) — LLM や TTS が失敗しても（課金切れ、429、拒否、出力の打ち切りなど）、API のエラー文や `None` を読み上げず、無音でターンを消さない。代わりにキャラの定型句（`data/filler_phrases/<slug>.txt` の `[degraded]` の節）を話す。定型句は前もって WAV を作っておけば合成せずに鳴る（`scripts/generate_filler_cache.py`）。失敗の連続は `system.degraded` として V2 の `/status` に赤い帯で出す（OBS の吹き出しには出さない）。
 - **OBS 立ち絵連携** (`obs.py`) — OBS WebSocket でキャラの pose/emotion ソースを切り替え、発話タイミングと同期。
 - **VAD（発話検知）** (`audio_io.py`) — WebRTC VAD（推奨、`aggressiveness` 0–3）または RMS 閾値方式。
 - **配信文脈** (`stream_context.py`) — 「今日の配信内容」を全キャラのシステムプロンプトに重ねる（下記参照）。
@@ -553,8 +554,11 @@ L2 はすべて Event Envelope (v0.1) でラップし、publish 前にスキー�
 | `character.status.update` | キャラ内部状態（7 状態 + metadata） | V2（`/status` dashboard） |
 | `dispatcher.queue.update` | wake_event キュー状態（運用デバッグ用） | V2（デバッグ HUD） |
 | `dispatcher.handraise.update` | 挙手中キャラ + 連続却下 cooldown（運用デバッグ用） | V2（デバッグ HUD） |
+| `system.degraded` | 劣化の帯。payload は `kind` / `count` / `model` / `status` の 4 項目だけ（例外の本文は入れない。`count` 0 は回復） | V2（`/status` の赤い帯）・C2 |
 
 links による因果: `llm.final.links = [utterance.final.event_id]`、`tts.done.links = [llm.final.event_id]`。
+
+`system.degraded` の `kind` は 10 種（`router_none`、`filler_none`、`agent_fallback`、`collab_error`、`empty_response`、`refusal`、`tts_error`、`pipeline_error`、`publish_fail`、`obs_disconnected`）。失敗が始まったときと回復はすぐ、続く間は 30 秒に 1 回まで送り、続いている帯は 60 秒ごとに送り直す（V2 は 180 秒更新の無い帯を消す）。`router_none` と `filler_none` は 2 回続いてから送る。`publish_fail` は Redis が戻った後に、失った件数を 1 回だけ送る。定型句を話したターンの `llm.final` は `answer_mode` が `degraded` になる。
 
 ---
 
@@ -596,6 +600,7 @@ echo "L2_STREAM_CONTEXT_FILE=./data/stream_context/20260506_01.md" >> .env
 - **別のマイク/スピーカーを使う**: `uv run python -c "import sounddevice; print(sounddevice.query_devices())"` で番号を確認し `--device N` または `L2_AUDIO_DEVICE` を指定。
 - **VOICEPEAK が並列実行エラー/クラッシュ**: 1 プロセス制限のためフィラーと本応答が衝突しうる。`L2_VOICEPEAK_RETRY_WAIT_SEC` / `L2_VOICEPEAK_MAX_RETRIES`（既定 1.0s × 8 回）で自動リトライ。
 - **LangSmith 401 警告**: `.env` に `LANGSMITH_TRACING=false` を明示する（`langsmith` は `langgraph` の依存として入る）。
+- **V2 の `/status` に赤い帯が出る / キャラが定型句しか話さない**: LLM や TTS の失敗が続いている印。帯の `kind` と HTTP の `status` で見当を付け（401 / 403 は鍵、429 / 529 は混雑や上限、`refusal` は拒否、`tts_error` は TTS エンジン）、L2 のログの `Agent 実行失敗`、`TTS 合成失敗`、`LLM ルーター: 本文の無い応答です` などの行で理由を読む。原因が消えて成功すれば、帯は回復の知らせで消える（L2 が止まっていても 180 秒で消える）。定型句の WAV が無いキャラは、失敗のときにその場で合成し、TTS も止まっていれば音なしになるので、新しい環境では `scripts/generate_filler_cache.py` を一度流しておく。`[degraded]` の節が無いキャラは音なしで続ける（ログと帯だけ）。
 - **`run_dev.ps1` / `run_prod.ps1` が起動前の確認で止まる**: `接続できません` はサービスが起動していない。`HTTP 503` は起動しているが Redis を読めていない（C2 は `reason=consumer_stale` など、V2 は `redis.sub` と `consumer` に理由が出る）。C2 の `reason=append_failing` は、Redis は読めているが DB に書けていない印。原因（DB の読み取り専用、ディスク不足、ロックなど）を取り除く。C2 は書けなかった発話を ack せずに待って読み直しているので、原因が消えれば再起動しなくても続きから追いつき、503 も消える（C2 の README の `/health` の節を参照）。`'aibyss:events-dev' を読んでいます` は別のモードのサービスが動いているので、止めて起動し直す（V2 のポートは dev と prod で同じ）。`/health が stream を返しません` は古いプロセスなので、同じく起動し直す。`HTTP 200。status が ok でも disabled でもなく` と `JSON でない応答` は、ポートに別のサービスがいる印。`aibyss-workspace/scripts/aibyss.ps1 status` で全体を確かめる。C2 も V2 も置かない構成なら `-SkipHealthCheck`。
 - **`REDIS_STREAM_KEY が未設定か空です` で `run_dev.ps1` が止まる**: `.env.dev` に `REDIS_STREAM_KEY=aibyss:events-dev` を書く（`.env.dev.example` を参照）。止めるのは、未設定だと `bus` が本番の `aibyss:events` へ publish するため。
 

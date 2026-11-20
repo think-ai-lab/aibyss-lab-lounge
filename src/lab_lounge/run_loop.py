@@ -36,7 +36,10 @@ run_loop.py — ウェイクワード → 録音 → STT → Pipeline → TTS �
 
 フォールバック:
     - 無音 / 録音失敗 → 次のループへ
-    - STT / LLM / TTS 失敗 → 警告ログ → 次のループへ
+    - STT 失敗 → 警告ログ → 次のループへ
+    - LLM / TTS 失敗 → キャラの定型句 (data/filler_phrases の [degraded]) で会話を続ける。
+      ターンが例外で終わっても (Pipeline 失敗)、定型句を鳴らしてから次のループへ
+    - 劣化 (失敗の連続) は system.degraded として V2 の /status の赤い帯に出す (degradation.py)
 """
 
 import argparse
@@ -52,13 +55,14 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+from . import degradation
 from .audio_io import RecordError, SilenceError, play_audio_file, record_to_file
 from .bus import publish
 from .character_status import CharacterStatus, CharacterStatusManager
 from .emitter import _transcribe_audio
-from .events import build_bubble_update, build_character_status_update
+from .events import build_bubble_update, build_character_status_update, build_system_degraded
 from .log_setup import setup_logging
-from .pipeline import PipelineResult, run_pipeline
+from .pipeline import PipelineResult, _get_tts_mode, run_pipeline
 from .stream_context import load_stream_context
 from .wake_word import WakeWordResult
 
@@ -490,6 +494,78 @@ def _run_filler_safe(slug: str, stop_event: threading.Event, user_text: str = ""
         logger.warning("フィラー再生エラー: %s", exc)
 
 
+# ─── 劣化の帯と、失敗のターンの定型句 ───────────────────────────────
+
+
+def _make_degraded_publisher(stream_id: str, session_id: str):
+    """degradation.configure に渡す publisher を作る。セッションの識別子はこのクロージャに閉じ込める。
+
+    WHY ここで閉じ込める: degradation は router、filler、graph、bus などから呼ばれ、セッションを知らない
+    (知らせるために引数を各所へ通すと、呼び出しの形が全部変わる)。送り方は run_loop の 1 か所で決める。
+
+    publish の例外 (Redis が落ちているなど) は degradation が受けて WARNING にし、publish_fail には数えない。
+    trace_id は毎回新しくする (劣化は特定のターンに紐付かない。dispatcher.queue.update などと同じ)。
+    """
+
+    def publish_degraded(event_type: str, payload: dict) -> None:
+        if event_type != degradation.EVENT_TYPE:
+            raise ValueError(f"知らない event_type です: {event_type!r}")
+        publish(build_system_degraded(
+            payload["kind"], payload["count"], payload["model"], payload["status"],
+            stream_id=stream_id, session_id=session_id, trace_id=_new_uuid(),
+        ))
+
+    return publish_degraded
+
+
+def _degraded_speaker(speaker_hint: str | None) -> str:
+    """失敗のターンで定型句を話すキャラの slug。wake の結果が無い・知らない名前なら既定のキャラ。"""
+    from .characters import get_character, get_default_character
+
+    if speaker_hint:
+        try:
+            return get_character(speaker_hint).slug
+        except KeyError:
+            pass
+    return get_default_character().slug
+
+
+def _queue_degraded_line(speaker_hint: str | None, on_tts_chunk) -> str:
+    """ターンが例外で終わったとき (最後の砦) に、キャラの定型句を再生キューへ渡す。
+
+    音声は filler.prepare_degraded_audio で用意する (前もって作った WAV の写し。無ければ、本物の TTS のときだけ
+    文面を合成する)。定型句も音も無ければ何もしない (ログと帯だけ)。例外は外へ出さない。
+
+    Args:
+        speaker_hint: wake で分かったキャラ (無ければ既定のキャラが話す)
+        on_tts_chunk: このターンの _on_tts_chunk (フィラーを止めてから再生キューへ入れる)。None (再生しない) なら何もしない
+
+    Returns:
+        再生キューへ渡した文面。渡せなければ空文字
+    """
+    if on_tts_chunk is None:
+        return ""
+    try:
+        from .filler import prepare_degraded_audio, select_degraded_line
+
+        slug = _degraded_speaker(speaker_hint)
+        line = select_degraded_line(slug)
+        if line is None:
+            logger.warning("定型句がありません [character=%s]。音なしで続けます。", slug)
+            return ""
+        use_real_tts, _, _, _, output_dir = _get_tts_mode()
+        audio = prepare_degraded_audio(slug, line, output_dir, allow_synthesis=use_real_tts)
+        if audio is None:
+            logger.warning("定型句の音声を用意できませんでした [character=%s]。音なしで続けます。", slug)
+            return ""
+        on_tts_chunk(audio.url, line.text, True, slug)
+        logger.info("定型句で続けます [character=%s]: kind=pipeline_error text=%r", slug, line.text)
+        return line.text
+    except Exception as exc:  # noqa: BLE001 - 最後の砦の中の失敗で、ループを止めない
+        logger.warning("定型句を鳴らせませんでした: %s: %s", type(exc).__name__, exc)
+        return ""
+
+
 def _run_playback_worker(
     q: queue.Queue,
     *,
@@ -809,6 +885,11 @@ def run_loop(
         session_stream_id, session_id_root,
     )
 
+    # ─── 劣化の帯 (system.degraded → V2 の /status) の送り先 ──────────────
+    # router / filler / graph / bus などが記録した劣化を、このセッションの識別子で publish する。
+    # 登録より前に記録した失敗 (起動の途中など) は、ここで送られる (degradation.configure を参照)。
+    degradation.configure(_make_degraded_publisher(session_stream_id, session_id_root))
+
     # ─── 配信文脈の読み込み (起動時1回) ────────────────────────────
     # 「今日の配信内容」(data/stream_context/current.md) を読み込み、
     # 全ターンの run_pipeline() に同じ値を渡す。
@@ -1086,6 +1167,11 @@ def run_loop(
     turn = 0
     try:
         while max_turns is None or turn < max_turns:
+            # ─── 0. 続いている劣化の帯を送り直す (60 秒ごと) ─────────
+            # WHY ループの頭: V2 は 180 秒更新の無い帯を消す。wake を待つ間 (wake_timeout ごとに 1 周) も含めて、
+            # 失敗が続いている帯を残す。送り直しが要らなければ、ロックも取らずに戻る。
+            degradation.tick()
+
             # ─── 1. 起動トリガー ────────────────────────────────
             speaker_hint: str | None = None
             input_text: str | None = None
@@ -1343,20 +1429,29 @@ def run_loop(
                 )
             except Exception as exc:
                 logger.error("Pipeline 失敗: %s", exc)
+                # 最後の砦: 無音でターンを消さず、キャラの定型句を話す (帯は pipeline_error)。
+                # graph の中で受けきれなかった失敗 (ツール無効時の単一ノードの例外、routing の失敗など) がここへ来る。
+                degradation.record_failure("pipeline_error", status=degradation.http_status_of(exc))
+                spoken = _queue_degraded_line(
+                    speaker_hint, _on_tts_chunk if _playback_queue is not None else None,
+                )
                 _filler_stop.set()
                 if _filler_thread is not None:
                     _filler_thread.join(timeout=0.5)
                 if _playback_queue is not None:
                     _playback_queue.put(None)
                 if _playback_thread is not None:
-                    _playback_thread.join(timeout=5)
+                    # 定型句を渡したときは、鳴り終わって done の吹き出しを出すまで待つ (次のターンの音と重ねない)。
+                    # 上限を置くのは、再生の装置が詰まってもループを止めないため。
+                    _playback_thread.join(timeout=30 if spoken else 5)
                 # Pipeline 例外時の bubble 閉じは V2 の 30 秒安全弁に委ねる
-                # (speaker_hint が不確定なケースもあり、補填 done は見送り)
+                # (speaker_hint が不確定なケースもあり、補填 done は見送り。定型句を鳴らしたときは再生の後始末が done を出す)
                 # bg-continuous: routing_paused を解除して dispatcher を IDLE に戻す。
                 # これがないと次ターンの wait_for_next_event が永続的に blocking する。
                 # ログ強化 L-4: 失敗 path でも speaker_hint があれば slug context として渡す
                 _bg_cleanup_pipeline(completed_slug=speaker_hint)
                 continue
+            degradation.record_ok("pipeline_error")
 
             # LLM 応答を表示 + ログ記録
             llm_ev = next((ev for ev in result.events if ev["type"] == "llm.final"), None)
