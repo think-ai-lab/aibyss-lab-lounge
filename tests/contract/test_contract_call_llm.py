@@ -85,6 +85,19 @@ def test_openai_empty_length_is_empty_with_the_reason(fake_llm):
     assert (result.text, result.finish_reason) == ("", "length")
 
 
+def test_openai_refusal_is_empty_with_refusal_as_the_reason(fake_llm):
+    """OpenAI の拒否（finish_reason は stop のまま、message.refusal に拒否の文）は、finish_reason を refusal にする。
+
+    WHY: Agent のフォールバックがこれを受けたとき、本文の無い普通の応答と拒否を見分け、拒否を同じモデルで
+         再試行しないため（graph._after_agent_failure）。拒否の文面は本文にしない。
+    """
+    fake_llm.scene("openai", "refusal")
+
+    result = call_llm("やあ", model=_MODELS["openai"], provider="openai")
+
+    assert (result.text, result.finish_reason) == ("", "refusal")
+
+
 def test_google_max_tokens_without_text_is_empty_with_the_reason(fake_llm):
     fake_llm.scene("google", "max_tokens_no_text")
 

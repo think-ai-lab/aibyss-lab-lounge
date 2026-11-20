@@ -228,6 +228,25 @@ class TestFinishReason:
         assert llm_mod._finish_reason(SimpleNamespace()) == "stop"
         assert llm_mod._finish_reason(MagicMock()) == "stop"
 
+    def test_openai_refusal_is_read_as_refusal(self):
+        """OpenAI の拒否は finish_reason が stop のまま additional_kwargs["refusal"] に入る。refusal に読み替える。"""
+        response = SimpleNamespace(
+            response_metadata={"finish_reason": "stop"}, additional_kwargs={"refusal": "I can't help with that."},
+        )
+        assert llm_mod._finish_reason(response) == "refusal"
+
+    @pytest.mark.parametrize("extra", [{}, {"refusal": None}, {"refusal": ""}, MagicMock()])
+    def test_no_refusal_keeps_the_api_value(self, extra):
+        response = SimpleNamespace(response_metadata={"finish_reason": "stop"}, additional_kwargs=extra)
+        assert llm_mod._finish_reason(response) == "stop"
+
+
+class TestLLMResultDegraded:
+    def test_degraded_defaults_to_none(self):
+        """既存の呼び出し (6 項目の位置引数) はそのまま。degraded は諦めたときだけ入る。"""
+        result = LLMResult("本文", "m", 1, 2, 3, "stop")
+        assert result.degraded is None
+
 
 class TestReadSdkReply:
     """read_sdk_reply: router と filler が SDK を直接呼んだ応答を、SDK の実物の型で読む。"""

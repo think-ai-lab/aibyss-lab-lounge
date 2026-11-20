@@ -18,6 +18,7 @@ graph.py — LangGraph state graph（Agent 対応）
   Anthropic:  uv sync --extra llm-anthropic
 """
 
+import ast
 import concurrent.futures
 import contextvars
 import functools
@@ -26,15 +27,18 @@ import operator
 import os
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Annotated, Any, TypedDict
 
+from . import degradation
 from .character_status import CharacterStatus, CharacterStatusManager
 from .llm import (
     LLMResult,
     call_llm,
+    extract_text,
     get_llm_max_output_tokens,
     get_llm_timeout_config,
+    reason_text,
 )
 
 logger = logging.getLogger(__name__)
@@ -109,6 +113,7 @@ def _get_llm_for_agent(provider: str, model: str):
     (実走 run_loop_20260531_164001 で mimi の step 3 が観測)。per-request timeout +
     自動 retry を付与することで、stall は APITimeoutError として送出され、run_agent の
     except がフォールバック (単一ノード) へ流して配信が自力復帰する。値は env で調整可能。
+    ただし OpenAI の Agent だけは再試行しない (下の分岐の WHY を参照)。
     """
     timeout, max_retries = get_llm_timeout_config("agent")
     # 出力トークン上限 (= 暴走生成の安全弁、None なら上限なし)。reasoning 系モデルが
@@ -134,7 +139,12 @@ def _get_llm_for_agent(provider: str, model: str):
         return ChatAnthropic(**kwargs)
     else:
         from langchain_openai import ChatOpenAI
-        kwargs = {"model": model, "timeout": timeout, "max_retries": max_retries}
+        # WHY 再試行 0 (OpenAI の Agent の経路だけ): gpt-5.5 は道具の結果を受けた次の step で考え続け、出力の上限
+        # (4,096 tokens、約 31 tokens/秒で 130 秒ほど) まで止まらないことがある (2026-11-20 の切り分けで、道具の後の
+        # step 15 回のうち 4 回が 40 秒超)。同じ入力で再試行しても同じように考え続けるので、時間切れ (40 秒) の後の
+        # 再試行は待ちを延ばすだけ (最悪 約 85 秒 → 約 45 秒)。時間切れは 40 秒のまま (後継の候補の道具の後の step が
+        # 34 秒まであったので、縮めると普段の答えを切る)。ほかの提供元と、フォールバック (llm.call_llm) の再試行は今のまま。
+        kwargs = {"model": model, "timeout": timeout, "max_retries": 0}
         if max_out is not None:
             kwargs["max_tokens"] = max_out
         # NOTE: ここでは reasoning_effort を付与しない。
@@ -895,11 +905,12 @@ def run_graph(
                          登録しない。fallback パス専用 (= deadlock 回避)。
 
     Returns:
-        LLMResult
+        LLMResult。Agent の道で諦めたとき (拒否、フォールバックも失敗) は、本文が空で degraded に
+        劣化の種類が入った LLMResult (例外にはしない。_generation_node が定型句に置き換える)
 
     Raises:
         ImportError:  langgraph が未インストール
-        RuntimeError: Graph が result を返さなかった場合
+        RuntimeError: Graph が result を返さなかった場合 (ツール無効時の単一ノードの道)
     """
     # ログ強化 L-2: キャラ識別子を先頭に出して、どのターンの Graph 実行かパッと分かるように
     logger.info(
@@ -908,11 +919,25 @@ def run_graph(
     )
 
     if _is_tools_enabled():
-        agent = _build_agent_graph(
-            provider, model, system_prompt,
-            character_slug=character_slug,
-            disable_tools=disable_tools,
-        )
+        started_at = time.monotonic()
+        try:
+            agent = _build_agent_graph(
+                provider, model, system_prompt,
+                character_slug=character_slug,
+                disable_tools=disable_tools,
+            )
+        except Exception as exc:
+            # 組み立て (モデルのクライアントや create_agent) の失敗も、Agent の失敗と同じくフォールバックへ流す。
+            # WHY: SDK の更新でコンストラクタの引数の検証が厳しくなると、ここで例外になる。以前は run_graph の外へ
+            #      抜け、run_loop の「Pipeline 失敗」でターンが無音のまま消えた。
+            return _after_agent_failure(
+                exc, text, model,
+                provider=provider,
+                system_prompt=system_prompt,
+                character_slug=character_slug,
+                main_turn=True,
+                started_at=started_at,
+            )
         if agent is not None:
             return _run_agent(
                 agent, text, model,
@@ -922,6 +947,7 @@ def run_graph(
                 common=common,
                 system_prompt=system_prompt,
                 status_manager=status_manager,
+                main_turn=True,
             )
 
     # 従来互換: 単一ノード構成
@@ -955,8 +981,13 @@ def _get_agent_invoke_timeout() -> float:
     WHY: per-request timeout (各 LLM 呼出) は HTTP stall を捕捉するが、Agent 内部の
     デッドロックや非 HTTP 系ハングは捕捉できない。本ガードは agent.invoke 全体に
     壁時計上限を課し、どんな原因でも必ず制御を返してフォールバック復帰させる最終防壁。
-    既定 90s は reasoning_effort=low で正常ターンが ~30-40s に収まる前提の保険値で、
-    per-request 40s × (1+retries=1) ≈ 80s を上回りつつ、ハング時の dead air を ~90s に抑える。
+
+    既定 90s の根拠: 1 回の LLM 呼び出しは per-request の上限 (L2_LLM_TIMEOUT_SEC、既定 40s) で切れ、
+    再試行は OpenAI の Agent が 0 回、ほかの提供元が L2_LLM_MAX_RETRIES (既定 1) 回なので、1 step の最悪は
+    約 40s (OpenAI) / 約 80s (ほか)。90s はそれを上回りつつ、ハング時の dead air を抑える値。
+    普段の step は数秒〜十数秒 (2026-11 の計測で、道具の結果を受けた次の step も多くは 16 秒以内)。
+    なお Agent の経路は reasoning_effort を付けない (_get_llm_for_agent を参照) ので、推論の量はモデルの
+    既定のまま。考えすぎた step は per-request の上限で切れ、フォールバックへ流れる。
     env (L2_AGENT_INVOKE_TIMEOUT_SEC) で調整可能。
     """
     return float(os.environ.get("L2_AGENT_INVOKE_TIMEOUT_SEC", "90"))
@@ -1057,6 +1088,205 @@ def _invoke_agent_with_timeout(
         executor.shutdown(wait=False)
 
 
+# ─── Agent の応答の確かめ (空・打ち切り・拒否) と、失敗の後の始末 ───────────
+
+# 出力の上限で切れたことを示す終わった理由 (OpenAI / Anthropic / Gemini)。preflight の点検と同じ集合。
+_TRUNCATED_FINISH = frozenset({"length", "max_tokens", "MAX_TOKENS"})
+# 拒否・安全上の停止を示す終わった理由。OpenAI の message.refusal は llm._finish_reason が "refusal" に読み替える。
+# Gemini の RECITATION (引用の停止) なども、同じ入力で再試行しても同じく止まるので拒否に含める。
+_REFUSAL_FINISH = frozenset({
+    "refusal", "content_filter",
+    "SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "RECITATION", "IMAGE_SAFETY",
+})
+
+
+class _AgentRefused(RuntimeError):
+    """Agent の応答が拒否だった。同じモデルで再試行しない (フォールバックへ流さない)。"""
+
+    def __init__(self, message: str, finish: str | None) -> None:
+        super().__init__(message)
+        self.finish = finish
+
+
+class _AgentNoReply(RuntimeError):
+    """Agent の応答に読み上げられる本文が無かった (空、出力の上限で切れた、JSON の断片など)。フォールバックへ流す。"""
+
+
+def _last_ai_message(messages: Any) -> Any:
+    """messages の最後の AI メッセージを返す (ToolMessage などは飛ばす)。無ければ None。"""
+    for msg in reversed(list(messages or [])):
+        role = getattr(msg, "type", None) or getattr(msg, "role", "")
+        if role in ("ai", "assistant"):
+            return msg
+    return None
+
+
+def _message_finish(msg: Any) -> str | None:
+    """AI メッセージの終わった理由 (finish_reason、無ければ Anthropic の stop_reason)。読めなければ None。"""
+    meta = getattr(msg, "response_metadata", None)
+    if not isinstance(meta, dict):
+        return None
+    return reason_text(meta.get("finish_reason")) or reason_text(meta.get("stop_reason"))
+
+
+def _message_refused(msg: Any) -> bool:
+    """AI メッセージが拒否かどうか。
+
+    拒否の形: Anthropic は stop_reason=refusal、Gemini は finish_reason=SAFETY など、
+    OpenAI は finish_reason が stop のまま additional_kwargs["refusal"] に拒否の文が入る。
+    """
+    if msg is None:
+        return False
+    if _message_finish(msg) in _REFUSAL_FINISH:
+        return True
+    extra = getattr(msg, "additional_kwargs", None)
+    return isinstance(extra, dict) and isinstance(extra.get("refusal"), str) and bool(extra.get("refusal"))
+
+
+def _spoken_text(text: str) -> str:
+    """LLM の応答の文字列から、TTS が読み上げる本文を取り出す (_tts_node と同じ解釈)。
+
+    構造化の応答 (JSON) は response を、そうでなければ文字列そのものを返す。解釈で例外が出たら
+    (emotion や speed の値が数でないなど) 空文字を返す: _tts_node も同じ文字列で例外になり、読み上げられないため。
+    """
+    from .tts import _parse_voicepeak_json
+
+    try:
+        return _parse_voicepeak_json(text)[0]
+    except Exception:  # noqa: BLE001 - 本文があるかどうかだけを知りたい。読めないものは無いものとする
+        return ""
+
+
+def _is_list_repr(text: str) -> bool:
+    """文字列が Python の list の repr かどうか ([{'type': 'thinking', ...}] など)。"""
+    try:
+        return isinstance(ast.literal_eval(text), list)
+    except (ValueError, SyntaxError, TypeError, MemoryError, RecursionError):
+        return False
+
+
+def _unspeakable_reason(spoken: str) -> str | None:
+    """読み上げてはいけない本文なら理由を、読み上げてよければ None を返す。
+
+    読み上げてはいけないもの (preflight の点検の判定と同じ考え方。どれも配信で読み上げてしまった形):
+      - 空、または "None" ({"response": null} が文字列にされたもの)
+      - { や ``` で始まる (切れた JSON や response の無い JSON が、解釈されずに素通りしたもの)
+      - list の repr (thinking のブロックの list が文字列にされたもの)
+      - 「エラー:」で始まる (道具のエラー文が本文に混ざったもの)
+
+    Args:
+        spoken: _spoken_text で取り出した本文
+    """
+    stripped = spoken.strip()
+    if not stripped or stripped == "None":
+        return "本文が空です"
+    if stripped.startswith(("{", "```")):
+        return "JSON の断片です"
+    if stripped.startswith("[") and _is_list_repr(stripped):
+        return "list の repr です"
+    if stripped.startswith("エラー:"):
+        return "エラー文です"
+    return None
+
+
+def _degraded_result(model: str, kind: str, finish_reason: str, started_at: float) -> LLMResult:
+    """本文を出せずに諦めたときの LLMResult (本文は空、degraded に劣化の種類)。"""
+    return LLMResult(
+        text="",
+        model=model,
+        input_tokens=0,
+        output_tokens=0,
+        latency_ms=int((time.monotonic() - started_at) * 1000),
+        finish_reason=finish_reason,
+        degraded=kind,
+    )
+
+
+def _after_agent_failure(
+    exc: Exception,
+    text: str,
+    model: str,
+    *,
+    provider: str,
+    system_prompt: str | None,
+    character_slug: str | None,
+    main_turn: bool,
+    started_at: float,
+) -> LLMResult:
+    """Agent の道が失敗した後の始末。拒否なら再試行せず、それ以外は単一ノードのフォールバックで答える。
+
+    ログは「Agent 実行失敗 [character=<slug>]: <理由>。」で始める (preflight と probe がこの文言で失敗を数える)。
+
+    main_turn (本応答のターン、run_graph から) のとき:
+      - 劣化を記録する。拒否は refusal、それ以外は agent_fallback (status は例外の HTTP status)
+      - 諦めたとき (拒否、フォールバックも例外、フォールバックも拒否) は、例外にせず本文が空の LLMResult
+        (degraded に種類) を返す。_generation_node が定型句に置き換える。以前はフォールバックの例外が
+        run_loop の「Pipeline 失敗」まで抜け、ターンが無音のまま消えた
+    main_turn でないとき (協働先の Agent。ask_character から): 劣化は記録しない (ask_character が
+    collab_error を数える)。諦めたときは今までどおり例外を送出する (ask_character の失敗の道へ。
+    協働先は定型句を話さない)。
+
+    Args:
+        exc:        Agent の道の例外 (_AgentRefused は拒否)
+        started_at: Agent の道を始めた時刻 (time.monotonic)。諦めたときの latency_ms に使う
+    """
+    slug_tag = character_slug or "?"
+    stats = current_turn_stats()
+    if isinstance(exc, _AgentRefused):
+        logger.error(
+            "Agent 実行失敗 [character=%s]: %s。拒否なので同じモデルで再試行しません。",
+            slug_tag, exc,
+        )
+        if stats is not None:
+            stats.speaker = stats.speaker or character_slug
+            stats.path = "agent"
+        if not main_turn:
+            raise exc
+        degradation.record_failure("refusal", model=model)
+        return _degraded_result(model, "refusal", exc.finish or "refusal", started_at)
+
+    logger.error(
+        "Agent 実行失敗 [character=%s]: %s。単一ノードにフォールバック。",
+        slug_tag, exc,
+    )
+    if main_turn:
+        degradation.record_failure("agent_fallback", model=model, status=degradation.http_status_of(exc))
+    # フォールバック: 従来の単一ノード構成 (system_prompt を引き継ぐ)
+    # ログ強化 L-3: caller_slug でログにキャラ識別を残す
+    # provider は元のキャラの provider を使う (旧実装は "openai" 固定で、anthropic/
+    # google キャラが timeout 時に OpenAI へ化けて口調/挙動が変わるバグだった)。
+    if stats is not None:
+        stats.speaker = stats.speaker or character_slug
+        stats.path = "fallback"
+    try:
+        fallback = call_llm(
+            text,
+            model=model,
+            provider=provider,
+            system_prompt=system_prompt,
+            caller_slug=character_slug,
+        )
+    except Exception as fallback_exc:
+        if not main_turn:
+            raise
+        logger.error(
+            "フォールバックも失敗しました [character=%s]: %s: %s。定型句で続けます。",
+            slug_tag, type(fallback_exc).__name__, fallback_exc,
+        )
+        return _degraded_result(model, "agent_fallback", "error", started_at)
+    if stats is not None:
+        stats.add_fallback_result(fallback)
+    if main_turn and fallback.finish_reason in _REFUSAL_FINISH and not fallback.text.strip():
+        # Gemini の SAFETY は ProviderStrategy の読み取りで例外になり、ここで初めて拒否と分かる。
+        logger.error(
+            "フォールバックも拒否されました [character=%s] (finish_reason=%s)。定型句で続けます。",
+            slug_tag, fallback.finish_reason,
+        )
+        degradation.record_failure("refusal", model=model)
+        return replace(fallback, degraded="refusal")
+    return fallback
+
+
 def _run_agent(
     agent,
     text: str,
@@ -1068,12 +1298,23 @@ def _run_agent(
     common: dict | None = None,
     system_prompt: str | None = None,
     status_manager: "CharacterStatusManager | None" = None,
+    main_turn: bool = False,
 ) -> LLMResult:
     """ReAct Agent を実行し、LLMResult に変換する。
 
     Sprint Axis D Block 3:
     - TD-2 context wrapper 削除 (Agent が自分で retrieve_memory ツールを呼ぶため)
     - BubbleToolCallbackHandler でツール呼び出し時に bubble.update を発行
+
+    応答の確かめ: 次の応答は「Agent 実行完了」の行より前に例外にし、「Agent 実行失敗」の道へ乗せる
+    (_after_agent_failure を参照)。
+      - 拒否 (stop_reason=refusal、SAFETY、OpenAI の refusal): 同じモデルで再試行しない
+      - 読み上げられる本文が無い (空、JSON の断片など) / 出力の上限で切れた: 単一ノードのフォールバックで答える
+    以前は空の応答 (推論で上限を使い切った OpenAI の length など) を成功として返し、ターンが無音になった。
+
+    Args:
+        main_turn: 本応答のターンなら True (run_graph が渡す)。劣化を記録し、諦めたときは例外でなく
+                   本文が空の LLMResult (degraded 付き) を返す。協働先の Agent (ask_character) は False のまま
     """
     t0 = time.monotonic()
 
@@ -1171,27 +1412,13 @@ def _run_agent(
 
         # フォールバック: messages の最後の AI メッセージから応答テキストを抽出
         # (response_format 未指定 / 構造化出力 fail-open / 旧 API 互換のため)
-        if structured is None:
-            final_messages = result.get("messages", [])
-            if final_messages:
-                # 最後の AI メッセージを探す（ToolMessage をスキップ）
-                for msg in reversed(final_messages):
-                    role = getattr(msg, "type", None) or getattr(msg, "role", "")
-                    if role in ("ai", "assistant"):
-                        content = getattr(msg, "content", "")
-                        # Gemini はリスト形式で返すことがある
-                        if isinstance(content, list):
-                            text_parts = []
-                            for part in content:
-                                if isinstance(part, dict) and part.get("type") == "text":
-                                    text_parts.append(part.get("text", ""))
-                                elif isinstance(part, str):
-                                    text_parts.append(part)
-                            response_text = "".join(text_parts)
-                        else:
-                            response_text = str(content)
-                        usage = getattr(msg, "usage_metadata", None) or {}
-                        break
+        # 最後の AI メッセージを探す（ToolMessage をスキップ）
+        last_ai = _last_ai_message(result.get("messages", []))
+        if structured is None and last_ai is not None:
+            # content は文字列のことも、ブロックの list (Gemini、thinking つきの Anthropic) のこともある。
+            # text のブロックだけを読む (llm.extract_text)。
+            response_text = extract_text(getattr(last_ai, "content", ""))
+            usage = getattr(last_ai, "usage_metadata", None) or {}
 
         # usage tokens は messages 内の最後の AIMessage から取得 (structured_response
         # 取得時でも同じ messages 配列に含まれている)
@@ -1201,6 +1428,18 @@ def _run_agent(
                         getattr(msg, "role", "") in ("ai", "assistant"):
                     usage = getattr(msg, "usage_metadata", None) or {}
                     break
+
+        # 空・打ち切り・拒否は、「Agent 実行完了」の行より前に例外にし、下の except の「Agent 実行失敗」の道へ乗せる。
+        # WHY この順: preflight と probe は「Agent 実行完了」の行を成功として数える。読み上げられない応答を
+        # 成功の行に残すと、点検が緑のまま配信で無音になる。
+        finish = _message_finish(last_ai)
+        if structured is None and _message_refused(last_ai):
+            raise _AgentRefused(f"モデルが応答を拒みました (finish_reason={finish or '-'})", finish)
+        problem = _unspeakable_reason(_spoken_text(response_text))
+        if problem is not None:
+            raise _AgentNoReply(f"読み上げられる本文がありません: {problem} (finish_reason={finish or '-'})")
+        if structured is None and finish in _TRUNCATED_FINISH:
+            raise _AgentNoReply(f"応答が出力の上限で切れました (finish_reason={finish})")
 
         # Phase 0.5-F-6-f: text 60 文字省略を廃止、全文を %r で出力。
         # 「LLM が返した JSON が想定外フォーマット → parse 失敗 → hang」仮説の
@@ -1219,40 +1458,31 @@ def _run_agent(
             stats.speaker = stats.speaker or character_slug
             stats.path = "agent"
             stats.source = source
+        if main_turn:
+            degradation.record_ok("agent_fallback")
+            degradation.record_ok("refusal")
         return LLMResult(
             text=response_text,
             model=model,
             input_tokens=usage.get("input_tokens", 0),
             output_tokens=usage.get("output_tokens", 0),
             latency_ms=latency_ms,
+            # 完全な応答 (読み上げられる本文があり、切れていない) なので stop に揃える。構造化の応答では
+            # 最後のメッセージの理由が tool_calls / tool_use になるが、llm.final の読み手にとっては完全な応答。
             finish_reason="stop",
         )
     except Exception as exc:
         # 時間切れで残った Agent のスレッドが、後から TurnStats へ足さないようにする (フォールバックの前に止める)。
         if handler is not None:
             handler.detach_stats()
-        logger.error(
-            "Agent 実行失敗 [character=%s]: %s。単一ノードにフォールバック。",
-            character_slug or "?", exc,
-        )
-        # フォールバック: 従来の単一ノード構成 (system_prompt を引き継ぐ)
-        # ログ強化 L-3: caller_slug でログにキャラ識別を残す
-        # provider は元のキャラの provider を使う (旧実装は "openai" 固定で、anthropic/
-        # google キャラが timeout 時に OpenAI へ化けて口調/挙動が変わるバグだった)。
-        stats = current_turn_stats()
-        if stats is not None:
-            stats.speaker = stats.speaker or character_slug
-            stats.path = "fallback"
-        fallback = call_llm(
-            text,
-            model=model,
+        return _after_agent_failure(
+            exc, text, model,
             provider=provider,
             system_prompt=system_prompt,
-            caller_slug=character_slug,
+            character_slug=character_slug,
+            main_turn=main_turn,
+            started_at=t0,
         )
-        if stats is not None:
-            stats.add_fallback_result(fallback)
-        return fallback
 
 
 # ═══════════════════════════════════════════════════════════════════

@@ -21,7 +21,7 @@ import logging
 import pytest
 
 from fake_llm import tool_schemas
-from lab_lounge import graph
+from lab_lounge import degradation, graph
 from lab_lounge.characters import get_character
 
 # 今の 4 人の、構造化の戦略。tool_choice は記録した要求に載った値。
@@ -125,9 +125,13 @@ def test_parallel_tool_calls_are_disabled_on_the_wire(agent_env, slug, banned):
     assert banned(sent.body), {k: sent.body.get(k) for k in ("parallel_tool_calls", "tool_choice")}
 
 
-@pytest.mark.xfail(raises=AssertionError, reason="AGENT-04, OAI-09: ToolStrategy で本文が空の length が返ると、空の応答をそのまま返す。finish_reason を見てフォールバックへ流す")
-def test_openai_empty_length_falls_back(agent_env):
-    """OpenAI が推論で上限を使い切って本文が空なら、単一ノードのフォールバックで答える。"""
+def test_openai_empty_length_falls_back(agent_env, caplog):
+    """OpenAI が推論で上限を使い切って本文が空なら、単一ノードのフォールバックで答える（AGENT-04、OAI-09）。
+
+    WHY: mimi（gpt-5.5）は道具の結果を受けた次の step で出力の上限まで考え続け、本文の無い length を返すことがある
+         （2026-11-20 の切り分けで 15 回中 1 回）。以前はそれを成功として返し、ターンが無音になった。
+    WHY ログも見る: 空の応答は「Agent 実行完了」の行より前に失敗にする（preflight と probe はその行を成功と数える）。
+    """
     provider, model = _model_of("mimi")
     agent_env.llm.script(model, ["empty_length"])
     agent_env.llm.scene(provider, "ok", text="フォールバックです")
@@ -135,14 +139,17 @@ def test_openai_empty_length_falls_back(agent_env):
     result = _run(agent_env, "mimi")
 
     assert result.text == "フォールバックです"
+    messages = [r.getMessage() for r in caplog.records]
+    assert any(m.startswith("Agent 実行失敗 [character=mimi]") and "finish_reason=length" in m for m in messages)
+    assert not any(m.startswith("Agent 実行完了 ") for m in messages)
+    assert degradation.snapshot()["agent_fallback"]["model"] == model
 
 
-@pytest.mark.xfail(raises=ValueError, reason="AGENT-03: Agent の組み立て（モデルの構築や create_agent）の例外が run_graph の外へ抜ける。組み立ても try に入れてフォールバックへ流す")
 def test_agent_build_failure_falls_back(agent_env, monkeypatch):
-    """Agent の組み立てで例外が出ても、単一ノードのフォールバックで答える。
+    """Agent の組み立てで例外が出ても、単一ノードのフォールバックで答える（AGENT-03）。
 
     WHY 組み立てを壊す: SDK の更新で、コンストラクタの引数の検証が厳しくなると、ここで例外になる。
-         その経路は今、例外がターンの外へ抜け、キャラが黙る。
+         以前は例外がターンの外へ抜け、キャラが黙った。
     """
     provider, model = _model_of("mimi")
     agent_env.llm.scene(provider, "ok", text="フォールバックです")
@@ -155,3 +162,95 @@ def test_agent_build_failure_falls_back(agent_env, monkeypatch):
     result = _run(agent_env, "mimi")
 
     assert result.text == "フォールバックです"
+
+
+def test_openai_bad_request_falls_back_with_the_status(agent_env):
+    """道具の後の step の 400 も、フォールバックで答える。帯（agent_fallback）には HTTP の status だけを載せる。
+
+    WHY 400: mimi は出力の上限に届くと、決められた道具の呼び出し（tool_choice="required"）を書けずに 400 になる
+         ことがある（2026-11-20 の切り分けで 15 回中 2 回）。
+    """
+    provider, model = _model_of("mimi")
+    agent_env.llm.script(model, [("http_error", {"status": 400, "message": "fake bad request"})])
+    agent_env.llm.scene(provider, "ok", text="フォールバックです")
+
+    result = _run(agent_env, "mimi")
+
+    assert result.text == "フォールバックです"
+    assert degradation.snapshot()["agent_fallback"] == {"count": 1, "model": model, "status": 400, "sent": True}
+
+
+@pytest.mark.parametrize("slug", ["mimi", "sakura"])
+def test_refusal_is_not_retried_and_gives_up_quietly(agent_env, caplog, slug):
+    """拒否は同じモデルで再試行せず、本文が空の結果（degraded="refusal"）を返す。定型句への置き換えは後段。
+
+    WHY 再試行しない: 同じ入力の拒否は、何度送っても拒否になる。待ち時間と費用だけが増える。
+    mimi（OpenAI）は finish_reason が stop のまま message.refusal に、sakura（Anthropic）は stop_reason=refusal に出る。
+    """
+    provider, model = _model_of(slug)
+    agent_env.llm.scene(provider, "refusal")
+
+    result = _run(agent_env, slug)
+
+    assert (result.text, result.degraded) == ("", "refusal")
+    assert len(agent_env.llm.requests_for(provider, model)) == 1, "拒否を再試行している"
+    assert degradation.snapshot()["refusal"]["count"] == 1
+    assert any(r.getMessage().startswith(f"Agent 実行失敗 [character={slug}]") for r in caplog.records)
+
+
+def test_gemini_safety_falls_back_once_then_gives_up(agent_env):
+    """Gemini の SAFETY は構造化の読み取りで例外になり、フォールバックで初めて拒否と分かる。そこで諦める。"""
+    provider, model = _model_of("chisame")
+    agent_env.llm.scene(provider, "safety")
+
+    result = _run(agent_env, "chisame")
+
+    assert (result.text, result.degraded, result.finish_reason) == ("", "refusal", "SAFETY")
+    assert len(agent_env.llm.requests_for(provider, model)) == 2  # Agent の 1 回とフォールバックの 1 回
+
+
+def test_fallback_failure_gives_up_without_raising(agent_env):
+    """Agent もフォールバックも失敗したら、例外を出さずに本文が空の結果（degraded="agent_fallback"）を返す。
+
+    WHY: 以前はフォールバックの例外が run_loop の「Pipeline 失敗」まで抜け、ターンが無音のまま消えた。
+         課金切れや無効な鍵では、Agent とフォールバックが同じ理由で必ず続けて失敗する。
+    """
+    provider, model = _model_of("mimi")
+    agent_env.llm.scene(provider, "http_error", status=401, message="fake invalid key")
+
+    result = _run(agent_env, "mimi")
+
+    assert (result.text, result.degraded) == ("", "agent_fallback")
+    assert degradation.snapshot()["agent_fallback"]["status"] == 401
+
+
+def test_agent_success_recovers_the_band(agent_env):
+    """Agent が答えたら、agent_fallback の帯を回復（count 0）で消す。"""
+    sent: list[dict] = []
+    degradation.configure(lambda _event_type, payload: sent.append(payload))
+    provider, model = _model_of("mimi")
+    agent_env.llm.script(model, [("http_error", {"status": 500, "message": "fake server error"})])
+    agent_env.llm.scene(provider, "ok", text="こんにちは")
+
+    _run(agent_env, "mimi")
+    _run(agent_env, "mimi")
+
+    assert [(p["kind"], p["count"]) for p in sent] == [("agent_fallback", 1), ("agent_fallback", 0)]
+
+
+@pytest.mark.parametrize("slug, agent_requests", [("mimi", 1), ("sakura", 2)])
+def test_only_the_openai_agent_does_not_retry(agent_env, monkeypatch, slug, agent_requests):
+    """OpenAI の Agent の要求だけは再試行しない。ほかの提供元の Agent は L2_LLM_MAX_RETRIES のまま再試行する。
+
+    WHY: mimi（gpt-5.5）は考えすぎて時間切れになると、同じ入力の再試行でも同じく考え続ける。再試行は待ちを
+         延ばすだけなので、OpenAI の Agent だけ 0 にした（最悪の待ちが約 85 秒から約 45 秒へ）。
+    数え方: Agent の要求は tools を持ち、フォールバックの要求は持たない。
+    """
+    monkeypatch.setenv("L2_LLM_MAX_RETRIES", "1")
+    provider, model = _model_of(slug)
+    agent_env.llm.scene(provider, "http_error", status=500, message="fake server error")
+
+    _run(agent_env, slug)
+
+    sent = agent_env.llm.requests_for(provider, model)
+    assert len([r for r in sent if r.body.get("tools")]) == agent_requests

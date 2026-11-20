@@ -13,7 +13,7 @@ llm.py — LLM アダプタ
   - 本文: extract_text で、content の text のブロックだけをつなぐ（thinking などは読まない。None は空文字）
   - 終わった理由（finish_reason）: response_metadata の finish_reason、無ければ stop_reason（Anthropic）、
     どちらも無ければ "stop"。値は各社の綴りのまま（OpenAI: stop / length、Anthropic: end_turn / max_tokens /
-    refusal、Gemini: STOP / MAX_TOKENS / SAFETY）
+    refusal、Gemini: STOP / MAX_TOKENS / SAFETY）。OpenAI の拒否（message.refusal）だけは "refusal" に読み替える
 
 【拡張方法】
   provider を追加する場合は _PROVIDERS ディクショナリに関数を登録する。
@@ -96,9 +96,10 @@ def get_llm_max_output_tokens() -> int | None:
         L2_LLM_MAX_OUTPUT_TOKENS の整数値 (既定 4096)。"0" / 空文字 / 負値は None
         (= 上限なし、opt-out) を返す。
 
-    注意: 正常な可視出力は ~250-400 トークン程度 (= 既定 4096 は十分な余裕)。上限超過時は
-    finish_reason=length で打ち切られ、構造化出力の JSON が壊れて呼出元のフォールバックに
-    流れる。極端に長い応答を出したい用途では env で引き上げる。
+    注意: 正常な可視出力は ~250-400 トークン程度 (= 既定 4096 は十分な余裕)。上限に達すると
+    応答が途中で切れ、finish_reason が length (OpenAI) / max_tokens (Anthropic) / MAX_TOKENS (Gemini)
+    になる (推論だけで使い切ると本文は空)。Agent の経路は、空の応答や切れた応答を単一ノードの
+    フォールバックへ流す (graph._run_agent)。極端に長い応答を出したい用途では env で引き上げる。
     """
     raw = os.environ.get("L2_LLM_MAX_OUTPUT_TOKENS", "4096").strip()
     if not raw:
@@ -123,7 +124,9 @@ class LLMResult:
         output_tokens: 出力のトークン数（読めなければ 0）
         latency_ms:    呼び出しの所要時間
         finish_reason: 応答が終わった理由。各社の綴りのまま（モジュールの説明を参照）。
-                       上限で切れたら length / max_tokens / MAX_TOKENS になる
+                       上限で切れたら length / max_tokens / MAX_TOKENS、拒否は refusal / SAFETY など
+        degraded:      本文を出せずに諦めたときの劣化の種類（"agent_fallback" / "refusal"）。普段は None。
+                       graph._run_agent が本応答のターンで設定し、graph._generation_node が定型句に置き換える
     """
 
     text: str
@@ -132,6 +135,7 @@ class LLMResult:
     output_tokens: int
     latency_ms: int
     finish_reason: str
+    degraded: str | None = None
 
 
 # ─── 応答の読み方 ─────────────────────────────────────────────────
@@ -218,9 +222,16 @@ def _finish_reason(response: Any) -> str:
     OpenAI と Gemini は finish_reason、Anthropic（langchain-anthropic）は stop_reason にだけ入れる。
     以前は finish_reason だけを読んでいたので、Anthropic は max_tokens で切れても常に "stop" になっていた。
 
+    OpenAI の拒否は finish_reason が stop のまま、拒否の文が message.refusal（LangChain では
+    additional_kwargs["refusal"]）に入る。これだけは "refusal" に読み替える（Anthropic の stop_reason と同じ綴り）。
+    呼び出し元が「本文の無い普通の応答」と拒否を見分け、拒否を同じモデルで再試行しないため。
+
     Returns:
-        各社の綴りのままの理由。どちらも無ければ "stop"
+        各社の綴りのままの理由（OpenAI の拒否は "refusal"）。どちらも無ければ "stop"
     """
+    extra = getattr(response, "additional_kwargs", None)
+    if isinstance(extra, dict) and isinstance(extra.get("refusal"), str) and extra["refusal"]:
+        return "refusal"
     meta = getattr(response, "response_metadata", None)
     if not isinstance(meta, dict):
         return "stop"
