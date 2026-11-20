@@ -1594,8 +1594,8 @@ def _tracing_state() -> str:
 def _check_obs(report: Report, characters: list[Any]) -> None:
     """OBS への接続と立ち絵の有無を、本番と同じ関数で確かめる。
 
-    OBS がなくても配信の主機能は動くので、結果は WARN までに留める。
-    ただし URL の形が不正なときだけは、本番の init_obs が例外で落ちて起動できないので FAIL にする。
+    OBS がなくても配信の主機能は動くので、結果は WARN までに留める。URL の形が不正なときも、本番の init_obs は
+    OBS 連携を無効にして起動を続ける（立ち絵が動かず、V2 の /status に「OBS 未接続」の帯が出る）ので WARN にする。
     接続先と例外文は host / port を含むので表示しない（obs.py と同じ方針）。
 
     WHY: グループがあっても中のソース名が規約と違うと、set_pose は INFO のログだけで何もしない。切替の可否を
@@ -1617,7 +1617,7 @@ def _check_obs(report: Report, characters: list[Any]) -> None:
     try:
         obs._parse_ws_url(url)
     except ValueError:
-        report.add("obs", "FAIL", "L2_OBS_WS_URL の形が不正です。本番は起動できません（値は表示しません）")
+        report.add("obs", "WARN", "L2_OBS_WS_URL の形が不正です。OBS 連携は無効のまま起動します（値は表示しません）")
         return
 
     obs.init_obs()

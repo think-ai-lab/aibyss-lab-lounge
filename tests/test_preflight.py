@@ -8134,27 +8134,31 @@ class TestReadsFlagsLikeProduction:
         check, _, _ = _run_pipeline_check(capture, events=events)
         assert check.status == "FAIL"
 
-    def test_malformed_obs_url_is_a_fail_row(self, isolated, monkeypatch):
-        """接続の失敗と違い、本番は起動できない。WARN のままだと緑で配信が始まらない。"""
+    def test_malformed_obs_url_is_a_warn_row(self, isolated, monkeypatch):
+        """本番は OBS 連携を無効にして起動を続ける（立ち絵が動かないだけ）。接続の失敗と同じ WARN にする。
+
+        FAIL にすると、配信を止めなくてよい設定の誤りで --static が不合格になる。
+        """
         os.environ["L2_OBS_WS_URL"] = "ws://127.0.0.1:abc"
         fake = MagicMock()
         monkeypatch.setitem(sys.modules, "obsws_python", fake)
         report = preflight.Report()
         preflight._check_obs(report, [get_character("mimi")])
         check = _status(report, "obs")
-        assert check.status == "FAIL"
+        assert check.status == "WARN"
         assert "abc" not in check.detail
+        assert report.exit_code() == preflight.EXIT_OK
         fake.ReqClient.assert_not_called()
 
-    def test_production_really_stops_on_a_malformed_obs_url(self, isolated, monkeypatch):
-        """上の FAIL の根拠。init_obs が no-op に直ったら、このテストが落ちるので FAIL を WARN へ下げる。"""
+    def test_production_really_continues_on_a_malformed_obs_url(self, isolated, monkeypatch):
+        """上の WARN の根拠。init_obs がまた例外で止まるようになったら、このテストが落ちるので WARN を FAIL へ戻す。"""
         from lab_lounge import obs
 
         os.environ["L2_OBS_WS_URL"] = "ws://127.0.0.1:abc"
         monkeypatch.setitem(sys.modules, "obsws_python", MagicMock())
         monkeypatch.setattr(obs, "_init_attempted", False)
-        with pytest.raises(ValueError):
-            obs.init_obs()
+        obs.init_obs()  # 例外にならない
+        assert obs._client is None
 
 
 class TestEndpointValues:

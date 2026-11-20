@@ -5,8 +5,11 @@ obs.py — OBS WebSocket クライアント（立ち絵切り替え用）
   - OBS Studio の WebSocket に接続し、立ち絵ソースを show/hide する
   - LLM が返す pose 値（base + キャラ別 special）に応じて、
     指定キャラクターの対応ソースを表示、他ポーズのソースを非表示にする
-  - OBS 未接続時・obsws-python 未インストール時は no-op（warning ログのみ）
+  - OBS 未接続時・obsws-python 未インストール時・URL の形が崩れているときは no-op（warning ログのみ）
     で L2 の主機能はクラッシュしない
+  - URL を設定したのに繋がらない（接続失敗・URL の誤り・パッケージなし）ときは、degradation の
+    obs_disconnected に数え、V2 の /status に「OBS 未接続」の帯を出す。URL を設定していない
+    （OBS を使わない）構成は、選んだ状態なので数えない
 
 【OBS 側の構成】
   Scene: (任意、親シーン名は L2 から意識しない)
@@ -49,6 +52,8 @@ import os
 from typing import Any
 from urllib.parse import urlparse
 
+from . import degradation
+
 logger = logging.getLogger(__name__)
 
 # 全キャラ共通の base 5 個 + キャラ別 special pose の和集合。
@@ -85,6 +90,10 @@ def _parse_ws_url(url: str) -> tuple[str, int]:
     ws://host:port または host:port 形式を (host, port) に分解する。
 
     port 省略時はデフォルト 4455。
+
+    Raises:
+        ValueError: URL の形が崩れている（port が数字でない・範囲外、IPv6 の括弧が閉じていない等）。
+            例外の文面には port の文字列などの値が入るので、呼び出し側は型の名前だけをログへ出すこと
     """
     if "://" not in url:
         url = "ws://" + url
@@ -98,8 +107,11 @@ def init_obs() -> None:
     """
     OBS WebSocket に接続する。起動時に一度呼ぶ。
 
-    L2_OBS_WS_URL 未設定 / obsws-python 未インストール / 接続失敗時は
-    no-op（_client=None のまま）。再呼び出しは無視される。
+    L2_OBS_WS_URL 未設定 / obsws-python 未インストール / URL の形が不正 / 接続失敗時は
+    no-op（_client=None のまま）。例外は外へ出さない。再呼び出しは無視される。
+
+    URL を設定したのに使えない場合（未インストール・形が不正・接続失敗）は obs_disconnected を数え、
+    接続できたら回復を記録する。URL 未設定は、OBS を使わないという選択なので数えない。
     """
     global _client, _connected, _init_attempted
     if _init_attempted:
@@ -118,9 +130,21 @@ def init_obs() -> None:
             "obsws-python 未インストール。OBS 連携は無効。"
             " uv sync --extra obsws でインストール可能。"
         )
+        degradation.record_failure("obs_disconnected")
         return
 
-    host, port = _parse_ws_url(url)
+    # WHY try: URL の形が崩れていると ValueError になり、以前は run_loop の起動が止まっていた。
+    #      OBS は立ち絵のための任意の連携なので、無効にして配信は続ける。
+    #      例外の文面に port などの値が入るため、host / port / URL は出さず、型の名前だけをログへ。
+    try:
+        host, port = _parse_ws_url(url)
+    except ValueError as exc:
+        logger.warning(
+            "L2_OBS_WS_URL の形が不正です。OBS 連携は無効 (%s)。ws://host:port の形で指定してください。",
+            type(exc).__name__,
+        )
+        degradation.record_failure("obs_disconnected")
+        return
     password = os.environ.get("L2_OBS_WS_PASSWORD")
 
     try:
@@ -128,11 +152,13 @@ def init_obs() -> None:
         _connected = True
         # 配信中のコンソール表示で host/port を漏らさないため env var 名のみログ
         logger.info("OBS 接続成功 (env: L2_OBS_WS_URL)")
+        degradation.record_ok("obs_disconnected")
     except Exception as exc:  # noqa: BLE001
         # 例外メッセージに host/port が含まれる可能性があるため type 名のみ表示
         logger.warning("OBS 接続失敗: %s", type(exc).__name__)
         _client = None
         _connected = False
+        degradation.record_failure("obs_disconnected")
 
 
 def _ensure_group_loaded(group_name: str) -> None:
