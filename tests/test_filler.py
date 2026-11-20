@@ -371,10 +371,11 @@ class TestRunFillerLoop:
         assert len(played) == 2
 
     def test_parser_error_falls_back_to_cached_without_killing_the_thread(self, tmp_path):
-        """独り言の JSON の値が壊れていて parser が例外を出しても、キャッシュの continue へ落とす。
+        """parser が例外を出しても、キャッシュの continue へ落とす。
 
         WHY: 以前は parser の呼び出しが try の外にあり、準備のスレッドが例外で止まって filler_ready が立たなかった
-        (待ちのフィラーが本応答まで繰り返される)。speed や emotion の値が数でない JSON で起きる。
+        (待ちのフィラーが本応答まで繰り返される)。speed や emotion の読めない値は parser が捨てるようになり、
+        この例外は出なくなったので、parser を差し替えて例外の道そのものを確かめる。
         """
         cache_dir = tmp_path / "mimi"
         cache_dir.mkdir()
@@ -393,7 +394,8 @@ class TestRunFillerLoop:
 
         with patch("lab_lounge.filler._FILLER_CACHE_DIR", tmp_path), \
              patch("lab_lounge.audio_io.play_audio_file", side_effect=mock_play), \
-             patch("lab_lounge.filler._generate_filler_text", return_value='{"response": "ふふ", "speed": "fast"}'), \
+             patch("lab_lounge.filler._generate_filler_text", return_value='{"response": "ふふ"}'), \
+             patch("lab_lounge.tts._parse_voicepeak_json", side_effect=ValueError("parser が壊れた")), \
              patch("lab_lounge.tts.synthesize") as synthesize, \
              patch("threading.excepthook", lambda args: thread_errors.append(args.exc_type)), \
              patch("time.sleep"):

@@ -196,6 +196,9 @@ _NUMERIC_ENV = (
     ("L2_TTS_IRODORI_TIMEOUT_SEC", float),
     ("L2_TTS_IRODORI_NUM_STEPS", int),
     ("L2_TTS_IRODORI_SEED", int),
+    # VOICEVOX の合成で読む（audio_query と synthesis の時間切れ。octamaid の合成のたびに読む）。
+    ("L2_TTS_VOICEVOX_QUERY_TIMEOUT_SEC", float),
+    ("L2_TTS_VOICEVOX_SYNTH_TIMEOUT_SEC", float),
     # VOICEPEAK の合成で読む。次の 2 つはワーカーのスレッドの中なので、例外で死ぬと合成の呼び出しが永久に待つ。
     ("L2_VOICEPEAK_RETRY_WAIT_SEC", float),
     ("L2_VOICEPEAK_MAX_RETRIES", int),
@@ -316,7 +319,8 @@ _INPUT_VALUE = re.compile(r"\b(input_value|stderr|stdout)=.*")
 
 # 手元の例外の文言に続く、相手の応答やモデルの出力。ここから後ろを切る。全文は問題ログに残る。
 #   HTTP nnn:        tts.py がサイドカーの応答本文を続ける（サーバは入力をエコーしうる）
-#   invalid literal: tts.py の int() がモデルの返した値を続ける（speed や emotion の欄）
+#   invalid literal: 組み込みの int() の失敗は、変換に失敗した値をそのまま続ける。tts.py の speed / emotion は
+#                    読めない値を捨てるようになり、この例外は出なくなったが、ほかの経路への備えとして残す
 _PEER_TEXT = re.compile(r"(HTTP \d{3}|invalid literal for [^:]+):.*", re.S)
 
 # 手元の例外の文言に入る接続先の URL。設定にない接続先の host も、これで伏せられる。
@@ -1211,6 +1215,8 @@ def _numeric_env_use(name: str, characters: list[Any] | None) -> tuple[bool, boo
         return _c2_retriever_enabled(), True
     if name in ("L2_TTS_IRODORI_TIMEOUT_SEC", "L2_TTS_IRODORI_NUM_STEPS", "L2_TTS_IRODORI_SEED"):
         return _tts_engine_use("irodori_vd", characters)
+    if name in ("L2_TTS_VOICEVOX_QUERY_TIMEOUT_SEC", "L2_TTS_VOICEVOX_SYNTH_TIMEOUT_SEC"):
+        return _tts_engine_use("voicevox", characters)
     if name.startswith("L2_VOICEPEAK_"):
         return _tts_engine_use("voicepeak", characters)
     if name == "L2_VAD_AGGRESSIVENESS":
@@ -1814,7 +1820,7 @@ def _validate_filler_answer(text: str) -> str | None:
         data = json.loads(stripped)
     except ValueError:
         return f"JSON として読めません (len={len(text)})"
-    # {" で始まるので data は必ず dict。本番は str() して読むので、null は「None」と読み上げてしまう。
+    # {" で始まるので data は必ず dict。null は本番の抽出器が空文字にするので、読み上げる本文がない。
     response = data.get("response")
     if not (isinstance(response, str) and response.strip()):
         return "JSON に response がありません"
@@ -2369,8 +2375,9 @@ def _spoken_text(raw: str) -> str:
 def _spoken_problems(text: str) -> list[str]:
     """読み上げる本文の問題を挙げる。pipeline、協働、単一ノードの本応答で同じ判定を使う。
 
-    WHY: 本番はこの文字列をそのまま TTS へ渡す。{"response": null} は str() されて「None」と読み上げ、
-         切れた JSON や response のない JSON は _parse_voicepeak_json を素通りして断片を読み上げる。
+    WHY: 本番はこの文字列をそのまま TTS へ渡す。切れた JSON や response のない JSON は _parse_voicepeak_json を
+         素通りして断片を読み上げる。{"response": null} は抽出器が空文字にするので、「空」として見つかる
+         （以前は str(None) の「None」を読み上げた。文字列の「None」も、同じく空として数える）。
     """
     stripped = text.strip()
     if not stripped or stripped == "None":

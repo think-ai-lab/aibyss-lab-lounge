@@ -895,16 +895,36 @@ class TestDegradedTurn:
         payload = update["events"][0]["payload"]
         assert (payload["text"], payload["audio_url"], payload["duration_ms"]) == ("", "", 0)
 
-    def test_broken_json_is_treated_as_a_synthesis_failure(self, tmp_path, cache_dir, published):
-        """speed が数でない JSON は parser が例外になる。合成の失敗と同じく定型句へ (ターンを落とさない)。"""
+    def test_parser_error_is_treated_as_a_synthesis_failure(self, tmp_path, cache_dir, published):
+        """parser が (想定外の理由で) 例外を出しても、合成の失敗と同じく定型句へ (ターンを落とさない)。
+
+        speed や emotion の読めない値は parser が捨てるので、もう例外にならない。例外の道そのものは、
+        parser を差し替えて確かめる。
+        """
         from lab_lounge import degradation
 
-        with patch("lab_lounge.tts.synthesize") as synthesize:
-            update = self._tts(tmp_path, llm_text='{"response": "こんにちは", "speed": "fast"}')
+        with patch("lab_lounge.tts.synthesize") as synthesize, \
+             patch("lab_lounge.tts._parse_voicepeak_json", side_effect=ValueError("parser が壊れた")):
+            update = self._tts(tmp_path, llm_text='{"response": "こんにちは"}')
 
         synthesize.assert_not_called()
         assert update["events"][0]["payload"]["text"] in self._mimi_lines()
         assert "tts_error" in degradation.snapshot()
+
+    def test_unreadable_speed_does_not_stop_the_synthesis(self, tmp_path, published):
+        """speed が数でない JSON でも、本文は合成まで届く (定型句にならず、tts_error も数えない)。"""
+        from lab_lounge import degradation
+
+        result = MagicMock(audio_url="file:///T:/a.wav", chunk_audio_urls=[], duration_ms=100, voice="v",
+                           format="wav", sample_rate=24000, speaker="mimi")
+        text = '{"response": "こんにちは", "speed": "fast"}'
+        with patch("lab_lounge.tts.synthesize", return_value=result) as synthesize:
+            update = self._tts(tmp_path, llm_text=text)
+
+        synthesize.assert_called_once()
+        assert synthesize.call_args.args[0] == text
+        assert update["events"][0]["payload"]["text"] == text
+        assert "tts_error" not in degradation.snapshot()
 
     def test_successful_synthesis_recovers_tts_error(self, tmp_path, published):
         from lab_lounge import degradation

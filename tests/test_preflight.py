@@ -2149,6 +2149,8 @@ class TestNumericEnvCoverage:
         ("L2_TTS_IRODORI_TIMEOUT_SEC", _REAL_TTS),
         ("L2_TTS_IRODORI_NUM_STEPS", _REAL_TTS),
         ("L2_TTS_IRODORI_SEED", _REAL_TTS),
+        ("L2_TTS_VOICEVOX_QUERY_TIMEOUT_SEC", _REAL_TTS),  # octamaid の合成のたびに読む
+        ("L2_TTS_VOICEVOX_SYNTH_TIMEOUT_SEC", _REAL_TTS),
         ("L2_RECORD_SECONDS", {}),  # run_loop の起動で読む
         ("L2_WAKE_TIMEOUT", {}),
         ("L2_SILENCE_THRESHOLD", {"L2_VAD_BACKEND": "webrtc"}),  # .env.example の説明と違い、VAD によらず float() する
@@ -2187,6 +2189,8 @@ class TestNumericEnvCoverage:
         ("L2_TTS_IRODORI_TIMEOUT_SEC", {}),  # ダミー TTS
         ("L2_TTS_IRODORI_NUM_STEPS", {}),
         ("L2_TTS_IRODORI_SEED", {}),
+        ("L2_TTS_VOICEVOX_QUERY_TIMEOUT_SEC", {}),  # ダミー TTS
+        ("L2_TTS_VOICEVOX_SYNTH_TIMEOUT_SEC", {}),
         ("L2_VOICEPEAK_MAX_RETRIES", {}),
         ("L2_VOICEPEAK_OUTPUT_RETRY_MAX_ATTEMPTS", {}),
         ("L2_VAD_AGGRESSIVENESS", {"L2_VAD_BACKEND": "rms"}),
@@ -2206,6 +2210,15 @@ class TestNumericEnvCoverage:
     @pytest.mark.parametrize("name", ["L2_TTS_IRODORI_TIMEOUT_SEC", "L2_TTS_IRODORI_NUM_STEPS", "L2_TTS_IRODORI_SEED"])
     @pytest.mark.parametrize("slug,status", [("mimi", "FAIL"), ("octamaid", "WARN")])
     def test_irodori_values_follow_the_characters_being_checked(self, isolated, name, slug, status):
+        os.environ.update({name: _MARK, **_REAL_TTS})
+        report = preflight.Report()
+        preflight._check_numeric_env(report, [get_character(slug)])
+        assert _status(report, f"flag/{name}").status == status
+
+    @pytest.mark.parametrize("name", ["L2_TTS_VOICEVOX_QUERY_TIMEOUT_SEC", "L2_TTS_VOICEVOX_SYNTH_TIMEOUT_SEC"])
+    @pytest.mark.parametrize("slug,status", [("octamaid", "FAIL"), ("mimi", "WARN")])
+    def test_voicevox_values_follow_the_characters_being_checked(self, isolated, name, slug, status):
+        """VOICEVOX を使うのは octamaid だけ。irodori のキャラだけを点検するときは、誤りを知らせるだけにする。"""
         os.environ.update({name: _MARK, **_REAL_TTS})
         report = preflight.Report()
         preflight._check_numeric_env(report, [get_character(slug)])
@@ -6273,16 +6286,24 @@ class TestSpokenProblems:
     """読み上げる本文の判定。本番はこの文字列をそのまま TTS へ渡すので、pipeline、協働、単一ノードで同じ判定を使う。"""
 
     @pytest.mark.parametrize("text", ["None", " None\n"])
-    def test_collab_null_response_is_empty(self, text):
-        """{"response": null} は本番で str() され、協働でも「None」と読み上げる。"""
+    def test_collab_literal_none_is_empty(self, text):
+        """文字列の「None」は、読み上げる本文として空と同じに扱う。
+
+        {"response": null} は抽出器が空文字にするようになったが、LLM が「None」と文字で書く場合や、
+        別の経路で str(None) が混ざる場合の備えとして、この判定は残す。
+        """
         problems = preflight._chunk_problems([("chisame", text)], "chisame")
         assert any("空" in p for p in problems)
 
-    def test_the_production_parser_turns_null_into_the_word_none(self):
-        """_chunk_problems へ届く文字列を、本番の抽出器で作って確かめる。"""
+    def test_the_production_parser_turns_null_into_empty_text(self):
+        """_chunk_problems へ届く文字列を、本番の抽出器で作って確かめる。
+
+        以前は str(None) の「None」を読み上げた。今は空文字になり、空として FAIL になる。
+        """
         from lab_lounge.tts import _parse_voicepeak_json
 
         spoken = _parse_voicepeak_json(json.dumps({"response": None, "speed": 100, "pose": "neutral"}))[0]
+        assert spoken == ""
         problems = preflight._chunk_problems([("chisame", spoken)], "chisame")
         assert any("空" in p for p in problems)
 
@@ -7546,16 +7567,24 @@ class TestLeakPeerText:
             _construct_lc_result_from_responses_api(response)
         assert not _shows_answer(preflight._describe_exc(caught.value))
 
-    @pytest.mark.parametrize("raw", [{"response": "x", "speed": _LEAK_LONG_BODY}, {"response": "x", "emotion": {"happy": _LEAK_LONG_BODY}}], ids=["speed", "emotion"])
-    def test_model_value_in_a_failed_conversion_is_hidden(self, raw):
-        """本番の _parse_voicepeak_json は int() で読む。組み込みの例外の文言に、モデルの返した値がそのまま載る。"""
-        from lab_lounge.tts import _parse_voicepeak_json
+    def test_model_value_in_a_failed_conversion_is_hidden(self):
+        """組み込みの int() の例外の文言には、変換に失敗した値がそのまま載る。
 
+        本番の _parse_voicepeak_json は、読めない speed / emotion を捨てるようになったので、この例外はもう出ない。
+        ほかの経路で同じ形の例外が出ても、モデルの返した値を行へ出さないことを、素の int() で確かめる。
+        """
         with pytest.raises(ValueError) as caught:
-            _parse_voicepeak_json(json.dumps(raw, ensure_ascii=False))
+            int(_LEAK_LONG_BODY)
         described = preflight._describe_exc(caught.value)
         assert not _shows_answer(described)
         assert "invalid literal for int()" in described
+
+    @pytest.mark.parametrize("raw", [{"response": "x", "speed": _LEAK_LONG_BODY}, {"response": "x", "emotion": {"happy": _LEAK_LONG_BODY}}], ids=["speed", "emotion"])
+    def test_the_production_parser_drops_a_model_value_it_cannot_read(self, raw):
+        """上の例外の元だった入力。例外にせず本文を返すので、点検の行にも値は届かない。"""
+        from lab_lounge.tts import _parse_voicepeak_json
+
+        assert _parse_voicepeak_json(json.dumps(raw, ensure_ascii=False))[0] == "x"
 
     def test_shortened_pydantic_value_leaves_no_fragment(self):
         """pydantic は長い値の中ほどを ... に縮める。全文を探す形だと、前後の断片が残っていても見逃す。"""
@@ -8087,7 +8116,7 @@ class TestReadsFlagsLikeProduction:
     @pytest.mark.parametrize("text,ok", [
         ('{"response": "こんにちは"}', True),
         ("プレーンな文", True),
-        ('{"response": null}', False),  # 本番は str() して「None」と読み上げる
+        ('{"response": null}', False),  # 抽出器が空文字にするので、読み上げるものがない
         ('{"response": ["a"]}', False),  # 本番は "['a']" と読み上げる
         ('{"response": 1}', False),
     ])
@@ -8100,7 +8129,7 @@ class TestReadsFlagsLikeProduction:
         assert check.status == "FAIL"
 
     def test_null_response_reaching_tts_is_empty(self, isolated, capture):
-        """単一ノードの経路で {"response": null} が届くと、本番は「None」と読み上げる。"""
+        """単一ノードの経路で {"response": null} が届くと、抽出器が空文字にする。読み上げる本文が無いので FAIL。"""
         events = [{"type": "tts.done", "payload": {"text": '{"response": null}'}}]
         check, _, _ = _run_pipeline_check(capture, events=events)
         assert check.status == "FAIL"

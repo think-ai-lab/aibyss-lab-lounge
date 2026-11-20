@@ -828,8 +828,9 @@ def run_filler_loop(slug: str, stop_event: threading.Event, *, user_text: str = 
                 logger.info("フィラー continue (LLM): [%s] %r", slug, filler_text)
                 try:
                     # LLM JSON から pose を抽出 (emotion 対応と同様に tts の parser を再利用)。
-                    # WHY try の中: parser は emotion や speed の値が数でないと例外になる。合成の失敗と
-                    # 同じくキャッシュの continue へ落とす (フィラーのスレッドを例外で止めない)。
+                    # WHY try の中: parser の想定外の失敗に備える (emotion や speed の読めない値は parser が
+                    # 捨てるので、例外にならない)。合成の失敗と同じくキャッシュの continue へ落とす
+                    # (フィラーのスレッドを例外で止めない)。
                     from .tts import _parse_voicepeak_json
                     _, _, _, _pose = _parse_voicepeak_json(filler_text)
                     filler_pose[0] = _pose
@@ -958,7 +959,8 @@ def run_filler_loop(slug: str, stop_event: threading.Event, *, user_text: str = 
                 slug, additional_filler_text[:60],
             )
             try:
-                # WHY try の中: parser の例外 (emotion の値が数でないなど) でフィラーのループを止めない。
+                # WHY try の中: parser の想定外の例外でフィラーのループを止めない (emotion や speed の
+                # 読めない値は parser が捨てるので、普段は例外にならない)。
                 from .tts import _parse_voicepeak_json
                 _, _, _, additional_pose = _parse_voicepeak_json(additional_filler_text)
                 out_dir = _FILLER_AUDIO_DIR

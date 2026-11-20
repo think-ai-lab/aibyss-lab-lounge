@@ -1147,7 +1147,8 @@ def _spoken_text(text: str) -> str:
     """LLM の応答の文字列から、TTS が読み上げる本文を取り出す (_tts_node と同じ解釈)。
 
     構造化の応答 (JSON) は response を、そうでなければ文字列そのものを返す。解釈で例外が出たら
-    (emotion や speed の値が数でないなど) 空文字を返す: _tts_node も同じ文字列で例外になり、読み上げられないため。
+    (parser の想定外の失敗) 空文字を返す: _tts_node も同じ文字列で例外になり、読み上げられないため。
+    emotion や speed の読めない値は parser が捨てるので、例外にならない。
     """
     from .tts import _parse_voicepeak_json
 
@@ -1169,7 +1170,7 @@ def _unspeakable_reason(spoken: str) -> str | None:
     """読み上げてはいけない本文なら理由を、読み上げてよければ None を返す。
 
     読み上げてはいけないもの (preflight の点検の判定と同じ考え方。どれも配信で読み上げてしまった形):
-      - 空、または "None" ({"response": null} が文字列にされたもの)
+      - 空 ({"response": null} は parser が空文字にする)、または文字列の "None" (以前の parser が str(None) で作った形の備え)
       - { や ``` で始まる (切れた JSON や response の無い JSON が、解釈されずに素通りしたもの)
       - list の repr (thinking のブロックの list が文字列にされたもの)
       - 「エラー:」で始まる (道具のエラー文が本文に混ざったもの)
@@ -2132,8 +2133,8 @@ def _tts_node(state: PipelineGraphState) -> dict:
     # LLM JSON 応答から response 本文 + pose を抽出
     # on_pose_ready コールバックがあれば遅延適用 (本命応答の再生開始タイミングで切替)
     # なければ従来通り即時切替 (run_once.py 等の互換性)
-    # WHY try: parser は emotion や speed の値が数でない JSON で例外になる。同じ文字列は合成でも落ちるので、
-    #      ここでは本文なしとして続け、下の合成の失敗の道 (定型句) へ流す。
+    # WHY try: parser の想定外の失敗に備える (emotion や speed の読めない値は parser が捨てるので、例外にならない)。
+    #      同じ文字列は合成でも落ちるので、ここでは本文なしとして続け、下の合成の失敗の道 (定型句) へ流す。
     parse_error: Exception | None = None
     try:
         response_text, _, _, pose_value = _parse_voicepeak_json(llm_text)
