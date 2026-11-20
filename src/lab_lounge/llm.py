@@ -227,6 +227,54 @@ def _finish_reason(response: Any) -> str:
     return reason_text(meta.get("finish_reason")) or reason_text(meta.get("stop_reason")) or "stop"
 
 
+def read_sdk_reply(provider: str, resp: Any) -> tuple[str, str]:
+    """各社の SDK（anthropic / openai / google-genai）を直接呼んだ応答から、本文と終わった理由を読む。
+
+    router と filler は LangChain を通さず SDK を直接呼ぶ。読み方をここ 1 か所にまとめ、SDK の更新で
+    片方だけ壊れるのを防ぐ。本文が空かどうかの判断（失敗にするか）は呼び出し側が行う。
+
+    読み方:
+      - anthropic: content の text のブロックだけ（先頭の thinking は飛ばす）。理由は stop_reason
+      - openai:    choices[0].message.content。理由は finish_reason。拒否は message.refusal に入るので、
+                   あれば ``refusal=true`` を足す（拒否の文面はログに出さない）
+      - google:    resp.text（thought の部分は SDK が除く。本文が無ければ None）。理由は最初の候補の
+                   finish_reason。プロンプトごと止められたら prompt_feedback.block_reason を足す
+
+    WHY 以前の読み方を変えたか: content[0].text は、先頭が thinking だと本文を取れず、拒否（content が空）では
+    IndexError になった。Gemini の resp.text は本文が無いと None で、.strip() が AttributeError になった。
+    どれも例外のログだけが残り、上限切れか拒否か SDK の故障かを後から分けられなかった。
+
+    Args:
+        provider: "anthropic" / "openai" / "google"
+        resp:     SDK の応答（Message / ChatCompletion / GenerateContentResponse）
+
+    Returns:
+        (本文, 理由)。本文は前後の空白を除かない。理由は WARNING にそのまま載せる ``key=value`` の並び
+        （例: ``stop_reason=max_tokens``、``finish_reason=stop refusal=true``、``finish_reason=SAFETY``）。
+        値が無い項目は ``-``
+    """
+    if provider == "anthropic":
+        text = extract_text(getattr(resp, "content", None))
+        return text, f"stop_reason={reason_text(getattr(resp, 'stop_reason', None)) or '-'}"
+    if provider == "google":
+        text = getattr(resp, "text", None)
+        candidates = getattr(resp, "candidates", None) or []
+        finish = reason_text(getattr(candidates[0], "finish_reason", None)) if candidates else None
+        reason = f"finish_reason={finish or '-'}"
+        block = reason_text(getattr(getattr(resp, "prompt_feedback", None), "block_reason", None))
+        if block:
+            reason += f" block_reason={block}"
+        return (text if isinstance(text, str) else ""), reason
+    choices = getattr(resp, "choices", None) or []
+    choice = choices[0] if choices else None
+    message = getattr(choice, "message", None)
+    reason = f"finish_reason={reason_text(getattr(choice, 'finish_reason', None)) or '-'}"
+    refusal = getattr(message, "refusal", None)
+    if isinstance(refusal, str) and refusal:
+        reason += " refusal=true"
+    return extract_text(getattr(message, "content", None)), reason
+
+
 # ─── OpenAI adapter ───────────────────────────────────────────────
 
 def _call_openai(

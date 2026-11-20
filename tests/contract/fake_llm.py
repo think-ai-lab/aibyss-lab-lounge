@@ -227,6 +227,19 @@ def _anthropic_refusal(req: RecordedRequest) -> Reply:
     return reply
 
 
+def _anthropic_partial_max_tokens(
+    req: RecordedRequest, *, text: str = "none\n\n**理由**: 発話が問題提起の段階で、具",
+) -> Reply:
+    """本文の途中で出力の上限に達した応答を返す（stop_reason が max_tokens、本文はある）。
+
+    router は max_tokens=20 で答えの先頭の語を読み、後段が先頭の語で判定する。これは正常の経路で、
+    失敗にしてはいけない形（成功の負例）。既定の text は、実走で見た「理由付きの答え」の形。
+    """
+    reply = _anthropic_text(req, text=text)
+    reply.body["stop_reason"] = "max_tokens"
+    return reply
+
+
 def _openai_empty_length(req: RecordedRequest) -> Reply:
     """推論で出力の上限を使い切り、本文が空のまま finish_reason が length の応答を返す。"""
     reply = _openai_text(req, text="")
@@ -240,11 +253,36 @@ def _openai_empty_length(req: RecordedRequest) -> Reply:
     return reply
 
 
+def _openai_refusal(req: RecordedRequest) -> Reply:
+    """安全上の理由で応答を拒んだ応答を返す（content が null で、message.refusal に拒否の文）。
+
+    Chat Completions では finish_reason は stop のままで、拒否は message.refusal でしか分からない。
+    """
+    reply = _openai_text(req, text="")
+    refusal = "I'm sorry, but I can't help with that."
+    if "choices" in reply.body:
+        reply.body["choices"][0]["message"] = {"role": "assistant", "content": None, "refusal": refusal}
+    else:
+        reply.body["output"][0]["content"] = [{"type": "refusal", "refusal": refusal}]
+    return reply
+
+
 def _google_max_tokens_no_text(req: RecordedRequest) -> Reply:
     """考えているうちに出力の上限に達し、parts の無い候補を返す（finishReason が MAX_TOKENS）。"""
     reply = _google_text(req)
     reply.body["candidates"] = [{"content": {"role": "model"}, "finishReason": "MAX_TOKENS", "index": 0}]
     reply.body["usageMetadata"]["thoughtsTokenCount"] = _USAGE_OUT
+    return reply
+
+
+def _google_safety(req: RecordedRequest) -> Reply:
+    """安全上の理由で止められ、content の無い候補を返す（finishReason が SAFETY）。"""
+    reply = _google_text(req)
+    reply.body["candidates"] = [{
+        "finishReason": "SAFETY",
+        "index": 0,
+        "safetyRatings": [{"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "probability": "HIGH", "blocked": True}],
+    }]
     return reply
 
 
@@ -392,6 +430,7 @@ SCENES: dict[str, dict[str, Callable[..., Reply]]] = {
         "tool_call": _scene_tool_call("anthropic"),
         "thinking_first": _anthropic_thinking_first,
         "thinking_only_max_tokens": _anthropic_thinking_only_max_tokens,
+        "partial_max_tokens": _anthropic_partial_max_tokens,
         "refusal": _anthropic_refusal,
         "http_error": _http_error("anthropic"),
     },
@@ -400,6 +439,7 @@ SCENES: dict[str, dict[str, Callable[..., Reply]]] = {
         "text": _openai_text,
         "tool_call": _scene_tool_call("openai"),
         "empty_length": _openai_empty_length,
+        "refusal": _openai_refusal,
         "http_error": _http_error("openai"),
     },
     "google": {
@@ -407,6 +447,7 @@ SCENES: dict[str, dict[str, Callable[..., Reply]]] = {
         "text": _google_text,
         "tool_call": _scene_tool_call("google"),
         "max_tokens_no_text": _google_max_tokens_no_text,
+        "safety": _google_safety,
         "http_error": _http_error("google"),
     },
 }

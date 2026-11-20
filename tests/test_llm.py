@@ -227,3 +227,74 @@ class TestFinishReason:
     def test_missing_or_broken_metadata_is_stop(self):
         assert llm_mod._finish_reason(SimpleNamespace()) == "stop"
         assert llm_mod._finish_reason(MagicMock()) == "stop"
+
+
+class TestReadSdkReply:
+    """read_sdk_reply: router と filler が SDK を直接呼んだ応答を、SDK の実物の型で読む。"""
+
+    def test_anthropic_skips_leading_thinking(self):
+        types = pytest.importorskip("anthropic.types")
+        resp = types.Message.model_validate({
+            "id": "msg", "type": "message", "role": "assistant", "model": "claude-haiku-4-5",
+            "content": [
+                {"type": "thinking", "thinking": "考え", "signature": "s"},
+                {"type": "text", "text": " Mimi\n"},
+            ],
+            "stop_reason": "end_turn", "stop_sequence": None,
+            "usage": {"input_tokens": 1, "output_tokens": 1},
+        })
+        assert llm_mod.read_sdk_reply("anthropic", resp) == (" Mimi\n", "stop_reason=end_turn")
+
+    def test_anthropic_refusal_has_no_text(self):
+        types = pytest.importorskip("anthropic.types")
+        resp = types.Message.model_validate({
+            "id": "msg", "type": "message", "role": "assistant", "model": "claude-haiku-4-5",
+            "content": [], "stop_reason": "refusal", "stop_sequence": None,
+            "usage": {"input_tokens": 1, "output_tokens": 0},
+        })
+        assert llm_mod.read_sdk_reply("anthropic", resp) == ("", "stop_reason=refusal")
+
+    def test_openai_text_and_finish_reason(self):
+        chat = pytest.importorskip("openai.types.chat")
+        resp = chat.ChatCompletion.model_validate({
+            "id": "c", "object": "chat.completion", "created": 0, "model": "gpt-5.4-mini",
+            "choices": [{"index": 0, "finish_reason": "length", "logprobs": None,
+                         "message": {"role": "assistant", "content": "", "refusal": None}}],
+        })
+        assert llm_mod.read_sdk_reply("openai", resp) == ("", "finish_reason=length")
+
+    def test_openai_refusal_is_marked_without_its_text(self):
+        """拒否の文面はログに出さない (refusal=true だけ)。"""
+        chat = pytest.importorskip("openai.types.chat")
+        resp = chat.ChatCompletion.model_validate({
+            "id": "c", "object": "chat.completion", "created": 0, "model": "gpt-5.4-mini",
+            "choices": [{"index": 0, "finish_reason": "stop", "logprobs": None,
+                         "message": {"role": "assistant", "content": None, "refusal": "I can't help."}}],
+        })
+        text, reason = llm_mod.read_sdk_reply("openai", resp)
+        assert (text, reason) == ("", "finish_reason=stop refusal=true")
+        assert "help" not in reason
+
+    def test_openai_without_choices(self):
+        assert llm_mod.read_sdk_reply("openai", SimpleNamespace(choices=[])) == ("", "finish_reason=-")
+
+    def test_google_skips_thoughts(self):
+        types = pytest.importorskip("google.genai.types")
+        resp = types.GenerateContentResponse(candidates=[types.Candidate(
+            content=types.Content(role="model", parts=[types.Part(text="考え", thought=True), types.Part(text=" Mimi\n")]),
+            finish_reason="STOP",
+        )])
+        assert llm_mod.read_sdk_reply("google", resp) == (" Mimi\n", "finish_reason=STOP")
+
+    def test_google_safety_has_no_text(self):
+        """finish_reason は enum の値 (API の綴り) で出す。str() の FinishReason.SAFETY にしない。"""
+        types = pytest.importorskip("google.genai.types")
+        resp = types.GenerateContentResponse(candidates=[types.Candidate(finish_reason="SAFETY")])
+        assert llm_mod.read_sdk_reply("google", resp) == ("", "finish_reason=SAFETY")
+
+    def test_google_blocked_prompt(self):
+        types = pytest.importorskip("google.genai.types")
+        resp = types.GenerateContentResponse(
+            prompt_feedback=types.GenerateContentResponsePromptFeedback(block_reason="SAFETY"),
+        )
+        assert llm_mod.read_sdk_reply("google", resp) == ("", "finish_reason=- block_reason=SAFETY")

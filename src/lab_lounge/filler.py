@@ -45,7 +45,8 @@ import wave
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .llm import get_llm_timeout_config
+from . import degradation
+from .llm import get_llm_timeout_config, read_sdk_reply
 
 # Phase 0.5-J: google.genai を module top で eager import することで、複数スレッド間の
 # 並列 import (= filler スレッド + 本命 LLM スレッド経由の langchain-google-genai が
@@ -517,6 +518,16 @@ def _call_filler_llm(
 ) -> str | None:
     """
     フィラー用 LLM 呼び出し。モデル名からプロバイダーを自動判定。
+
+    応答は router と同じく llm.read_sdk_reply で読む（先頭の thinking は飛ばす）。本文の無い応答
+    （thinking だけで max_tokens、拒否、Gemini の MAX_TOKENS や SAFETY）は None を返し、WARNING に
+    ``stop_reason=<値>`` / ``finish_reason=<値>`` を出す。本文があれば、上限で切れていても返す。
+
+    None を返すときは degradation の filler_none に数える（2 回続くと V2 の帯に出る）。呼び出し元は
+    キャッシュの continue へ落とすので、声は止まらない。
+
+    Returns:
+        前後の空白を除いた本文。失敗（例外、本文なし）は None
     """
     provider = _detect_provider(model)
 
@@ -535,7 +546,6 @@ def _call_filler_llm(
                 system=system_prompt,
                 messages=[{"role": "user", "content": user_text}],
             )
-            return resp.content[0].text.strip()
 
         elif provider == "google":
             # Phase 0.5-J: module top の eager import を参照 (= 旧 lazy import を削除)。
@@ -557,7 +567,6 @@ def _call_filler_llm(
                     temperature=0.9,
                 ),
             )
-            return resp.text.strip()
 
         else:
             import openai
@@ -571,15 +580,25 @@ def _call_filler_llm(
                 max_completion_tokens=150,
                 temperature=0.9,
             )
-            content = resp.choices[0].message.content
-            return content.strip() if content else None
+
+        text, reason = read_sdk_reply(provider, resp)
 
     except ImportError as exc:
         logger.warning("LLM フィラー: %s パッケージなし: %s", provider, exc)
+        degradation.record_failure("filler_none", model=model)
         return None
     except Exception as exc:
         logger.warning("LLM フィラー呼び出し失敗: [%s] %s", provider, exc)
+        degradation.record_failure("filler_none", model=model, status=degradation.http_status_of(exc))
         return None
+
+    text = text.strip()
+    if not text:
+        logger.warning("LLM フィラー: 本文の無い応答です (provider=%s model=%s %s)", provider, model, reason)
+        degradation.record_failure("filler_none", model=model)
+        return None
+    degradation.record_ok("filler_none")
+    return text
 
 
 def _generate_filler_text(slug: str, *, user_text: str = "") -> str | None:
@@ -679,36 +698,44 @@ def run_filler_loop(slug: str, stop_event: threading.Event, *, user_text: str = 
     filler_pose = [None]   # [0] = pose value (LLM JSON から抽出)
 
     def _prepare_filler():
-        char = get_character(slug)
-        filler_text = _generate_filler_text(slug, user_text=user_text)
+        # WHY try/finally: ここで例外が出ると filler_ready が立たず、Phase 2 が本応答まで bridge を
+        # 繰り返して待ち続ける。どんな失敗でも「準備は終わった」と知らせる。
+        try:
+            char = get_character(slug)
+            filler_text = _generate_filler_text(slug, user_text=user_text)
 
-        if filler_text and char:
-            # LLM JSON から pose を抽出 (emotion 対応と同様に tts の parser を再利用)
-            from .tts import _parse_voicepeak_json
-            _, _, _, _pose = _parse_voicepeak_json(filler_text)
-            filler_pose[0] = _pose
-            logger.info("フィラー continue (LLM): [%s] %r", slug, filler_text)
-            try:
-                out_dir = _FILLER_AUDIO_DIR
-                out_dir.mkdir(parents=True, exist_ok=True)
-                tts_result = synthesize(
-                    filler_text,
-                    provider=char.tts_provider,
-                    voice=char.tts_voice,
-                    output_dir=str(out_dir),
-                )
-                filler_audio[0] = tts_result.audio_url.replace("file:///", "").replace("file://", "")
-            except Exception as exc:
-                logger.warning("フィラー TTS 失敗: [%s] %s", slug, exc)
+            if filler_text and char:
+                logger.info("フィラー continue (LLM): [%s] %r", slug, filler_text)
+                try:
+                    # LLM JSON から pose を抽出 (emotion 対応と同様に tts の parser を再利用)。
+                    # WHY try の中: parser は emotion や speed の値が数でないと例外になる。合成の失敗と
+                    # 同じくキャッシュの continue へ落とす (フィラーのスレッドを例外で止めない)。
+                    from .tts import _parse_voicepeak_json
+                    _, _, _, _pose = _parse_voicepeak_json(filler_text)
+                    filler_pose[0] = _pose
+                    out_dir = _FILLER_AUDIO_DIR
+                    out_dir.mkdir(parents=True, exist_ok=True)
+                    tts_result = synthesize(
+                        filler_text,
+                        provider=char.tts_provider,
+                        voice=char.tts_voice,
+                        output_dir=str(out_dir),
+                    )
+                    filler_audio[0] = tts_result.audio_url.replace("file:///", "").replace("file://", "")
+                except Exception as exc:
+                    logger.warning("フィラー TTS 失敗: [%s] %s", slug, exc)
+                    path, _ = select_filler_path(slug, "continue")
+                    if path:
+                        filler_audio[0] = str(path)
+            else:
                 path, _ = select_filler_path(slug, "continue")
                 if path:
+                    logger.info("フィラー continue (cached): [%s] %s", slug, path.name)
                     filler_audio[0] = str(path)
-        else:
-            path, _ = select_filler_path(slug, "continue")
-            if path:
-                logger.info("フィラー continue (cached): [%s] %s", slug, path.name)
-                filler_audio[0] = str(path)
-        filler_ready.set()
+        except Exception as exc:  # noqa: BLE001 - 独り言の準備の失敗で、待ちのフィラーを止めない
+            logger.warning("フィラーの準備に失敗しました: [%s] %s", slug, exc)
+        finally:
+            filler_ready.set()
 
     # Phase 1: opener 再生 + LLM+TTS 並行開始
     prep_thread = threading.Thread(target=_prepare_filler, daemon=True)
@@ -806,13 +833,14 @@ def run_filler_loop(slug: str, stop_event: threading.Event, *, user_text: str = 
         char = get_character(slug)
         additional_filler_text = _generate_filler_text(slug, user_text=user_text)
         if additional_filler_text and char:
-            from .tts import _parse_voicepeak_json
-            _, _, _, additional_pose = _parse_voicepeak_json(additional_filler_text)
             logger.info(
                 "フィラー continue (LLM, additional): [%s] %r",
                 slug, additional_filler_text[:60],
             )
             try:
+                # WHY try の中: parser の例外 (emotion の値が数でないなど) でフィラーのループを止めない。
+                from .tts import _parse_voicepeak_json
+                _, _, _, additional_pose = _parse_voicepeak_json(additional_filler_text)
                 out_dir = _FILLER_AUDIO_DIR
                 out_dir.mkdir(parents=True, exist_ok=True)
                 tts_result = synthesize(

@@ -27,8 +27,8 @@ from .characters import (
     get_all_characters,
     get_default_character,
 )
-from . import decision_log
-from .llm import get_llm_timeout_config
+from . import decision_log, degradation
+from .llm import get_llm_timeout_config, read_sdk_reply
 
 # Phase 0.5-J: filler.py と同じく google.genai を module top で eager import する。
 # router.py の _call_router_llm でも google branch があり、filler との並列実行で
@@ -191,6 +191,16 @@ def _call_router_llm(
 
     モデル名からプロバイダーを自動判定し、適切なクライアントを使用する。
     将来モデルを変更しても、モデル名の変更だけで対応可能。
+
+    応答は llm.read_sdk_reply で読む（先頭の thinking は飛ばし、本文だけをつなぐ）。本文の無い応答
+    （thinking だけで max_tokens、拒否、Gemini の MAX_TOKENS や SAFETY）は None を返し、WARNING に
+    ``stop_reason=<値>`` / ``finish_reason=<値>`` を出す。本文があれば、max_tokens で切れていても成功とする
+    （max_tokens=20 で答えの先頭の語を読むのが正常の経路。後段は先頭の語で判定する）。
+
+    None を返すときは degradation の router_none に数える（2 回続くと V2 の帯に出る）。成功で回復する。
+
+    Returns:
+        小文字にして前後の空白を除いた応答。失敗（例外、本文なし）は None
     """
     provider = _detect_provider(model)
     messages = [
@@ -214,7 +224,6 @@ def _call_router_llm(
                 system=system_prompt,
                 messages=[{"role": "user", "content": user_text}],
             )
-            return resp.content[0].text.strip().lower()
 
         elif provider == "google":
             # Phase 0.5-J: module top の eager import を参照 (= 旧 lazy import を削除)。
@@ -235,7 +244,6 @@ def _call_router_llm(
                     temperature=0,
                 ),
             )
-            return resp.text.strip().lower()
 
         else:
             import openai
@@ -246,16 +254,29 @@ def _call_router_llm(
                 max_completion_tokens=20,
                 temperature=0,
             )
-            return resp.choices[0].message.content.strip().lower()
+
+        text, reason = read_sdk_reply(provider, resp)
 
     except ImportError as exc:
         _router_call_state.error = type(exc).__name__
         logger.warning("LLM ルーター: %s パッケージなし: %s", provider, exc)
+        degradation.record_failure("router_none", model=model)
         return None
     except Exception as exc:
         _router_call_state.error = type(exc).__name__
         logger.error("LLM ルーター呼び出し失敗: %s", exc)
+        degradation.record_failure("router_none", model=model, status=degradation.http_status_of(exc))
         return None
+
+    text = text.strip()
+    if not text:
+        # 例外ではないが、判定ログ (decision_log の error) に「なぜ None か」の手掛かりを残す。
+        _router_call_state.error = "EmptyResponse"
+        logger.warning("LLM ルーター: 本文の無い応答です (provider=%s model=%s %s)", provider, model, reason)
+        degradation.record_failure("router_none", model=model)
+        return None
+    degradation.record_ok("router_none")
+    return text.lower()
 
 
 def _route_by_llm(
