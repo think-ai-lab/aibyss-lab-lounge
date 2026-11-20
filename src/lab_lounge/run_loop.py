@@ -1577,7 +1577,28 @@ def main(argv: list[str] | None = None) -> None:
         metavar="PROVIDER",
         help="STT プロバイダ: openai (デフォルト) / faster-whisper (ローカル)",
     )
+    parser.add_argument(
+        "--inject-invalid-key",
+        choices=["openai", "anthropic", "google"],
+        default=None,
+        metavar="PROVIDER",
+        help=(
+            "故障注入 (配信前の確かめ用): 指定した提供元の API キーを、このプロセスの中だけ無効な値に差し替える。"
+            "dev のプロファイルと dev のストリームのときだけ受け付け、本番の環境では起動せずに終了コード 2 で止まる。"
+            "選択肢: openai / anthropic / google"
+        ),
+    )
     args = parser.parse_args(argv)
+
+    if args.inject_invalid_key:
+        # 故障注入 (fault_injection.py)。LLM の呼び出しが始まる前 (run_loop の前) に差し替える。
+        # 本番の環境なら何も差し替えず、引数の誤りと同じ終了コード 2 で止める。
+        from .fault_injection import FaultInjectionRefused, inject_invalid_key
+
+        try:
+            inject_invalid_key(args.inject_invalid_key)
+        except FaultInjectionRefused as exc:
+            parser.error(str(exc))
 
     record_seconds = args.record_seconds or float(
         os.environ.get("L2_RECORD_SECONDS", "5")

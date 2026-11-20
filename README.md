@@ -311,6 +311,22 @@ uv run python -m lab_lounge.run_loop --no-play
 - 本番 C2（port 8100 / `c2.db`）は過去の本番履歴を読むための副 C2 で、止まっていても起動できる。止まっている間は、検索のたびに副 C2 の分が `L2_C2_RETRIEVER_BUDGET_MS`（既定 800 ms）で打ち切りになり、本番の履歴なしで続く（`preflight --paid` の `c2/readonly` と `memory` は WARN）。本番 C2 を動かさない期間は `.env.dev` の `L2_C2_URL_READONLY` を空にすれば待たずに済む
 - `.env.dev` を作成済み（`cp .env.dev.example .env.dev`）
 
+#### 故障注入（`--inject-invalid-key`、配信前の確かめ）
+
+API キーが無効になった（課金切れ、失効）ときに、配信で API のエラー文を読み上げず、無音にもならず、キャラの定型句で会話が続くことを、dev で実際に流して確かめる。
+
+```powershell
+# dev の分離値を環境変数へ入れる（.env を読む前に入れる。load_dotenv は既存の値を上書きしない）
+$env:REDIS_STREAM_KEY = "aibyss:events-dev"; $env:L2_C2_URL = "http://127.0.0.1:8101"
+uv run --frozen --all-extras --no-sync python -m lab_lounge.run_loop --wake-backend keyboard --inject-invalid-key openai   # openai / anthropic / google
+# 終わったら窓を閉じるか、Remove-Item Env:REDIS_STREAM_KEY, Env:L2_C2_URL で戻す
+```
+
+- **dev のときだけ受け付ける**: `REDIS_STREAM_KEY` が `aibyss:events-dev` で、かつ `L2_C2_URL` が dev の C2（ポート 8101）を指すときだけ。未設定、空、本番の値のどれかがあれば、何も差し替えずに終了コード 2 で止まる（`run_dev.ps1` は `run_loop` へ追加の引数を渡さないので、上のように直接起動する）。
+- **差し替えるのは、このプロセスの中の環境変数だけ**: `.env` などのファイルは読まず、書かない。プロセスを終えれば元に戻る。値は鍵の形ではない固定の文字列で、差し替えたときは WARNING をログに残す。
+- **提供元の鍵が丸ごと無効になる**: `openai` は本応答に加えて filler、導入セリフ、埋め込み（記憶の検索）も失敗する（STT が openai なら文字起こしも）。`google` は `GOOGLE_API_KEY` と `GEMINI_API_KEY` の両方を差し替える。
+- 見るもの: 定型句が鳴る、V2 の `/status` に赤い帯が出て回復で消える、ログに「エラー:」の読み上げと「Pipeline 失敗」がない。`preflight` には載せない（故障を入れた実行を、配信前の合格に使わないため）。
+
 ### 4. `preflight` — 配信前の点検
 
 L2 は配信を止めないために LLM の失敗を握りつぶして別の経路へ落とすので、SDK やモデルが壊れても声は出続け、挙手や協働だけが無音で消える。`preflight` は本番と同じ関数をフォールバックの内側で直接呼び、`None` や例外をそのまま FAIL にする。
@@ -708,6 +724,7 @@ aibyss-lab-lounge/
     observability.py / log_setup.py / debug.py / decision_log.py
     emitter.py / run_once.py / run_loop.py   # 3 つのエントリポイント
     preflight.py          # 配信前の点検（本番経路からは呼ばれない）
+    fault_injection.py    # 故障注入（run_loop --inject-invalid-key。dev のときだけ、API キーをこのプロセスの中で無効な値にする）
     spend.py              # 有料の計測の価格表・支出の記録・上限（本番経路からは呼ばれない）
     replay_set.py         # 判定のリプレイのセット（実走ログから組み直し、確認のファイル）
     replay.py             # 判定のリプレイ（本物の判定の関数をセットにかけ、集計して基準の回と比べる）
