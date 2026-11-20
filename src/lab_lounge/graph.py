@@ -1744,7 +1744,7 @@ def _build_retriever_from_env(
         L2_C2_URL                  — 主 C2 のベース URL (default: http://127.0.0.1:8100)
         L2_C2_URL_READONLY         — 副 C2 のベース URL (dev プロファイル用、空なら無効)
         L2_C2_RETRIEVER_TOP_K      — C2Retriever 単独の取得件数 (default: 3)
-        L2_C2_RETRIEVER_BUDGET_MS  — C2 HTTP タイムアウト ms (default: 600)
+        L2_C2_RETRIEVER_BUDGET_MS  — C2 HTTP タイムアウト ms (default: 800)
         L2_USE_C2_RECENT           — RecentC2Retriever を追加するか (default: true)
         L2_C2_RECENT_TOP_K         — RecentC2Retriever の取得件数 (default: 5)
         L2_C2_RECENT_SCOPE         — 検索範囲 (default: global)
@@ -1761,11 +1761,11 @@ def _build_retriever_from_env(
 
     from .retriever import C2Retriever, CompositeRetriever, RecentC2Retriever
     # WHY: C2 は IPv4 の loopback だけで待ち受ける。localhost だと ::1 を先に試して約 2 秒失い、
-    #      600 ms の RAG 予算を超えて検索なしに落ちる。
+    #      RAG の予算（既定 800 ms）を超えて検索なしに落ちる。
     c2_url = os.environ.get("L2_C2_URL", "http://127.0.0.1:8100")
     c2_url_readonly = os.environ.get("L2_C2_URL_READONLY", "").strip()
     c2_top_k = int(os.environ.get("L2_C2_RETRIEVER_TOP_K", "3"))
-    c2_budget_s = float(os.environ.get("L2_C2_RETRIEVER_BUDGET_MS", "600")) / 1000
+    c2_budget_s = float(os.environ.get("L2_C2_RETRIEVER_BUDGET_MS", "800")) / 1000
     use_recent = os.environ.get("L2_USE_C2_RECENT", "true").lower() == "true"
     recent_top_k = int(os.environ.get("L2_C2_RECENT_TOP_K", "10"))  # TD-8: 5→10 (会話メモリは高リコール必要)
     recent_scope = os.environ.get("L2_C2_RECENT_SCOPE", "global").strip().lower()

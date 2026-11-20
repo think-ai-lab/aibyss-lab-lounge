@@ -36,6 +36,14 @@ logger = logging.getLogger(__name__)
 
 EMBEDDING_MODEL = "text-embedding-3-small"
 
+# C2 の GET /retrieve が受け付ける k の上限（C2 側の検証。超えると 422）。
+# /retrieve/recent の上限は 50 で、これより大きいので、ここで切れば両方の道で通る。
+C2_RETRIEVE_MAX_K = 20
+
+# C2 への HTTP の時間切れ（秒）の既定。graph の L2_C2_RETRIEVER_BUDGET_MS の既定（800 ms）と同じ。
+# WHY: 600 ms だと、C2 が少し遅いだけで検索が時間切れになり、記憶なしで答えていた。
+C2_DEFAULT_TIMEOUT_S = 0.8
+
 
 # ─── 戻り値型 ─────────────────────────────────────────────────────
 
@@ -210,14 +218,14 @@ class C2Retriever(Retriever):
         self,
         base_url: str,
         top_k: int = 3,
-        timeout_s: float = 0.6,
+        timeout_s: float = C2_DEFAULT_TIMEOUT_S,
         exclude_event_ids: list[str] | None = None,
     ) -> None:
         """
         Args:
             base_url:   C2 のベース URL (例: "http://127.0.0.1:8100")
             top_k:      retrieve() のデフォルト取得件数
-            timeout_s:  HTTP リクエストのタイムアウト秒数
+            timeout_s:  HTTP リクエストのタイムアウト秒数 (既定 0.8)
             exclude_event_ids: 検索結果から除外する event_id のリスト。
                 L2 は現ターンの utterance.final.event_id を渡して
                 ナルシシスティック RAG (自己参照) を防止する。
@@ -314,7 +322,7 @@ class RecentC2Retriever(Retriever):
         base_url: str,
         stream_id: str | None = None,
         top_k: int = 5,
-        timeout_s: float = 0.6,
+        timeout_s: float = C2_DEFAULT_TIMEOUT_S,
         exclude_event_ids: list[str] | None = None,
     ) -> None:
         """
@@ -322,7 +330,7 @@ class RecentC2Retriever(Retriever):
             base_url:   C2 のベース URL (例: "http://127.0.0.1:8100")
             stream_id:  対象ストリーム ID。None の場合は全ストリーム横断 (global scope)。
             top_k:      retrieve() のデフォルト取得件数
-            timeout_s:  HTTP リクエストのタイムアウト秒数
+            timeout_s:  HTTP リクエストのタイムアウト秒数 (既定 0.8)
             exclude_event_ids: 結果から除外する event_id のリスト (自己参照防止)
         """
         self._base_url = base_url.rstrip("/")
@@ -404,7 +412,8 @@ class CompositeRetriever(Retriever):
     "複数の情報源が合意した doc" が上位に浮かぶ。
 
     - 1 つの Retriever が例外を投げても他方の結果は返す (fail-open)
-    - 各 sub-retriever に max(top_k*3, 10) を渡してプール拡大 (TD-7)
+    - 各 sub-retriever に min(max(top_k*3, 10), C2_RETRIEVE_MAX_K) を渡してプール拡大 (TD-7)。
+      上限 20 は C2 の GET /retrieve の k の上限
     - 最終的に top_k 件に絞る
     """
 
@@ -421,10 +430,13 @@ class CompositeRetriever(Retriever):
         """
         各 Retriever から候補を取得し、RRF でマージして上位 top_k を返す。
 
-        sub_top_k = max(top_k * 3, 10) で各 Retriever に多めの候補を要求し、
+        sub_top_k = min(max(top_k * 3, 10), C2_RETRIEVE_MAX_K) で各 Retriever に多めの候補を要求し、
         RRF マージプールを豊かにする。
+
+        WHY 上限: C2 の GET /retrieve は k が 20 を超えると 422 を返す。C2Retriever は fail-open で空リストに
+        するので、L2_RAG_TOP_K を 7 以上にする（top_k * 3 が 21 以上になる）と、C2 の検索結果だけが黙って消えていた。
         """
-        sub_top_k = max(top_k * 3, 10)
+        sub_top_k = min(max(top_k * 3, 10), C2_RETRIEVE_MAX_K)
         all_results: list[list[RetrievedDoc]] = []
         for retriever in self._retrievers:
             try:

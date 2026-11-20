@@ -308,7 +308,7 @@ uv run python -m lab_lounge.run_loop --no-play
 **前提**:
 - Redis 起動済み（`aibyss-workspace` で `docker compose up -d`）
 - 開発 C2（port 8101 / `c2-dev.db` / `aibyss:events-dev`、`aibyss-coral-chronicle/scripts/run_dev.ps1`。検索に使わない設定なら、止まっていても黄色で知らせて起動する）と V2（port 3200、`aibyss-nautilus-v2/scripts/run_dev.ps1`。別の URL なら `L2_V2_URL` で指す）が稼働
-- 本番 C2（port 8100 / `c2.db`）は過去の本番履歴を読むための副 C2 で、止まっていても起動できる。止まっている間は、検索のたびに副 C2 の分が `L2_C2_RETRIEVER_BUDGET_MS`（既定 600 ms）で打ち切りになり、本番の履歴なしで続く（`preflight --paid` の `c2/readonly` と `memory` は WARN）。本番 C2 を動かさない期間は `.env.dev` の `L2_C2_URL_READONLY` を空にすれば待たずに済む
+- 本番 C2（port 8100 / `c2.db`）は過去の本番履歴を読むための副 C2 で、止まっていても起動できる。止まっている間は、検索のたびに副 C2 の分が `L2_C2_RETRIEVER_BUDGET_MS`（既定 800 ms）で打ち切りになり、本番の履歴なしで続く（`preflight --paid` の `c2/readonly` と `memory` は WARN）。本番 C2 を動かさない期間は `.env.dev` の `L2_C2_URL_READONLY` を空にすれば待たずに済む
 - `.env.dev` を作成済み（`cp .env.dev.example .env.dev`）
 
 ### 4. `preflight` — 配信前の点検
@@ -363,7 +363,7 @@ TTS まで通すときは `--no-pipeline` を外す。irodori のアンカー音
 
 **`--paid` が流さない経路**: 本応答が FAIL のキャラは `pipeline` を `SKIP` にします。同じ Agent を通すので情報が増えず、壊れた応答が続くと待ち時間と課金だけが増えるためです。呼び出し側の本応答が FAIL なら、その組の協働も同じ理由で `SKIP` にします。`L2_ENABLE_TOOLS` が無効なら本番は `ask_character` を使わないので、協働も `SKIP` にし、`tools` の WARN で配信前の合格に使えないと知らせます。同じく本番は `retrieve_memory` も使わないので、`embeddings`、`c2`、`memory` も `SKIP` にして課金しません（`L2_ENABLE_RAG` だけが真なら `--static` が「RAG は効きません」と `WARN` で知らせます）。ほかに、ルーティングの対象外の `pipeline/ruka` は常に `SKIP`、別枠のキャラの TTS エンジンが落ちていれば `pipeline` を `SKIP`、無効なフラグの経路（router、filler、Tavily、埋め込み、C2）も `SKIP` です。
 
-**`memory` の行**: 本番の `retrieve_memory` を、本番の組み立てと予算（`L2_C2_RETRIEVER_BUDGET_MS`、既定 600 ms）で 1 回流します。埋め込み 1 回分（C2 が有効なら C2 側の埋め込みも 1 回分）の課金が増えます。エラー文が返るか seed の検索が例外になると `FAIL`、C2 の打ち切りや HTTP エラーは `WARN` です（理由と ms を出します。1 回の遅さでは止めません）。戻り値は実発話を含むので、ms と件数と出どころの内訳だけを表示します。`c2` の行は 5 秒待って `search_mode` を見るだけなので、予算切れは `memory` でしか見えません。seed の索引（`L2_KB_PATH`、既定 `./data/index`）を読めないことは `--static` の `rag/index` で課金の前に分かります（未構築なら `scripts/build_index.py`）。埋め込みは OpenAI 固定なので、`--characters` で OpenAI のキャラを外しても `OPENAI_API_KEY` を確かめます。
+**`memory` の行**: 本番の `retrieve_memory` を、本番の組み立てと予算（`L2_C2_RETRIEVER_BUDGET_MS`、既定 800 ms）で 1 回流します。埋め込み 1 回分（C2 が有効なら C2 側の埋め込みも 1 回分）の課金が増えます。エラー文が返るか seed の検索が例外になると `FAIL`、C2 の打ち切りや HTTP エラーは `WARN` です（理由と ms を出します。1 回の遅さでは止めません）。戻り値は実発話を含むので、ms と件数と出どころの内訳だけを表示します。`c2` の行は 5 秒待って `search_mode` を見るだけなので、予算切れは `memory` でしか見えません。seed の索引（`L2_KB_PATH`、既定 `./data/index`）を読めないことは `--static` の `rag/index` で課金の前に分かります（未構築なら `scripts/build_index.py`）。埋め込みは OpenAI 固定なので、`--characters` で OpenAI のキャラを外しても `OPENAI_API_KEY` を確かめます。
 
 **`--paid` の副作用**: dev ストリームへ `preflight-<時刻>` の `stream_id` で publish するので、dev の C2 と V2 の HUD に点検の発話が入り、以後の dev の記憶にも混ざりうる。`data/audio/` に WAV が残る（gitignore 済み）。音は鳴らさず、OBS の立ち絵も切り替えない。`--allow-prod` を付けると、これらが本番の正史に恒久的に残る。`L2_DEBUG_ARTIFACTS` と LangSmith への送信は止めて流し、本番で有効なら `flag/*` の行に「この実行では止めています」と出す。
 

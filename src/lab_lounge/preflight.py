@@ -1443,7 +1443,7 @@ def _check_endpoints(report: Report, characters: list[Any] | None = None) -> Non
         characters: 点検するキャラ。None なら全キャラ
 
     WHY: Windows の localhost は ::1 を先に試すので、IPv4 だけで待ち受ける相手には接続ごとに
-         約 2 秒失う。C2 の RAG は 600 ms の予算なので、これだけで検索なしに落ちる。
+         約 2 秒失う。C2 の RAG は 800 ms の予算なので、これだけで検索なしに落ちる。
     """
     c2_used = _c2_retriever_enabled()
     voicevox_used, voicevox_required = _tts_engine_use("voicevox", characters)
@@ -2315,7 +2315,7 @@ def check_memory(report: Report, capture: _LogCapture, stream_id: str | None = N
 
     WHY: 本番は失敗を文字列や空リストに変えて LLM へ渡すので、声は止まらず記憶だけが無音で消える。
          embeddings と c2 の行は部品を別々に見るだけで、c2 の行は 5 秒待つ別のクライアントを使う。
-         本番の組み立て、既定 600 ms の予算、k、/retrieve/recent を通るのはここだけ。
+         本番の組み立て、既定 800 ms の予算、k、/retrieve/recent を通るのはここだけ。
 
          FAIL: エラー文が返った、または seed の検索が例外になった。C2 が有効だと seed の例外は CompositeRetriever が
                飲み込むが、C2 が無効な構成ならエラー文になる同じ壊れ方なので、C2 の有無で判定を変えない。

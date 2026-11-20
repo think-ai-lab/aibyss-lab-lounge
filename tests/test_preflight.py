@@ -5811,12 +5811,17 @@ class TestMemoryRow:
         assert "status=500" in check.detail
         assert not _shows_answer(check.detail)
 
-    def test_top_k_over_the_c2_limit_is_a_warning(self, isolated):
-        """CompositeRetriever は top_k*3 を送るので、L2_RAG_TOP_K=7 で /retrieve の上限 20 を超える。"""
-        _memory_env(isolated, L2_RAG_TOP_K="7")
+    @pytest.mark.parametrize("top_k", ["7", "30"])
+    def test_top_k_over_the_c2_limit_is_cut_and_still_passes(self, isolated, top_k):
+        """CompositeRetriever は top_k*3 を /retrieve の上限 20 で切って送るので、L2_RAG_TOP_K=7 以上でも 422 にならない。
+
+        以前は切らずに送り、L2_RAG_TOP_K=7（21 件）で C2 が 422 を返して、C2 の検索結果だけが黙って消えていた
+        （このテストは WARN を期待していた）。偽の C2 は本物と同じ k の上限で答える（_c2_ok）。
+        """
+        _memory_env(isolated, L2_RAG_TOP_K=top_k)
         check, _ = _run_memory()
-        assert check.status == "WARN"
-        assert "status=422" in check.detail
+        assert check.status == "PASS"
+        assert " c2=" in check.detail  # C2 の検索結果が返っている
 
     def test_top_k_within_the_c2_limit_is_pass(self, isolated):
         _memory_env(isolated, L2_RAG_TOP_K="6")

@@ -352,6 +352,37 @@ class TestRAGPipelineWithC2Retriever:
         assert isinstance(c2_retriever, C2Retriever)
         assert c2_retriever._base_url == "http://127.0.0.1:8100"
 
+    def test_c2_budget_default_is_800_ms_for_every_c2_retriever(self, monkeypatch, fake_index):
+        """L2_C2_RETRIEVER_BUDGET_MS 未設定の既定は 800 ms。主 C2、Recent、副 C2 のどれにも同じ値が渡る。
+
+        WHY: 600 ms だと、C2 が少し遅いだけで検索が時間切れになり、記憶なしで答えていた。
+        """
+        from lab_lounge.graph import _build_retriever_from_env
+        from lab_lounge.retriever import C2Retriever, RecentC2Retriever
+
+        monkeypatch.setenv("L2_USE_C2_RETRIEVER", "true")
+        monkeypatch.setenv("L2_USE_C2_RECENT", "true")
+        monkeypatch.setenv("L2_C2_URL_READONLY", "http://127.0.0.1:8100")
+        monkeypatch.delenv("L2_C2_RETRIEVER_BUDGET_MS", raising=False)
+
+        with patch("lab_lounge.retriever._embed", return_value=[1.0, 0.0]):
+            retriever = _build_retriever_from_env(fake_index)
+
+        c2s = [r for r in retriever._retrievers if isinstance(r, (C2Retriever, RecentC2Retriever))]
+        assert len(c2s) == 3  # 主 C2、Recent、副 C2
+        assert {r._timeout_s for r in c2s} == {0.8}
+
+    def test_c2_budget_env_overrides_the_default(self, monkeypatch, fake_index):
+        from lab_lounge.graph import _build_retriever_from_env
+
+        monkeypatch.setenv("L2_USE_C2_RETRIEVER", "true")
+        monkeypatch.setenv("L2_C2_RETRIEVER_BUDGET_MS", "300")
+
+        with patch("lab_lounge.retriever._embed", return_value=[1.0, 0.0]):
+            retriever = _build_retriever_from_env(fake_index)
+
+        assert retriever._retrievers[1]._timeout_s == 0.3
+
 
 # ═══════════════════════════════════════════════════════════════════
 # L2_C2_URL_READONLY — dev プロファイルで prod を read-only 参照

@@ -60,9 +60,9 @@ EXIT_MISSING_SERVICE = 3  # preflight の EXIT_MISSING_SERVICE と同じ値
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
 DEFAULT_PASSES = 5
-# WHY 10 秒: 本番の予算（既定 600 ms）で打ち切ると、遅い要求の本当の長さが見えない。分布を見るために長く待つ。
+# WHY 10 秒: 本番の予算（既定 800 ms）で打ち切ると、遅い要求の本当の長さが見えない。分布を見るために長く待つ。
 DEFAULT_TIMEOUT_SEC = 10.0
-# このしきい値（ms）を超えた割合を出す。600 は本番の既定の予算。
+# このしきい値（ms）を超えた割合を出す。800 は本番の既定の予算。
 THRESHOLDS_MS = (200, 300, 400, 600, 800, 1000, 1500)
 HEALTH_TIMEOUT_SEC = 2.0
 
@@ -136,8 +136,13 @@ def targets_from_env() -> list[Target]:
 
 
 def sub_top_k() -> int:
-    """retrieve_memory → CompositeRetriever が各 retriever へ渡す k（max(top_k * 3, 10)）。"""
-    return max(int(os.environ.get("L2_RAG_TOP_K", str(DEFAULT_RAG_TOP_K))) * 3, 10)
+    """retrieve_memory → CompositeRetriever が各 retriever へ渡す k（min(max(top_k * 3, 10), 20)）。
+
+    20 は C2 の GET /retrieve が受け付ける k の上限（retriever.C2_RETRIEVE_MAX_K）。本番と同じく、これで切る。
+    """
+    from .retriever import C2_RETRIEVE_MAX_K
+
+    return min(max(int(os.environ.get("L2_RAG_TOP_K", str(DEFAULT_RAG_TOP_K))) * 3, 10), C2_RETRIEVE_MAX_K)
 
 
 def request_for(kind: str, query: str, k: int) -> tuple[str, dict[str, str | int]]:

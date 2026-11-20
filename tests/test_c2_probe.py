@@ -123,6 +123,11 @@ class TestRequestShape:
         assert c2_probe.sub_top_k() == 15  # max(5 * 3, 10)
         monkeypatch.setenv("L2_RAG_TOP_K", "2")
         assert c2_probe.sub_top_k() == 10
+        # C2 の /retrieve の上限（20）で切る。本番の CompositeRetriever と同じ（21 以上は C2 が 422 にする）
+        monkeypatch.setenv("L2_RAG_TOP_K", "7")
+        assert c2_probe.sub_top_k() == 20
+        monkeypatch.setenv("L2_RAG_TOP_K", "30")
+        assert c2_probe.sub_top_k() == 20
 
     def test_production_source_still_builds_requests_this_way(self):
         from pathlib import Path
@@ -134,9 +139,9 @@ class TestRequestShape:
         assert '"k": max(top_k, self._default_top_k),' in source
         assert "with httpx.Client(timeout=self._timeout_s) as client:" in source
         graph_source = Path(retriever.__file__).with_name("graph.py").read_text(encoding="utf-8")
-        assert 'c2_budget_s = float(os.environ.get("L2_C2_RETRIEVER_BUDGET_MS", "600")) / 1000' in graph_source
+        assert 'c2_budget_s = float(os.environ.get("L2_C2_RETRIEVER_BUDGET_MS", "800")) / 1000' in graph_source
         memory = Path(retriever.__file__).with_name("mcp_servers").joinpath("retrieve_memory.py").read_text(encoding="utf-8")
-        assert "sub_top_k = max(top_k * 3, 10)" in Path(retriever.__file__).read_text(encoding="utf-8")
+        assert "sub_top_k = min(max(top_k * 3, 10), C2_RETRIEVE_MAX_K)" in Path(retriever.__file__).read_text(encoding="utf-8")
         assert 'rag_top_k = int(os.environ.get("L2_RAG_TOP_K", str(top_k)))' in memory
 
 
