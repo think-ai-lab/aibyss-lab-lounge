@@ -635,6 +635,74 @@ class TestPipelineCheck:
         check, _ = self._run(capture, _pipeline_result(events=events))
         assert check.status == "FAIL"
 
+    def _run_recording(self, capture, *kinds, before=()):
+        """1 ターンの中で劣化を記録する偽の run_pipeline で check_pipeline を流す。
+
+        Args:
+            kinds:  ターンの中で degradation.record_failure を呼ぶ種類
+            before: ターンの前に記録済みにしておく種類（静的な点検や前の行が残したもの）
+        """
+        from lab_lounge import degradation
+
+        for kind in before:
+            degradation.record_failure(kind)
+
+        def fake_pipeline(*args, **kwargs):
+            for kind in kinds:
+                degradation.record_failure(kind, model="gpt-5.5", status=429)
+            return _pipeline_result()
+
+        report = preflight.Report()
+        with patch("lab_lounge.pipeline.run_pipeline", fake_pipeline):
+            preflight.check_pipeline(report, capture, get_character("mimi"), "preflight-x", None, required=True)
+        return _status(report, "pipeline/mimi")
+
+    def test_degradation_during_the_turn_is_fail_even_when_voice_was_produced(self, isolated, capture):
+        """本番なら /status に帯が出る失敗がターンの中にあれば、声が出ていても FAIL にする（G1 の degraded 0）。
+
+        WHY: 本番は失敗を定型句やフォールバックへ変えて会話を続けるので、結果だけでは緑に見える。
+        """
+        check = self._run_recording(capture, "agent_fallback", "tts_error")
+        assert check.status == "FAIL"
+        assert "劣化が記録されました" in check.detail
+        # 見せるのは種類だけ。モデルや status は行に出さない
+        assert "agent_fallback" in check.detail and "tts_error" in check.detail
+        assert "gpt-5.5" not in check.detail and "429" not in check.detail
+
+    def test_degradation_from_before_the_turn_is_not_blamed_on_it(self, isolated, capture):
+        """ターンの前に残っていた記録（静的な点検の obs_disconnected など）を、このターンの失敗にしない。"""
+        assert self._run_recording(capture, before=("obs_disconnected", "router_none")).status == "PASS"
+
+    def test_another_failure_of_a_kind_that_was_already_counted_is_blamed(self, isolated, capture):
+        check = self._run_recording(capture, "agent_fallback", before=("agent_fallback",))
+        assert check.status == "FAIL" and "agent_fallback" in check.detail
+
+    def test_degraded_answer_mode_is_fail(self, isolated, capture):
+        """定型句で答えたターンは、llm.final の answer_mode が degraded になる。劣化の記録とは別に、これでも見る。"""
+        events = [
+            {"type": "llm.final", "payload": {"answer_mode": "degraded", "input_tokens": 1, "output_tokens": 1}},
+            *_pipeline_result().events,
+        ]
+        check, _ = self._run(capture, _pipeline_result(events=events))
+        assert check.status == "FAIL"
+        assert "定型句" in check.detail
+
+    def test_ordinary_answer_mode_stays_green(self, isolated, capture):
+        events = [{"type": "llm.final", "payload": {"answer_mode": "fallback"}}, *_pipeline_result().events]
+        check, _ = self._run(capture, _pipeline_result(events=events))
+        assert check.status == "PASS"
+
+    def test_new_degradation_lists_only_the_kinds_that_grew_in_a_fixed_order(self, isolated):
+        from lab_lounge import degradation
+
+        degradation.record_failure("router_none")
+        before = degradation.snapshot()
+        degradation.record_failure("tts_error")
+        degradation.record_failure("agent_fallback")
+        degradation.record_failure("router_none")
+        assert preflight._new_degradation(before) == ["router_none", "agent_fallback", "tts_error"]
+        assert preflight._new_degradation(degradation.snapshot()) == []
+
     def test_tokens_from_llm_final_are_counted(self, isolated, capture):
         events = [
             {"type": "llm.final", "payload": {"input_tokens": 7, "output_tokens": 3}},
@@ -695,7 +763,7 @@ class TestCollabCheck:
         ([], "1 つも届きません"),
     ])
     def test_spoken_chunks_are_inspected(self, chunks, fragment):
-        """_run_agent は finish_reason を stop に固定するので、切れた応答は中身を見ないと分からない。"""
+        """読み上げに入った文字列そのものを見る。終わった理由やログの行だけでは、切れた応答の断片は分からない。"""
         assert any(fragment in problem for problem in preflight._chunk_problems(chunks, "chisame"))
 
     def test_clean_chunks_have_no_problem(self):
@@ -715,10 +783,12 @@ class TestCollabCheck:
         problems = preflight._collab_problems(logs, "chisame")
         assert any(fragment in problem for problem in problems)
 
-    def _run(self, capture, *, tools=("ask_character_tool",), logs=_COLLAB_OK_LOGS, structured=True, chunks=True, invoke_error=None, agent=object()):
+    def _run(self, capture, *, tools=("ask_character_tool",), logs=_COLLAB_OK_LOGS, structured=True, chunks=True, invoke_error=None, agent=object(), during=None):
         from lab_lounge.mcp_servers import ask_character as ac
 
         def fake_invoke(*args, **kwargs):
+            if during:
+                during()  # 往復の途中で起きること（劣化の記録など）
             if invoke_error:
                 raise invoke_error
             # 本物の contextvar に入ったコールバックを呼んで、再生キューへの投入を模す。
@@ -745,6 +815,21 @@ class TestCollabCheck:
         check, direct = self._run(capture)
         assert check.status == "PASS"
         direct.assert_not_called()
+
+    def test_degradation_during_the_round_trip_is_fail(self, isolated, capture):
+        """協働先の失敗は collab_error に数えられる。往復が通って声が出ていても、本番なら帯が出るので FAIL にする。"""
+        from lab_lounge import degradation
+
+        check, _ = self._run(capture, during=lambda: degradation.record_failure("collab_error", model="m", status=429))
+        assert check.status == "FAIL"
+        assert "劣化が記録されました" in check.detail and "collab_error" in check.detail
+
+    def test_degradation_from_before_the_round_trip_is_not_blamed_on_it(self, isolated, capture):
+        from lab_lounge import degradation
+
+        degradation.record_failure("collab_error")
+        check, _ = self._run(capture)
+        assert check.status == "PASS"
 
     def test_no_voice_from_target_is_fail(self, isolated, capture):
         check, _ = self._run(capture, chunks=False)

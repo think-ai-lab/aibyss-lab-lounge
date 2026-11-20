@@ -75,6 +75,8 @@ from uuid import uuid4
 
 from dotenv import dotenv_values
 
+from . import degradation
+
 EXIT_OK = 0
 EXIT_FAILED = 1
 EXIT_REFUSED = 2
@@ -259,7 +261,9 @@ _DEFAULT_PORTS = {"http": 80, "https": 443, "redis": 6379, "ws": 80, "wss": 443}
 # 配信文脈が古いと、過去の配信の話を「今日の話」として全キャラの prompt に入れてしまう。
 _STREAM_CONTEXT_STALE_DAYS = 14
 
-# 出力が途中で切れたことを示す finish_reason。切れた JSON は本番で別の経路へ落ちる。
+# 出力が途中で切れたことを示す finish_reason（graph.py の _TRUNCATED_FINISH と同じ集合）。
+# 本番の _run_agent は、切れた応答を失敗にしてフォールバックへ流す。点検は _run_agent を通さない経路
+# （check_agent の直接呼び）でも、同じ基準で見る。
 _TRUNCATED_FINISH = {"length", "max_tokens", "MAX_TOKENS"}
 
 # WHY: create_agent の既定は上限が事実上ない。応答が構造化出力の検証を通らないと再試行を
@@ -2394,6 +2398,36 @@ def _spoken_problems(text: str) -> list[str]:
     return []
 
 
+def _new_degradation(before: dict[str, dict]) -> list[str]:
+    """before のあとに、連続の回数が増えた劣化の種類を返す（degradation.KINDS の順）。
+
+    Args:
+        before: 流す前の degradation.snapshot()
+
+    WHY: 本番は失敗を定型句やフォールバックへ変えて会話を続け、帯（system.degraded）に数える。
+         点検でも、ターンの中で劣化が起きていないこと（配信前の確かめの「degraded 0」）を機械で見る。
+         preflight は degradation.configure を呼ばない（V2 へ送らない）ので、送られた payload ではなく、
+         数えた状態の増え方を見る。流す前から残っていた記録（静的な点検の obs_disconnected など）は、
+         このターンの失敗にしない。
+    """
+    after = degradation.snapshot()
+    return [
+        kind for kind in degradation.KINDS
+        if after.get(kind, {}).get("count", 0) > before.get(kind, {}).get("count", 0)
+    ]
+
+
+def _degradation_problems(before: dict[str, dict]) -> list[str]:
+    """流す前の記録 before から、ターンの中で増えた劣化を、FAIL の理由として 1 件挙げる。なければ空。
+
+    行に出すのは種類（固定の語彙）だけ。モデルや status は出さない（全文は本番のログにある）。
+    """
+    kinds = _new_degradation(before)
+    if not kinds:
+        return []
+    return [f"劣化が記録されました（本番なら /status に帯が出ます）: {', '.join(kinds)}"]
+
+
 def _pipeline_problems(result: Any, slug: str, logs: list[str]) -> list[str]:
     """パイプラインの 1 ターンの問題を挙げる。"""
     types = [event.get("type") for event in result.events]
@@ -2412,6 +2446,10 @@ def _pipeline_problems(result: Any, slug: str, logs: list[str]) -> list[str]:
     if "tts.done" not in types:
         problems.append("tts.done がありません")
     for event in result.events:
+        # 定型句で答えたターンは、llm.final の answer_mode が degraded になる。劣化の記録（check_pipeline が別に見る）
+        # とは独立に、出力の側でも確かめる。
+        if event.get("type") == "llm.final" and (event.get("payload") or {}).get("answer_mode") == "degraded":
+            problems.append("定型句で答えています")
         if event.get("type") != "tts.done":
             continue
         text = (event.get("payload") or {}).get("text")
@@ -2433,10 +2471,10 @@ def check_pipeline(
     *,
     required: bool,
 ) -> None:
-    """emitter と同じ 1 ターンを流し、途中で無音のフォールバックがなかったかを確かめる。
+    """emitter と同じ 1 ターンを流し、途中で握りつぶされた失敗（フォールバック、定型句）がなかったかを確かめる。
 
     直接呼びと違って Redis への publish と TTS まで通る。_run_agent が内部で握りつぶすので、
-    結果だけでなくログも見て判定する。
+    結果だけでなくログと、劣化の記録（本番なら /status に帯が出る失敗）も見て判定する。
     """
     from .pipeline import run_pipeline
     from .router import _ROUTING_EXCLUDED_SLUGS
@@ -2448,6 +2486,7 @@ def check_pipeline(
         return
 
     mark = capture.mark()
+    degraded_before = degradation.snapshot()
     started = time.monotonic()
     try:
         result = _with_deadline(
@@ -2475,6 +2514,7 @@ def check_pipeline(
             report.output_tokens += payload.get("output_tokens") or 0
 
     problems = _pipeline_problems(result, character.slug, capture.messages_since(mark))
+    problems.extend(_degradation_problems(degraded_before))
     # 文言を挙げずにレベルで見るので、本番のログの文言が増えても追従が要らない。全文は問題ログに残る。
     errors, warnings = capture.problem_counts(mark)
     if errors:
@@ -2517,8 +2557,10 @@ def _collab_problems(logs: list[str], target_slug: str) -> list[str]:
 def _chunk_problems(chunks: list[tuple[str, str]], target_slug: str) -> list[str]:
     """協働で読み上げる本文の問題を挙げる。
 
-    WHY: 本番はこの文字列をそのまま TTS へ渡す。_run_agent は finish_reason を "stop" に固定するので、
-         max_tokens で切れた JSON やエラー文は、ここで中身を見ないと分からない。
+    WHY: 本番はこの文字列をそのまま TTS へ渡す。協働先の応答と導入セリフは、本番も読み上げられない形
+         （切れた JSON、エラー文、拒否、出力の上限での打ち切り）を弾いて固定文や失敗へ回す
+         （ask_character の _collab_response_problem / _intro_problem）が、点検は、読み上げに入った文字列そのものを
+         見て、弾く側の抜けを見つける。「Agent 実行完了」の行と終わった理由だけでは、中身の断片は分からない。
     """
     problems = []
     if not any(character == target_slug for character, _ in chunks):
@@ -2573,6 +2615,7 @@ def check_collab(
             chunks.append((character, chunk_text))
 
     mark = capture.mark()
+    degraded_before = degradation.snapshot()
     started = time.monotonic()
     set_ask_character_context(
         on_tts_chunk=collect_chunk,
@@ -2609,6 +2652,8 @@ def check_collab(
     problems = _collab_problems(capture.messages_since(mark), target.slug)
     problems.extend(_agent_problems(summary, []))
     problems.extend(_chunk_problems(chunks, target.slug))
+    # 協働先の失敗は collab_error に数えられる。ログの判定とは独立に、本番なら帯が出るかどうかでも見る。
+    problems.extend(_degradation_problems(degraded_before))
     detail = (
         f"{model} {time.monotonic() - started:.1f}s steps={summary['steps']}"
         f" called={','.join(summary['tools']) or '-'} chunks={len(chunks)}"
