@@ -306,12 +306,90 @@ class TestCollaborationFailure:
         "   \n",
         '{"response": "", "emotion": {"happy": 0}, "speed": 100, "pose": "neutral"}',
         '```json\n{"response": "  ", "pose": "neutral"}\n```',
-        # str(None) で "None" になり、「None」と読み上げてしまう (査読で見つかった)
+        # null は parser が空文字にする (以前は str(None) の「None」を読み上げた。査読で見つかった)
         '{"response": null, "pose": "neutral"}',
     ], ids=["empty", "blank", "empty-json-response", "blank-fenced-json", "null-json-response"])
     def test_blank_response_is_not_spoken(self, stage, response):
         with patch(_COLLAB, return_value=response):
             result = _ask_character_impl("chisame", "質問")
+        assert result == self._no_response()
+        self._assert_target_silent(stage)
+
+    @pytest.mark.parametrize("response", [
+        '{"response": "切れた',                       # max_tokens で切れた JSON。以前はそのまま声になった
+        '```json\n{"response": "切れた',             # コードブロックの中で切れた
+        '{"say": "response がない"}',                 # response のない JSON は解釈されず、素通りして声になる
+        "[{'type': 'thinking', 'thinking': 'x'}]",    # thinking のブロックの list が文字列にされたもの
+        "エラー: Error code: 404 - model not found",  # 道具のエラー文が本文に混ざったもの
+        "None",
+    ], ids=["truncated-json", "truncated-fenced-json", "no-response-field", "list-repr", "error-text", "none-word"])
+    def test_unspeakable_response_is_not_spoken(self, stage, response):
+        """空でなくても、読み上げられない形の応答は、協働先の声にも caller への戻り値にもしない。"""
+        with patch(_COLLAB, return_value=response):
+            result = _ask_character_impl("chisame", "質問")
+        assert result == self._no_response()
+        assert response not in result
+        self._assert_target_silent(stage)
+
+    def test_failure_is_counted_as_collab_error(self, stage):
+        """失敗は劣化 (collab_error) に数え、V2 の /status に出す。モデルは協働先のもの。"""
+        from lab_lounge import degradation
+
+        with patch(_COLLAB, return_value='{"response": "切れた'):
+            _ask_character_impl("chisame", "質問")
+        record = degradation.snapshot()["collab_error"]
+        assert (record["count"], record["status"]) == (1, None)
+        assert record["model"] == degradation.clean_model(get_character("chisame").llm_model)
+
+    def test_http_status_is_counted_but_the_error_text_is_not_sent(self, stage):
+        """status は例外の属性から取る。例外の文面 (API の応答が入りうる) は、帯にも C2 の記録にも載せない。"""
+        from lab_lounge import degradation
+
+        sent: list[dict] = []
+        degradation.configure(lambda event_type, payload: sent.append(payload))
+
+        class _ApiError(RuntimeError):
+            status_code = 429
+
+        with patch(_COLLAB, side_effect=_ApiError("rate limited: SECRETBODY")):
+            _ask_character_impl("chisame", "質問")
+        assert degradation.snapshot()["collab_error"]["status"] == 429
+        assert [p["kind"] for p in sent] == ["collab_error"]
+        assert "SECRETBODY" not in str(sent)
+
+    def test_timeout_is_counted_as_collab_error(self, stage, monkeypatch):
+        from lab_lounge import degradation
+
+        monkeypatch.setattr("lab_lounge.mcp_servers.ask_character._COLLAB_JOIN_TIMEOUT_SEC", 0.1)
+        release = threading.Event()
+        try:
+            with patch(_COLLAB, side_effect=lambda **_kwargs: release.wait(timeout=10)):
+                _ask_character_impl("chisame", "質問")
+        finally:
+            release.set()
+        assert degradation.snapshot()["collab_error"]["count"] == 1
+
+    def test_answer_recovers_collab_error(self, stage):
+        """協働先が答えたら、数えていた失敗を回復にする (帯が消える)。"""
+        from lab_lounge import degradation
+
+        sent: list[dict] = []
+        degradation.configure(lambda event_type, payload: sent.append(payload))
+        with patch(_COLLAB, side_effect=RuntimeError("boom")):
+            _ask_character_impl("chisame", "質問")
+        answer = '{"response": "ダイオウイカですね", "pose": "neutral"}'
+        with patch(_COLLAB, return_value=answer):
+            _ask_character_impl("chisame", "質問")
+            wait_bg_tts_complete(self._COMMON["session_id"], timeout=5)
+        assert "collab_error" not in degradation.snapshot()
+        assert [(p["kind"], p["count"]) for p in sent] == [("collab_error", 1), ("collab_error", 0)]
+
+    def test_failure_never_makes_the_target_speak_a_degraded_line(self, stage):
+        """協働先は定型句を話さない。話すと、caller が実在しない発話に反応してしまう。"""
+        with patch("lab_lounge.filler.select_degraded_line") as pick, \
+                patch(_COLLAB, side_effect=RuntimeError("boom")):
+            result = _ask_character_impl("chisame", "質問")
+        pick.assert_not_called()
         assert result == self._no_response()
         self._assert_target_silent(stage)
 
@@ -408,6 +486,111 @@ class TestCollaborationAgentArguments:
         assert (kwargs["provider"], kwargs["model"], kwargs["system_prompt"]) == (
             "google", "gemini-3.1-pro-preview", "PERSONA-FIXTURE",
         )
+
+
+class TestCollaborationReplyChecks:
+    """協働先の応答の終わり方を見る。拒否と、出力の上限で切れた応答は、話さずに失敗として扱う。
+
+    WHY: 協働先の Agent は _run_agent が空・打ち切り・拒否を見て、失敗なら単一ノードのフォールバックへ回る。
+         そのフォールバックと、ツールなしの単一ノードの応答は、終わった理由を見ないまま本文だけを返していた。
+         構造化 JSON の打ち切りは断片として弾けるが、プレーンな文の打ち切りは、途中で切れた文を
+         協働先の声で話してしまう。
+    """
+
+    _KWARGS = TestCollaborationAgentArguments._KWARGS
+
+    @staticmethod
+    def _result(text: str, finish: str):
+        from lab_lounge.llm import LLMResult
+
+        return LLMResult(text=text, model="m", input_tokens=1, output_tokens=1, latency_ms=1, finish_reason=finish)
+
+    @pytest.fixture()
+    def agent_parts(self):
+        """ツールの読み込み、LLM、Agent の構築を身代わりにする。_run_agent は呼び出しごとに差し替える。"""
+        tool = MagicMock()
+        tool.name = "web_search_tool"
+        with patch("lab_lounge.graph._load_mcp_tools", return_value=[tool]), \
+                patch("lab_lounge.graph._get_llm_for_agent", return_value=MagicMock()), \
+                patch("langgraph.prebuilt.create_react_agent", return_value=MagicMock()):
+            yield
+
+    @pytest.mark.parametrize("finish", ["length", "max_tokens", "MAX_TOKENS"])
+    def test_truncated_reply_is_an_error(self, agent_parts, finish):
+        from lab_lounge.mcp_servers.ask_character import _run_collaboration_agent
+
+        with patch("lab_lounge.graph._run_agent", return_value=self._result("途中で切れた応", finish)):
+            with pytest.raises(RuntimeError, match="出力の上限"):
+                _run_collaboration_agent(**self._KWARGS)
+
+    @pytest.mark.parametrize("finish", ["refusal", "SAFETY", "content_filter"])
+    def test_refusal_is_an_error(self, agent_parts, finish):
+        from lab_lounge.mcp_servers.ask_character import _run_collaboration_agent
+
+        with patch("lab_lounge.graph._run_agent", return_value=self._result("", finish)):
+            with pytest.raises(RuntimeError, match="拒"):
+                _run_collaboration_agent(**self._KWARGS)
+
+    @pytest.mark.parametrize("finish", ["stop", "end_turn", "STOP"])
+    def test_complete_reply_is_returned_as_before(self, agent_parts, finish):
+        """対照: 終わり方が普通なら、今までどおり本文が返る (上のテストが何でも弾くのではないことの確かめ)。"""
+        from lab_lounge.mcp_servers.ask_character import _run_collaboration_agent
+
+        with patch("lab_lounge.graph._run_agent", return_value=self._result("ダイオウイカですね", finish)):
+            assert _run_collaboration_agent(**self._KWARGS) == "ダイオウイカですね"
+
+    def test_truncated_reply_of_the_fallback_is_an_error(self, agent_parts):
+        """本物の _run_agent を通す。Agent が時間切れでフォールバックへ回り、その応答が切れていた形。"""
+        from lab_lounge.mcp_servers.ask_character import _run_collaboration_agent
+
+        with patch("lab_lounge.graph._invoke_agent_with_timeout", side_effect=TimeoutError("agent.invoke が 90s を超過")), \
+                patch("lab_lounge.graph.call_llm", return_value=self._result("途中で切れた応", "length")):
+            with pytest.raises(RuntimeError, match="出力の上限"):
+                _run_collaboration_agent(**self._KWARGS)
+
+    def test_truncated_reply_without_tools_is_an_error(self, agent_parts):
+        """ツールが 1 つもないと、Agent を作らず call_llm を直接呼ぶ。この経路も見る。"""
+        from lab_lounge.mcp_servers.ask_character import _run_collaboration_agent
+
+        with patch("lab_lounge.graph._load_mcp_tools", return_value=[]), \
+                patch("lab_lounge.llm.call_llm", return_value=self._result("途中で切れた応", "length")):
+            with pytest.raises(RuntimeError, match="出力の上限"):
+                _run_collaboration_agent(**self._KWARGS)
+        with patch("lab_lounge.graph._load_mcp_tools", return_value=[]), \
+                patch("lab_lounge.llm.call_llm", return_value=self._result("答えです", "stop")):
+            assert _run_collaboration_agent(**self._KWARGS) == "答えです"
+
+    def test_truncated_reply_without_langgraph_is_an_error(self):
+        """langgraph が無い環境の単一ノードの経路も同じ。"""
+        from lab_lounge.mcp_servers.ask_character import _run_collaboration_agent
+
+        with patch.dict("sys.modules", {"langgraph.prebuilt": None}), \
+                patch("lab_lounge.llm.call_llm", return_value=self._result("途中で切れた応", "max_tokens")):
+            with pytest.raises(RuntimeError, match="出力の上限"):
+                _run_collaboration_agent(**self._KWARGS)
+
+    @pytest.mark.parametrize("finish", ["length", "refusal"])
+    def test_unusable_reply_ends_as_a_silent_failure(self, finish, monkeypatch, mock_bridge_filler_path):
+        """上の例外が、_ask_character_impl では「応答を得られませんでした」になり、協働先は話さない。"""
+        monkeypatch.setenv("L2_USE_REAL_TTS", "true")
+        chunks = MagicMock()
+        set_ask_character_context(
+            on_tts_chunk=chunks, tts_output_dir="/tmp/audio", caller_slug="mimi",
+            common={"stream_id": "s1", "session_id": "ss-reply-check", "trace_id": "t1"},
+        )
+        tool = MagicMock()
+        tool.name = "web_search_tool"
+        with patch("lab_lounge.tts.synthesize") as synthesize, \
+                patch("lab_lounge.pipeline._publish_bubble"), \
+                patch("lab_lounge.mcp_servers.ask_character._generate_intro", return_value="ちさめ、聞かせて"), \
+                patch("lab_lounge.graph._load_mcp_tools", return_value=[tool]), \
+                patch("lab_lounge.graph._get_llm_for_agent", return_value=MagicMock()), \
+                patch("langgraph.prebuilt.create_react_agent", return_value=MagicMock()), \
+                patch("lab_lounge.graph._run_agent", return_value=self._result("途中で切れた応", finish)):
+            result = _ask_character_impl("chisame", "質問")
+        assert result == f"{get_character('chisame').display_name}から応答を得られませんでした"
+        assert [c.kwargs.get("speaker") for c in synthesize.call_args_list] == ["mimi"]
+        assert [c for c in chunks.call_args_list if c.args[3] == "chisame"] == []
 
 
 # ─── Phase 0.5-B-β-1 commit 4: target キャラのステータス反映 ────────────
@@ -1393,6 +1576,86 @@ class TestGenerateIntroPromptBranch:
         assert "波心ちさめ" in second_prompt
         # 現 target が文中に含まれる
         assert target.display_name in second_prompt
+
+
+class TestGenerateIntroGuard:
+    """導入セリフが caller の声にできない形なら、使わずに固定文へ落とす。
+
+    WHY: 導入セリフは caller の声で読み上げられる。LLM の応答が切れた JSON、list の repr、エラー文、
+         出力の上限で切れた文、拒否のときも、本文が空でなければそのまま声になっていた。
+         ログの文言（導入セリフ生成完了 / 導入セリフ LLM 生成失敗）は preflight が読む。
+    """
+
+    _FIXED = "ふふ、少し聞いてみますわ"
+
+    def _generate(self, result, *, fixed=_FIXED):
+        from lab_lounge.mcp_servers.ask_character import _generate_intro
+
+        with patch("lab_lounge.llm.call_llm", return_value=result), \
+                patch("lab_lounge.pipeline._load_bubble_messages", return_value={"mimi": {"ask_character": fixed}}):
+            return _generate_intro(
+                caller_char=get_character("mimi"), target_char=get_character("chisame"),
+                user_question="深海で一番好きな生き物は？",
+            )
+
+    @staticmethod
+    def _result(text: str, finish: str = "stop"):
+        from lab_lounge.llm import LLMResult
+
+        return LLMResult(text=text, model="m", input_tokens=1, output_tokens=1, latency_ms=1, finish_reason=finish)
+
+    def test_normal_intro_is_used_as_is(self, caplog):
+        with caplog.at_level(logging.INFO, logger="lab_lounge.mcp_servers.ask_character"):
+            intro = self._generate(self._result('{"response": "ちさめ、聞かせてちょうだい", "pose": "happy"}'))
+        assert intro == '{"response": "ちさめ、聞かせてちょうだい", "pose": "happy"}'
+        messages = [r.getMessage() for r in caplog.records]
+        assert any(m.startswith("導入セリフ生成完了") for m in messages)
+        assert not any("導入セリフ LLM 生成失敗" in m for m in messages)
+
+    @pytest.mark.parametrize("text,finish", [
+        ('{"response": "ちさめ、深海の', "stop"),                 # 切れた JSON (終わった理由が読めなくても弾く)
+        ('{"response": null}', "stop"),
+        ("[{'type': 'thinking', 'thinking': 'x'}]", "stop"),      # list の repr
+        ("エラー: Error code: 404 - model not found", "stop"),
+        ("", "stop"),
+        ("ちさめ、深海の話を聞", "length"),                        # プレーンな文の打ち切り
+        ("ちさめ、深海の話を聞", "max_tokens"),
+        ("申し訳ありませんが、お答えできません", "refusal"),        # 拒否
+        ("", "SAFETY"),
+    ], ids=["truncated-json", "null-response", "list-repr", "error-text", "empty",
+            "truncated-length", "truncated-max-tokens", "refusal", "safety"])
+    def test_unspeakable_intro_falls_back_to_the_fixed_line(self, caplog, text, finish):
+        with caplog.at_level(logging.INFO, logger="lab_lounge.mcp_servers.ask_character"):
+            intro = self._generate(self._result(text, finish))
+        assert intro == self._FIXED
+        messages = [r.getMessage() for r in caplog.records]
+        # preflight は、この行があれば失敗、「導入セリフ生成完了」がなければ固定文へ落ちたと読む
+        assert any(m.startswith("導入セリフ LLM 生成失敗") for m in messages)
+        assert not any(m.startswith("導入セリフ生成完了") for m in messages)
+        # 失敗の行に、応答の本文は載せない (ログは配信の記録に貼られることがある)
+        assert not any(text and text in m for m in messages if m.startswith("導入セリフ LLM 生成失敗"))
+
+    def test_unreadable_fixed_line_does_not_stop_the_collaboration(self, caplog):
+        """固定文の読み込みが失敗しても例外にしない (導入セリフなしで協働は続く)。"""
+        from lab_lounge.mcp_servers.ask_character import _generate_intro
+
+        with patch("lab_lounge.llm.call_llm", return_value=self._result("", "stop")), \
+                patch("lab_lounge.pipeline._load_bubble_messages", side_effect=ValueError("壊れた JSON")), \
+                caplog.at_level(logging.WARNING, logger="lab_lounge.mcp_servers.ask_character"):
+            intro = _generate_intro(
+                caller_char=get_character("mimi"), target_char=get_character("chisame"), user_question="質問",
+            )
+        assert intro == ""
+
+    def test_llm_exception_still_falls_back(self):
+        from lab_lounge.mcp_servers.ask_character import _generate_intro
+
+        with patch("lab_lounge.llm.call_llm", side_effect=RuntimeError("boom")), \
+                patch("lab_lounge.pipeline._load_bubble_messages", return_value={"mimi": {"ask_character": self._FIXED}}):
+            intro = _generate_intro(
+                caller_char=get_character("mimi"), target_char=get_character("chisame"), user_question="質問",
+            )
+        assert intro == self._FIXED
 
 
 class TestMCPServer:
