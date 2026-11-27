@@ -576,7 +576,7 @@ L2 はすべて Event Envelope (v0.1) でラップし、publish 前にスキー�
 
 links による因果: `llm.final.links = [utterance.final.event_id]`、`tts.done.links = [llm.final.event_id]`。
 
-`system.degraded` の `kind` は 10 種（`router_none`、`filler_none`、`agent_fallback`、`collab_error`、`empty_response`、`refusal`、`tts_error`、`pipeline_error`、`publish_fail`、`obs_disconnected`）。失敗が始まったときと回復はすぐ、続く間は 30 秒に 1 回まで送り、続いている帯は 60 秒ごとに送り直す（V2 は 180 秒更新の無い帯を消す）。`router_none` と `filler_none` は 2 回続いてから送る。`publish_fail` は Redis が戻った後に、失った件数を 1 回だけ送る。定型句を話したターンの `llm.final` は `answer_mode` が `degraded` になる。
+`system.degraded` の `kind` は 10 種（`router_none`、`filler_none`、`agent_fallback`、`collab_error`、`empty_response`、`refusal`、`tts_error`、`pipeline_error`、`publish_fail`、`obs_disconnected`）。失敗が始まったときと回復はすぐ、続く間は 30 秒に 1 回まで送り、続いている帯は 60 秒ごとに送り直す（V2 は 180 秒更新の無い帯を消す）。`router_none` と `filler_none` は 2 回続いてから送る。`publish_fail` は Redis が戻った後に、失った件数を 1 回だけ送る。定型句を話したターンの `llm.final` は `answer_mode` が `degraded` になる。協働（`ask_character`）の声の失敗（導入の一言と、協働先の応答）も `tts_error` に数える。協働先の声が一切れも作れなかったときは、caller に「視聴者に届いていない」と中身を返し、話した前提で呼応させない（最初の一切れを最大 30 秒待ってから返す）。
 
 ---
 

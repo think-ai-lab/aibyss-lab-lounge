@@ -115,6 +115,15 @@ _bg_cancel_flags: dict[str, threading.Event] = {}
 # テストでは短くする。
 _COLLAB_JOIN_TIMEOUT_SEC = 120.0
 
+# 協働先の声 (応答の TTS) の最初の一切れが再生キューに入るまで、caller へ返すのを待つ上限 (秒)。
+# WHY: いつもの戻り値は「この応答はすでに協働先の声で視聴者に再生されています」と伝える。声づくりが最初から
+#      失敗したのにそう伝えると、caller が視聴者の聞いていない発言を受けて話してしまう。そこで、最初の一切れが
+#      入ったか (または合成が終わったか) を見てから返す。1 切れ目は irodori / VOICEVOX で数秒、VOICEPEAK で
+#      約 22 秒なので、30 秒で切る。切れたら今までどおり返す (遅いだけなら、後から声が流れるため)。
+#      caller の締めの声は協働先の声が流れ終わってから鳴るので、この待ちは多くの場合、聞こえ方に出ない。
+# テストでは短くする。
+_TARGET_FIRST_CHUNK_WAIT_SEC = 30.0
+
 
 def _collab_response_problem(response_text: str | None) -> str | None:
     """協働先の応答が、声にできない理由を返す。声にできるなら None を返す。
@@ -609,12 +618,18 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
                     output_dir=tts_output_dir,
                     on_chunk_ready=_wrapped_intro_chunk_ready,
                 )
+                degradation.record_ok("tts_error")
 
                 # 順序保証 (= 「導入セリフ → 本応答」の合成完了順) は VOICEPEAK FIFO
                 # worker (= tts.py:_voicepeak_worker_fn) の直列合成 + playback queue の
                 # FIFO 投入順 + ask_character.py 冒頭の wait_bg_tts_complete で実現する。
             except Exception as exc:
+                # この行の文言は preflight が協働の TTS の失敗の判定に使う (test_preflight で固定)。
                 logger.warning("導入セリフ TTS 失敗: %s", exc)
+                # 劣化の帯 (V2 の /status) に数える。導入の一言が鳴らないだけなので、caller への戻り値は変えない。
+                degradation.record_failure(
+                    "tts_error", model=caller_char.tts_provider, status=degradation.http_status_of(exc),
+                )
 
     # 4a-5. 協働先 LLM の完了を待つ (導入再生中に並行実行されていたので大部分は完了済み)
     collab_thread.join(timeout=_COLLAB_JOIN_TIMEOUT_SEC)
@@ -642,6 +657,9 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
         return f"{target_char.display_name}から応答を得られませんでした"
     degradation.record_ok("collab_error")
     response_text = collab_result[0]
+
+    # 協働先の声が最初から作れず、視聴者に届かなかったら True (下の 5-c で決める)。caller への戻り値を変える。
+    voice_failed = False
 
     # 5. 協働先の応答を TTS 合成 + 再生キュー投入
     if on_tts_chunk and use_real_tts:
@@ -744,6 +762,11 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
         #     に切替
         bg_tts_done = threading.Event()
         first_chunk_seen = [False]
+        # 声の最初の一切れが再生キューに入ったか、合成が終わった (成功・失敗・打ち切りのどれでも) ときに立てる。
+        # caller へ返す前に、これを _TARGET_FIRST_CHUNK_WAIT_SEC まで待つ (定数の WHY を参照)。
+        voice_started_or_ended = threading.Event()
+        chunks_queued = [0]
+        synth_error: list[BaseException | None] = [None]
         # contextvars はバックグラウンドスレッドの context isolation で値が
         # 引き継がれない可能性があるため、ここで値を取得してクロージャ経由で
         # _bg_tts_synthesize に渡す。
@@ -834,6 +857,10 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
                             target_char.slug, exc,
                         )
             on_tts_chunk(url, chunk_text, is_last, character)
+            # 声が再生キューに入った。ここから先の合成の失敗は「途中で切れた」なので、caller への戻り値は変えない
+            # (視聴者は協働先の声を聞き始めている)。
+            chunks_queued[0] += 1
+            voice_started_or_ended.set()
 
         def _bg_tts_synthesize() -> None:
             # Phase 0.5-D-d-6 (= 中間実走 8 回目 take 1-2 hang 調査用ログ追加):
@@ -872,11 +899,17 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
                     output_dir=tts_output_dir,
                     on_chunk_ready=_wrapped_on_chunk_ready,
                 )
+                degradation.record_ok("tts_error")
             except Exception as exc:
                 synthesize_failed = True
+                synth_error[0] = exc
                 logger.warning(
                     "ask_character 協働応答 TTS 合成失敗 (%s): %s",
                     character_slug, exc,
+                )
+                # 劣化の帯 (V2 の /status) に数える。例外の本文は渡さない (status は HTTP の値だけ)。
+                degradation.record_failure(
+                    "tts_error", model=target_char.tts_provider, status=degradation.http_status_of(exc),
                 )
             finally:
                 # Phase 0.5-B-β-3 commit 2: 正常系の READY 反映は playback worker
@@ -909,6 +942,7 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
                     _bg_tts_latency_ms,
                     synthesize_failed, cancelled, threading.active_count(),
                 )
+                voice_started_or_ended.set()
                 bg_tts_done.set()
 
         _register_bg_tts_event(session_id, bg_tts_done)
@@ -917,6 +951,19 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
             "ask_character 協働応答 TTS 合成をバックグラウンド開始: target=%s session=%s",
             character_slug, session_id or "(none)",
         )
+
+        # 5-d. 声の最初の一切れが再生キューに入るか、合成が終わるまで待ってから caller へ返す
+        # (上限 _TARGET_FIRST_CHUNK_WAIT_SEC。WHY は定数を参照)。
+        if not voice_started_or_ended.wait(timeout=_TARGET_FIRST_CHUNK_WAIT_SEC):
+            logger.warning(
+                "協働先の声の最初の一切れが %.0f 秒でできませんでした。今までどおり返します [target=%s]",
+                _TARGET_FIRST_CHUNK_WAIT_SEC, character_slug,
+            )
+        elif synth_error[0] is not None and chunks_queued[0] == 0:
+            voice_failed = True
+            logger.warning(
+                "協働先の声が視聴者に届いていません。caller にそう伝えます [target=%s]", character_slug,
+            )
 
     # Phase 0.5-D-d-6: ask_character return 直前の active_threads を記録。
     # take 1-2 で「return 後 mimi Agent が走らない」現象の原因切り分け用 (= thread
@@ -933,6 +980,10 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
     # response_text は生の構造化 JSON のことがあるため、クリーンな発話文に整形して渡す
     # (= caller の暴走生成を防ぐ。_format_collab_result_for_caller の docstring 参照)。
     caller_name = caller_char.display_name if caller_char else "あなた"
+    if voice_failed:
+        return _format_collab_voice_failed_for_caller(
+            target_char.display_name, caller_name, response_text,
+        )
     return _format_collab_result_for_caller(
         target_char.display_name, caller_name, response_text,
     )
@@ -981,6 +1032,44 @@ def _format_collab_result_for_caller(
         f"- 振った相手の発言を無視して独白的に締めることは避けてください"
         f"（視聴者には『振った意味がない』と映ります）。\n"
         f"- {target_display}がすでに話し終えた前提で、自然に会話を続けてください。"
+    )
+
+
+def _format_collab_voice_failed_for_caller(
+    target_display: str,
+    caller_name: str,
+    response_text: str,
+) -> str:
+    """協働先の声が作れず、視聴者に届かなかったときに、caller(Agent) へ返すツール結果を組み立てる。
+
+    WHY: いつもの戻り値 (_format_collab_result_for_caller) は「この応答はすでに協働先の声で視聴者に
+    再生されています」と伝え、協働先の発言に直接呼応させる。声が出ていないのにそう伝えると、caller は
+    視聴者が聞いていない発言を受けて話してしまう (「さくらの言う◯◯」など)。そこで中身は渡したうえで、
+    話した前提にしないこと、要るなら自分の言葉で短く紹介することを伝え、会話を途切れさせない。
+    声や仕組みの不調には触れさせない (配信でエラーを読み上げない、という方針と同じ)。
+
+    Args:
+        target_display: 協働先キャラの表示名 (例 "八重笠さくら")
+        caller_name:    呼出元キャラの表示名 (例 "ミミ・オクタヴィア")
+        response_text:  協働先 Agent の生出力 (構造化 JSON or プレーン文)
+
+    Returns:
+        caller の Agent に渡すツール結果文字列 (協働先の考え + 振る舞い指示)。
+    """
+    from ..tts import _parse_voicepeak_json
+
+    say_text, _, _, _ = _parse_voicepeak_json(response_text)
+    clean = say_text or response_text  # 抽出が空振りしたら元テキストにフォールバック
+    return (
+        f"【{target_display}の考え（声は視聴者に届いていません）】\n"
+        f"{clean}\n\n"
+        f"【重要な指示】\n"
+        f"- 上記は{target_display}の考えですが、声にできず、視聴者には聞こえていません。\n"
+        f"- {target_display}が話した前提で返さないでください"
+        f"（「{target_display}の言う◯◯」「今の{target_display}の話」のような呼応はしない）。\n"
+        f"- 必要なら、上の内容を{caller_name}として自分の言葉で短く紹介してから"
+        f"（例: 「{target_display}は◯◯と考えているそうです」）、自分の視点・感想を続けてください。\n"
+        f"- 声や機械の不調には触れないでください。"
     )
 
 

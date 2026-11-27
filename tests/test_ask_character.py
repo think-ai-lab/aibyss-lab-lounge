@@ -464,6 +464,149 @@ class TestCollaborationFailure:
         assert any(c.args[3] == "chisame" for c in stage.chunks.call_args_list)
 
 
+class TestCollaborationVoiceFailure:
+    """協働先の声 (TTS) が作れなかったとき: 帯に tts_error を数え、caller には「視聴者に届いていない」と伝える。
+
+    いつもの戻り値は「この応答はすでに協働先の声で視聴者に再生されています」と伝える。声が最初から作れなかった
+    のにそう伝えると、caller が視聴者の聞いていない発言を受けて話してしまう。
+    """
+
+    _COMMON = {"stream_id": "s1", "session_id": "ss-collab-voice", "trace_id": "t1"}
+    _ANSWER = '{"response": "ダイオウイカですね", "emotion": {"happy": 50}, "speed": 100, "pose": "neutral"}'
+
+    @pytest.fixture()
+    def stage(self, monkeypatch, mock_bridge_filler_path):
+        """本物の TTS の経路を有効にし、再生キューへ入った声を見られるようにする。"""
+        monkeypatch.setenv("L2_USE_REAL_TTS", "true")
+        chunks = MagicMock()
+        set_ask_character_context(
+            on_tts_chunk=chunks,
+            tts_output_dir="/tmp/audio",
+            caller_slug="mimi",
+            common=dict(self._COMMON),
+        )
+        with patch("lab_lounge.pipeline._publish_bubble"), \
+                patch("lab_lounge.mcp_servers.ask_character._generate_intro",
+                      return_value="ちさめ、深海の話を聞かせてちょうだい"):
+            yield SimpleNamespace(chunks=chunks)
+
+    @staticmethod
+    def _fake_synthesize(*, intro: str = "ok", target: str = "ok"):
+        """speaker で導入の一言 (mimi) と協働先の応答 (chisame) を分ける、偽の synthesize を作る。
+
+        intro / target の値:
+          - "ok":   一切れ渡して終わる
+          - "fail": 一切れも渡さずに例外 (TTS のエンジンが止まっている形)
+          - "fail_after_chunk": 一切れ渡してから例外 (途中で切れた形。target だけ)
+          - "hold": 返した Event が立つまで待ってから一切れ渡す (遅い形。target だけ)
+
+        Returns:
+            (偽の synthesize, "hold" を解く Event)
+        """
+        release = threading.Event()
+
+        def fake(text, **kwargs):
+            on_chunk = kwargs.get("on_chunk_ready")
+            speaker = kwargs.get("speaker")
+            mode = intro if speaker == "mimi" else target
+            if mode == "fail":
+                raise RuntimeError("TTS が止まっている")
+            if mode == "hold":
+                release.wait(timeout=10)
+            if on_chunk:
+                on_chunk(f"file:///tmp/{speaker}.wav", text, mode != "fail_after_chunk", speaker)
+            if mode == "fail_after_chunk":
+                raise RuntimeError("2 切れ目で止まった")
+            return MagicMock()
+
+        return fake, release
+
+    def _ask(self, fake) -> str:
+        with patch(_COLLAB, return_value=self._ANSWER), patch("lab_lounge.tts.synthesize", side_effect=fake):
+            result = _ask_character_impl("chisame", "深海で一番好きな生き物は？")
+            wait_bg_tts_complete(self._COMMON["session_id"], timeout=5)
+        return result
+
+    @staticmethod
+    def _voice_chunks(stage, slug: str) -> list:
+        """再生キューへ入った、そのキャラの声 (bridge filler を除く)。"""
+        return [c for c in stage.chunks.call_args_list if c.args[0] == f"file:///tmp/{slug}.wav"]
+
+    def test_voice_that_never_started_is_counted_and_the_caller_is_told(self, stage):
+        """一切れも作れなかったら、帯に数え、caller には「視聴者に届いていない」と中身を返す。"""
+        from lab_lounge import degradation
+
+        fake, _ = self._fake_synthesize(target="fail")
+        result = self._ask(fake)
+
+        assert "視聴者には聞こえていません" in result
+        assert "すでに" not in result            # 「もう再生された」とは言わない
+        assert "ダイオウイカですね" in result      # 中身は渡す (caller が自分の言葉で紹介できるように)
+        assert "{" not in result                 # 生の JSON は渡さない
+        assert self._voice_chunks(stage, "chisame") == []
+        record = degradation.snapshot()["tts_error"]
+        assert record["count"] == 1
+        assert record["model"] == degradation.clean_model(get_character("chisame").tts_provider)
+
+    def test_voice_that_started_keeps_the_usual_reply(self, stage):
+        """一切れでも再生キューに入ったら、いつもの戻り値。視聴者は協働先の声を聞き始めている。途中の失敗は帯に数える。"""
+        from lab_lounge import degradation
+
+        fake, _ = self._fake_synthesize(target="fail_after_chunk")
+        result = self._ask(fake)
+
+        assert "すでに" in result
+        assert "届いていません" not in result
+        assert len(self._voice_chunks(stage, "chisame")) == 1
+        assert degradation.snapshot()["tts_error"]["count"] == 1
+
+    def test_usual_voice_keeps_the_usual_reply_without_a_band(self, stage):
+        """対照: 声が作れたら、いつもの戻り値で、帯には何も出ない (上のテストが何も見ていないのではないことの確かめ)。"""
+        from lab_lounge import degradation
+
+        fake, _ = self._fake_synthesize()
+        result = self._ask(fake)
+
+        assert "すでに" in result
+        assert len(self._voice_chunks(stage, "chisame")) == 1
+        assert "tts_error" not in degradation.snapshot()
+
+    def test_slow_voice_falls_back_to_the_usual_reply(self, stage, monkeypatch, caplog):
+        """最初の一切れが上限まで来なければ、今までどおり返す (遅いだけなら、後から声が流れる)。"""
+        monkeypatch.setattr("lab_lounge.mcp_servers.ask_character._TARGET_FIRST_CHUNK_WAIT_SEC", 0.2)
+        fake, release = self._fake_synthesize(target="hold")
+        try:
+            with caplog.at_level(logging.WARNING, logger="lab_lounge.mcp_servers.ask_character"), \
+                    patch(_COLLAB, return_value=self._ANSWER), \
+                    patch("lab_lounge.tts.synthesize", side_effect=fake):
+                started = time.monotonic()
+                result = _ask_character_impl("chisame", "質問")
+                elapsed = time.monotonic() - started
+        finally:
+            release.set()
+        wait_bg_tts_complete(self._COMMON["session_id"], timeout=5)
+
+        assert "すでに" in result
+        assert elapsed < 5
+        assert any("最初の一切れ" in r.getMessage() for r in caplog.records)
+
+    def test_intro_voice_failure_is_counted_and_keeps_the_wording_preflight_reads(self, stage, caplog):
+        """導入の一言の声の失敗も帯に数える。協働先の声は出たので、戻り値はいつもどおりで、帯は回復で消える。"""
+        from lab_lounge import degradation
+
+        sent: list[dict] = []
+        degradation.configure(lambda event_type, payload: sent.append(payload))
+        fake, _ = self._fake_synthesize(intro="fail")
+        with caplog.at_level(logging.WARNING, logger="lab_lounge.mcp_servers.ask_character"):
+            result = self._ask(fake)
+
+        # preflight が協働の TTS の失敗の判定に読む文言は、そのまま
+        assert any(r.getMessage() == "導入セリフ TTS 失敗: TTS が止まっている" for r in caplog.records)
+        assert "すでに" in result
+        assert [(p["kind"], p["count"]) for p in sent] == [("tts_error", 1), ("tts_error", 0)]
+        assert sent[0]["model"] == degradation.clean_model(get_character("mimi").tts_provider)
+
+
 class TestCollaborationAgentArguments:
     """協働先の _run_agent に provider と人格を渡す。Agent が失敗したときのフォールバックが使う。"""
 
