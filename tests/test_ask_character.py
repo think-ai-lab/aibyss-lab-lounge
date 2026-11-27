@@ -4,9 +4,11 @@ test_ask_character.py — ask_character MCP サーバーのユニットテスト
 Phase 3: AITuber 掛け合い
 """
 
+import contextlib
 import logging
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -28,33 +30,44 @@ def _reset_context():
     reset_ask_character_context()
 
 
+@pytest.fixture(autouse=True)
+def _empty_filler_cache(monkeypatch, tmp_path):
+    """フィラーのキャッシュの置き場所を、空の一時フォルダに向ける (どの機械でも「つなぎ無し」が既定)。
+
+    WHY: 開発機には data/filler_cache/<slug>/bridge_*.wav があり、CI には無い (WAV は gitignore)。
+    協働の相手のつなぎは写してから再生キューへ渡すので、キャッシュが見えると、テストが本物の WAV を
+    tts_output_dir (多くは "/tmp/audio") へ書いてしまう。つなぎを確かめるテストは mock_bridge_filler_path を使う。
+    """
+    monkeypatch.setattr("lab_lounge.filler._FILLER_CACHE_DIR", tmp_path / "empty_filler_cache")
+
+
 @pytest.fixture
-def mock_bridge_filler_path():
-    """bridge filler の `select_filler_path` を mock する (Phase 0.5-D-d-9)。
+def mock_bridge_filler_path(tmp_path):
+    """bridge filler の `select_filler_path` を、一時フォルダの本物の WAV を返すように差し替える (Phase 0.5-D-d-9)。
 
     【WHY】
-    実走環境では `data/audio/cache/<slug>/bridge_*.wav` が存在し
+    実走環境では `data/filler_cache/<slug>/bridge_*.wav` が存在し
     `select_filler_path(slug, "bridge")` が `(Path, idx)` を返す。
     しかしテスト環境 / CI では .gitignore で *.wav が除外されているため
-    `(None, -1)` が返り、ask_character.py の bridge filler 投入経路
-    (line 1024-1097) が `bridge_path is None` で skip されてしまう。
+    `(None, -1)` が返り、ask_character.py の bridge filler 投入経路が
+    `bridge_path is None` で skip されてしまう。
 
     本 fixture は `lab_lounge.filler.select_filler_path` を patch し、
     テストでも bridge filler chunk 投入経路を検証可能にする。実走挙動は
     中間実走 12 シナリオ B (= run_loop_20260510_014113.log) で確認済。
 
-    Path object は MagicMock で stub (= Windows / Linux 両対応の as_uri)。
+    つなぎは写してから再生キューへ渡す (filler.copy_for_playback) ので、偽物のパスではなく、写せる本物の
+    ファイルを返す。使うテストは、tts_output_dir も一時フォルダにする (写しの置き場所になる)。
     """
-    mock_path = MagicMock()
-    mock_path.as_uri.return_value = "file:///tmp/bridge_dummy.wav"
-    mock_path.name = "bridge_dummy.wav"
-    # 関数スコープ動的 import (ask_character.py:1025) のため、
-    # patch 対象は元 module の名前空間 `lab_lounge.filler.select_filler_path`。
+    bridge = tmp_path / "filler_cache" / "bridge_dummy.wav"
+    bridge.parent.mkdir(parents=True)
+    bridge.write_bytes(b"RIFF\x00\x00\x00\x00WAVEdummy")  # 中身は使わない (再生は差し替え済み)
+    # 関数スコープ動的 import のため、patch 対象は元 module の名前空間 `lab_lounge.filler.select_filler_path`。
     with patch(
         "lab_lounge.filler.select_filler_path",
-        return_value=(mock_path, 0),
+        return_value=(bridge, 0),
     ):
-        yield mock_path
+        yield bridge
 
 
 class TestSetAskCharacterContext:
@@ -282,14 +295,14 @@ class TestCollaborationFailure:
     _COMMON = {"stream_id": "s1", "session_id": "ss-collab-fail", "trace_id": "t1"}
 
     @pytest.fixture()
-    def stage(self, monkeypatch, mock_bridge_filler_path):
+    def stage(self, monkeypatch, mock_bridge_filler_path, tmp_path):
         """本物の TTS の経路を有効にし、協働先 (chisame) が話そうとしたら分かるようにする。"""
         monkeypatch.setenv("L2_USE_REAL_TTS", "true")
         chunks = MagicMock()
         status = MagicMock()
         set_ask_character_context(
             on_tts_chunk=chunks,
-            tts_output_dir="/tmp/audio",
+            tts_output_dir=str(tmp_path / "audio"),
             caller_slug="mimi",
             common=dict(self._COMMON),
             status_manager=status,
@@ -475,13 +488,13 @@ class TestCollaborationVoiceFailure:
     _ANSWER = '{"response": "ダイオウイカですね", "emotion": {"happy": 50}, "speed": 100, "pose": "neutral"}'
 
     @pytest.fixture()
-    def stage(self, monkeypatch, mock_bridge_filler_path):
+    def stage(self, monkeypatch, mock_bridge_filler_path, tmp_path):
         """本物の TTS の経路を有効にし、再生キューへ入った声を見られるようにする。"""
         monkeypatch.setenv("L2_USE_REAL_TTS", "true")
         chunks = MagicMock()
         set_ask_character_context(
             on_tts_chunk=chunks,
-            tts_output_dir="/tmp/audio",
+            tts_output_dir=str(tmp_path / "audio"),
             caller_slug="mimi",
             common=dict(self._COMMON),
         )
@@ -605,6 +618,73 @@ class TestCollaborationVoiceFailure:
         assert "すでに" in result
         assert [(p["kind"], p["count"]) for p in sent] == [("tts_error", 1), ("tts_error", 0)]
         assert sent[0]["model"] == degradation.clean_model(get_character("mimi").tts_provider)
+
+
+class TestBridgeFillerCopy:
+    """協働の相手のつなぎ (bridge filler) は、キャッシュの WAV を写してから再生キューへ渡す。
+
+    再生キューの後始末 (run_loop の _cleanup_audio) は、再生した WAV を消す。以前はキャッシュの WAV を
+    そのまま渡していたので、使うたびにキャッシュから消えていた (2026-11 に chisame と octamaid の bridge が消えた)。
+    """
+
+    _COMMON = {"stream_id": "s1", "session_id": "ss-bridge-copy", "trace_id": "t1"}
+    _ANSWER = '{"response": "ダイオウイカですね", "emotion": {"happy": 50}, "speed": 100, "pose": "neutral"}'
+
+    def _run(self, monkeypatch, tmp_path, *, copy_error: bool = False) -> tuple[str, list[tuple]]:
+        """協働を 1 回流し、(caller への戻り値, 再生キューへ渡した chunk の引数の一覧) を返す。"""
+        monkeypatch.setenv("L2_USE_REAL_TTS", "true")
+        calls: list[tuple] = []
+        set_ask_character_context(
+            on_tts_chunk=lambda *args: calls.append(args),
+            tts_output_dir=str(tmp_path / "audio"),
+            caller_slug="mimi",
+            common=dict(self._COMMON),
+        )
+        patches = [
+            patch(_COLLAB, return_value=self._ANSWER),
+            patch("lab_lounge.tts.synthesize"),
+            patch("lab_lounge.pipeline._publish_bubble"),
+            patch("lab_lounge.mcp_servers.ask_character._generate_intro", return_value="ちさめ、聞かせて"),
+        ]
+        if copy_error:
+            patches.append(patch("lab_lounge.filler.copy_for_playback", side_effect=OSError("disk full")))
+        with contextlib.ExitStack() as stack:
+            for p in patches:
+                stack.enter_context(p)
+            result = _ask_character_impl("chisame", "質問")
+            wait_bg_tts_complete(self._COMMON["session_id"], timeout=5)
+        return result, calls
+
+    @staticmethod
+    def _bridge_calls(calls: list[tuple]) -> list[tuple]:
+        """つなぎの chunk (協働先の slug で、文面が空)。"""
+        return [c for c in calls if c[3] == "chisame" and c[1] == ""]
+
+    def test_bridge_is_queued_as_a_copy_and_the_cache_survives_cleanup(
+        self, monkeypatch, tmp_path, mock_bridge_filler_path,
+    ):
+        from lab_lounge.audio_io import _uri_to_path
+
+        _, calls = self._run(monkeypatch, tmp_path)
+
+        bridges = self._bridge_calls(calls)
+        assert len(bridges) == 1
+        queued = Path(_uri_to_path(bridges[0][0]))
+        assert queued.resolve() != mock_bridge_filler_path.resolve()
+        assert queued.resolve().parent == (tmp_path / "audio").resolve()
+        assert queued.name.startswith("bridge_chisame_")
+        assert queued.read_bytes() == mock_bridge_filler_path.read_bytes()
+        # 再生の後始末 (run_loop の _cleanup_audio) と同じく、再生した WAV を消しても、キャッシュは残る
+        queued.unlink()
+        assert mock_bridge_filler_path.exists()
+
+    def test_bridge_is_skipped_when_it_cannot_be_copied(self, monkeypatch, tmp_path, mock_bridge_filler_path):
+        """写せなければつなぎを省く (キャッシュをそのまま渡して消すより、つなぎ無しのほうがよい)。協働は続く。"""
+        result, calls = self._run(monkeypatch, tmp_path, copy_error=True)
+
+        assert self._bridge_calls(calls) == []
+        assert "ダイオウイカですね" in result
+        assert mock_bridge_filler_path.exists()
 
 
 class TestCollaborationAgentArguments:

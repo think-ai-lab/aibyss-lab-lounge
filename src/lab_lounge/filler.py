@@ -493,6 +493,32 @@ def _wav_sample_rate(path: Path) -> int:
         return 0
 
 
+def copy_for_playback(src: Path, output_dir: str | Path, prefix: str) -> Path:
+    """キャッシュの WAV を、再生キューへ渡すための写しにする。
+
+    WHY: 再生キューの後始末（run_loop の _cleanup_audio）は、再生した WAV を消す。キャッシュの WAV をそのまま
+    渡すと、使うたびにキャッシュから消え、そのうち鳴らなくなる（2026-11 に、協働の相手のつなぎ (bridge) の
+    WAV がこの形で消えていた）。再生キューへ渡すキャッシュの音は、必ずこの関数で写してから渡す。
+    フィラーの再生ループ（run_filler_loop）は再生キューを通らず、後始末もないので、写さなくてよい。
+
+    Args:
+        src:        キャッシュの WAV
+        output_dir: 写しの置き場所（本応答の TTS と同じ tts_output_dir。再生の後始末で消える）
+        prefix:     写しの名前の頭（例 "bridge_chisame"）。後ろに 8 桁の乱数と .wav を付ける
+
+    Returns:
+        写しのパス
+
+    Raises:
+        OSError: 置き場所を作れない、または写せない
+    """
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    target = out_dir / f"{prefix}_{uuid4().hex[:8]}.wav"
+    shutil.copyfile(src, target)
+    return target
+
+
 def prepare_degraded_audio(
     slug: str,
     line: DegradedLine,
@@ -508,7 +534,7 @@ def prepare_degraded_audio(
       3. それも無理なら None（音なし。呼び出し元はログと帯だけで続ける）
 
     WHY 写す: 再生キューの後始末（run_loop の _cleanup_audio）は、再生した WAV を消す。キャッシュの WAV を
-    そのまま渡すと 1 回で消え、次の失敗から鳴らなくなる。
+    そのまま渡すと 1 回で消え、次の失敗から鳴らなくなる（copy_for_playback を参照）。
 
     Args:
         slug:            キャラクター slug（合成の声を選ぶ）
@@ -522,9 +548,7 @@ def prepare_degraded_audio(
     out_dir = Path(output_dir)
     if line.audio is not None:
         try:
-            out_dir.mkdir(parents=True, exist_ok=True)
-            target = out_dir / f"degraded_{slug}_{uuid4().hex[:8]}.wav"
-            shutil.copyfile(line.audio, target)
+            target = copy_for_playback(line.audio, out_dir, f"degraded_{slug}")
             return DegradedAudio(
                 url=target.resolve().as_uri(),
                 duration_ms=get_filler_duration_ms(target),

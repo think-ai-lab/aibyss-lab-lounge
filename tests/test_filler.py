@@ -680,6 +680,43 @@ class TestSelectDegradedLine:
         assert all(a != b for a, b in zip(seen, seen[1:]))
 
 
+class TestCopyForPlayback:
+    """再生キューへ渡すキャッシュの音は写す。再生の後始末 (run_loop の _cleanup_audio) で消えるのは写しだけ。"""
+
+    def test_copies_into_the_output_dir_and_leaves_the_cache(self, tmp_path):
+        from lab_lounge.filler import copy_for_playback
+
+        cache = tmp_path / "cache" / "bridge_00.wav"
+        cache.parent.mkdir()
+        cache.write_bytes(b"RIFFdata")
+        out = tmp_path / "audio"  # まだ無い置き場所も作る
+
+        copied = copy_for_playback(cache, out, "bridge_mimi")
+
+        assert copied.parent == out
+        assert copied.name.startswith("bridge_mimi_") and copied.suffix == ".wav"
+        assert copied.read_bytes() == b"RIFFdata"
+        copied.unlink()  # 再生の後始末と同じ
+        assert cache.exists()
+
+    def test_each_copy_has_its_own_name(self, tmp_path):
+        """同じ音を続けて渡しても、写しは別の名前 (先に渡した写しが後始末で消されても、次の写しは残る)。"""
+        from lab_lounge.filler import copy_for_playback
+
+        cache = tmp_path / "bridge_00.wav"
+        cache.write_bytes(b"RIFFdata")
+        first = copy_for_playback(cache, tmp_path / "audio", "bridge_mimi")
+        second = copy_for_playback(cache, tmp_path / "audio", "bridge_mimi")
+        assert first != second
+
+    def test_missing_source_raises_oserror(self, tmp_path):
+        """写せなければ OSError (呼び出し側がつなぎを省く)。"""
+        from lab_lounge.filler import copy_for_playback
+
+        with pytest.raises(OSError):
+            copy_for_playback(tmp_path / "nope.wav", tmp_path / "audio", "bridge_mimi")
+
+
 class TestPrepareDegradedAudio:
     def test_cached_wav_is_copied_not_handed_over(self, tmp_path):
         """キャッシュの WAV そのものは渡さない (再生の後始末が消すので、次の失敗から鳴らなくなる)。"""

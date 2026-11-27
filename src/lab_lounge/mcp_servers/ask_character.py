@@ -703,7 +703,7 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
         # 受け止めの一言を経て自然に応答へ繋がる。bridge は事前生成キャッシュから取るため、
         # LLM/TTS のレイテンシも上乗せしない。
         try:
-            from ..filler import select_filler_path
+            from ..filler import copy_for_playback, select_filler_path
             bridge_path, _ = select_filler_path(target_char.slug, "bridge")
             if bridge_path:
                 # Phase 0.5-D-2-α: bridge filler 投入前に cancel_flag check。
@@ -718,6 +718,12 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
                         target_char.slug, session_id,
                     )
                 else:
+                    # キャッシュの WAV は写してから渡す。そのまま渡すと、再生の後始末で
+                    # キャッシュから消える (2026-11 に chisame と octamaid の bridge が消えていた。
+                    # WHY は filler.copy_for_playback を参照)。写せなければ下の except でつなぎを省く。
+                    playback_copy = copy_for_playback(
+                        bridge_path, tts_output_dir, f"bridge_{target_char.slug}",
+                    )
                     # chunk_text を空文字にする理由:
                     #   playback worker (run_loop.py:_run_playback_worker) は task["text"] を
                     #   bubble.update step="speaking" の表示テキストにそのまま流す。
@@ -726,7 +732,7 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
                     #   側で「空文字なら speaking publish をスキップ」して直前の thinking
                     #   テロップを維持させる。
                     on_tts_chunk(
-                        bridge_path.as_uri(),
+                        playback_copy.resolve().as_uri(),
                         "",
                         False,  # is_last=False — 本応答が続く
                         target_char.slug,
