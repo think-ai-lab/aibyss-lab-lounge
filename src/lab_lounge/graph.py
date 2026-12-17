@@ -168,6 +168,34 @@ def _is_rag_enabled() -> bool:
     return os.environ.get("L2_ENABLE_RAG", "false").lower() in ("true", "1", "yes")
 
 
+def _ask_character_description(character_slug: str | None) -> str:
+    """協働の道具 (ask_character_tool) の説明文を、話し手に合わせて作る。
+
+    説明の中の「相手の識別子」の一覧は、LLM が「誰に聞けるか」を知る唯一の場所。載っていない
+    キャラは、名前を出して頼んでも聞いてもらえない。
+
+    WHY 登録から作る: 一覧を書き込むと、キャラを登録したときに直し忘れる (アルカが載らないままに
+    なっていた)。また、登録するキャラは環境や branch で違うので、書き込むと、居ない相手を
+    案内してしまうことがある。
+
+    Args:
+        character_slug: この道具を使う話し手の slug。自分には聞けないので一覧から外す。
+                        None (話し手が決まっていない) のときは、声で話すキャラを全員載せる。
+
+    Returns:
+        LLM に渡す道具の説明文。相手は、声で話すキャラ (speaks=True) から話し手を除き、登録の順に並べる。
+    """
+    from .characters import get_all_characters
+
+    targets = "/".join(
+        char.slug for char in get_all_characters() if char.speaks and char.slug != character_slug
+    )
+    return (
+        "他のAITuberキャラクターに質問する。自分の専門外の質問や、別の視点が欲しい場合に使用する。"
+        f"character_slug は相手の識別子 ({targets})。自分自身には質問しないこと。1 応答で最大 2 回まで。"
+    )
+
+
 def _load_mcp_tools(
     character_slug: str | None = None,
     disable_tools: "list[str] | None" = None,
@@ -226,9 +254,11 @@ def _load_mcp_tools(
             try:
                 from .mcp_servers.ask_character import ask_character
 
-                @lc_tool
+                # WHY description= (docstring ではなく): 説明の中の相手の一覧が、話し手と
+                # キャラの登録で変わるため。外側の character_slug は話し手、内側の引数
+                # character_slug は LLM が選ぶ相手で、別のもの。
+                @lc_tool(description=_ask_character_description(character_slug))
                 def ask_character_tool(character_slug: str, question: str) -> str:
-                    """他のAITuberキャラクターに質問する。自分の専門外の質問や、別の視点が欲しい場合に使用する。character_slug は相手の識別子 (mimi/chisame/sakura/octamaid)。自分自身には質問しないこと。1 応答で最大 2 回まで。"""
                     return ask_character(character_slug, question)
 
                 tools.append(ask_character_tool)
