@@ -95,7 +95,7 @@ REQUIRED_CHARACTERS = ("mimi", "chisame", "sakura", "octamaid")
 # 先頭は、強制 tool_choice と 2 段目の応答で壊れやすい Anthropic を呼び出し側にした組。
 _COLLAB_PAIRS = (("sakura", "chisame"), ("mimi", "sakura"), ("chisame", "mimi"))
 
-# 親プロセスから継承すると LLM の向き先や認証を変えてしまう環境変数。
+# 親プロセスから継承すると LLM の向き先、認証、送る中身を変えてしまう環境変数。
 # WHY: Claude Code などのツールから起動したプロセスは、ツール自身の接続先を環境変数で引き継ぐ。
 #      そのまま流すと、点検は通っても本番とは別の接続先を測ったことになる。
 INHERITED_LLM_VARS = (
@@ -105,6 +105,15 @@ INHERITED_LLM_VARS = (
     "OPENAI_BASE_URL",
     "OPENAI_API_BASE",
     "GOOGLE_GEMINI_BASE_URL",
+    # ここから下は、SDK と LangChain の新しい版が読むもの。上から順に、Anthropic への要求に足すヘッダ、
+    # OpenAI への要求に足すヘッダ、LangChain の送り先を LangSmith の中継にする指定、Gemini の API の版、
+    # Gemini を Interactions API（別の API）で呼ぶ指定、google-genai が通信に使う部品。
+    "ANTHROPIC_CUSTOM_HEADERS",
+    "OPENAI_CUSTOM_HEADERS",
+    "LANGSMITH_GATEWAY",
+    "GOOGLE_GENAI_API_VERSION",
+    "LANGCHAIN_GOOGLE_USE_INTERACTIONS_API",
+    "GOOGLE_GENAI_HTTP_CLIENT",
 )
 
 # LangSmith はこの 4 つのどれでも有効になる（langsmith は *_TRACING_V2 を先に見る）。
@@ -698,7 +707,7 @@ def _is_loopback_url(value: str) -> bool:
 
 
 def clean_llm_env(env_files: Iterable[Path] = (), *, allow_loopback: bool = False) -> list[str]:
-    """継承した LLM の接続先を環境から外す。.env が指定していれば実行を拒否する。
+    """継承した LLM の接続先など（INHERITED_LLM_VARS）を環境から外す。.env が指定していれば実行を拒否する。
 
     preflight の prepare_env から呼ぶ。LLM を呼ぶ道具を増やすときも、冒頭で同じように呼ぶ。
 
@@ -711,7 +720,7 @@ def clean_llm_env(env_files: Iterable[Path] = (), *, allow_loopback: bool = Fals
         環境から外した変数名（値は返さない）
 
     Raises:
-        SystemExit: .env が接続先を上書きしている（終了コード 2）
+        SystemExit: .env が INHERITED_LLM_VARS のどれかを設定している（終了コード 2）
     """
     for path in env_files:
         # 空の値も止める。SDK は base_url="" を既定へ戻さず、呼び出しごとに接続エラーになる。

@@ -1520,8 +1520,10 @@ class TestEnvPreparation:
     @pytest.mark.parametrize("name", [
         "ANTHROPIC_BASE_URL", "ANTHROPIC_API_URL", "ANTHROPIC_AUTH_TOKEN",
         "OPENAI_BASE_URL", "OPENAI_API_BASE", "GOOGLE_GEMINI_BASE_URL",
+        "ANTHROPIC_CUSTOM_HEADERS", "OPENAI_CUSTOM_HEADERS", "LANGSMITH_GATEWAY",
+        "GOOGLE_GENAI_API_VERSION", "LANGCHAIN_GOOGLE_USE_INTERACTIONS_API", "GOOGLE_GENAI_HTTP_CLIENT",
     ])
-    def test_every_inherited_endpoint_is_removed(self, isolated, name):
+    def test_every_inherited_var_is_removed(self, isolated, name):
         os.environ[name] = "x"
         preflight.clean_llm_env()
         assert name not in os.environ

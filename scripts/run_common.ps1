@@ -8,15 +8,22 @@
 #      非 0 が例外になり、案内を出す前にスクリプトが止まる。
 $PSNativeCommandUseErrorActionPreference = $false
 
-# 親プロセスから継承すると LLM の向き先や認証を変えてしまう環境変数。
+# 親プロセスから継承すると LLM の向き先、認証、送る中身を変えてしまう環境変数。
 # lab_lounge.preflight の INHERITED_LLM_VARS と同じ一覧にする (tests/test_run_scripts.py で突き合わせる)。
+# 7 つ目からは SDK と LangChain の新しい版が読むもの。1 つずつの意味は preflight.py の同じ一覧にある。
 $script:InheritedLlmVars = @(
     "ANTHROPIC_BASE_URL",
     "ANTHROPIC_API_URL",
     "ANTHROPIC_AUTH_TOKEN",
     "OPENAI_BASE_URL",
     "OPENAI_API_BASE",
-    "GOOGLE_GEMINI_BASE_URL"
+    "GOOGLE_GEMINI_BASE_URL",
+    "ANTHROPIC_CUSTOM_HEADERS",
+    "OPENAI_CUSTOM_HEADERS",
+    "LANGSMITH_GATEWAY",
+    "GOOGLE_GENAI_API_VERSION",
+    "LANGCHAIN_GOOGLE_USE_INTERACTIONS_API",
+    "GOOGLE_GENAI_HTTP_CLIENT"
 )
 
 function Import-DotEnvFile {
@@ -124,7 +131,7 @@ function Get-DotEnvName {
 function Remove-InheritedLlmVar {
     <#
     .SYNOPSIS
-        親プロセスから継承した LLM の接続先と認証を環境から外し、外した名前を表示する (値は出さない)。
+        親プロセスから継承した、LLM の向き先や送る中身を変える環境変数を外し、外した名前を表示する (値は出さない)。
     .DESCRIPTION
         WHY: Claude Code などのツールから起動すると、ツール自身の接続先を引き継ぐ。preflight は自分の中でだけ
              外すので、同じシェルから起動する run_loop には残り、点検が緑でも本番は別の相手へ繋がる。
