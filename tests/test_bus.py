@@ -304,6 +304,13 @@ class TestSummarizeEvent:
         assert "character=?" in s
         assert "status=?->?" in s
 
+    def test_system_degraded_lists_the_four_fields(self):
+        """劣化の帯は payload の 4 項目をそのまま並べる (null は -)。"""
+        ev = {"type": "system.degraded", "payload": {"kind": "router_none", "count": 0, "model": None, "status": None}}
+        assert _summarize_event(ev) == "kind=router_none count=0 model=- status=-"
+        ev["payload"].update(count=3, model="claude-haiku-4-5", status=429)
+        assert _summarize_event(ev) == "kind=router_none count=3 model=claude-haiku-4-5 status=429"
+
 
 # ─── Redis に届かないときの上限、失敗の後の待ち、fail-open ─────────────
 

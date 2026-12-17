@@ -2,6 +2,7 @@
 test_filler.py — フィラー音声のテスト
 """
 
+import logging
 import sys
 import threading
 from pathlib import Path
@@ -251,7 +252,11 @@ class TestRunFillerLoop:
         stop = threading.Event()
         stop.set()
 
-        with patch("lab_lounge.filler._FILLER_CACHE_DIR", tmp_path):
+        # WHY _generate_filler_text も止める: 準備のスレッドはループが抜けた後も走る。本物を呼ぶと、テストの後で
+        # filler の LLM の失敗 (鍵なし) を劣化として数え、次のテストの記録に混ざる。
+        with patch("lab_lounge.filler._FILLER_CACHE_DIR", tmp_path), \
+             patch("lab_lounge.filler._generate_filler_text", return_value=None), \
+             patch("lab_lounge.audio_io.play_audio_file"):
             run_filler_loop("mimi", stop)
 
     def test_no_cache_exits(self):
@@ -366,6 +371,77 @@ class TestRunFillerLoop:
         # opener + LLM continue の計 2 回のみ
         assert len(played) == 2
 
+    def test_parser_error_falls_back_to_cached_without_killing_the_thread(self, tmp_path):
+        """parser が例外を出しても、キャッシュの continue へ落とす。
+
+        WHY: 以前は parser の呼び出しが try の外にあり、準備のスレッドが例外で止まって filler_ready が立たなかった
+        (待ちのフィラーが本応答まで繰り返される)。speed や emotion の読めない値は parser が捨てるようになり、
+        この例外は出なくなったので、parser を差し替えて例外の道そのものを確かめる。
+        """
+        cache_dir = tmp_path / "mimi"
+        cache_dir.mkdir()
+        (cache_dir / "opener_00.wav").touch()
+        (cache_dir / "continue_00.wav").touch()
+
+        stop = threading.Event()
+        played = []
+        thread_errors = []
+
+        def mock_play(path):
+            played.append(Path(path).name)
+            if len(played) >= 2:
+                stop.set()
+            return True
+
+        with patch("lab_lounge.filler._FILLER_CACHE_DIR", tmp_path), \
+             patch("lab_lounge.audio_io.play_audio_file", side_effect=mock_play), \
+             patch("lab_lounge.filler._generate_filler_text", return_value='{"response": "ふふ"}'), \
+             patch("lab_lounge.tts._parse_voicepeak_json", side_effect=ValueError("parser が壊れた")), \
+             patch("lab_lounge.tts.synthesize") as synthesize, \
+             patch("threading.excepthook", lambda args: thread_errors.append(args.exc_type)), \
+             patch("time.sleep"):
+            run_filler_loop("mimi", stop)
+
+        assert played == ["opener_00.wav", "continue_00.wav"]
+        assert thread_errors == []
+        synthesize.assert_not_called()
+
+    def test_unexpected_error_in_preparation_does_not_escape_the_thread(self, tmp_path):
+        """準備の途中の想定外の例外も、準備のスレッドの中で受ける (finally で filler_ready を立てる)。"""
+        cache_dir = tmp_path / "mimi"
+        cache_dir.mkdir()
+        (cache_dir / "opener_00.wav").touch()
+
+        stop = threading.Event()
+        played = []
+        thread_errors = []
+        created: list[threading.Thread] = []
+        real_thread = threading.Thread
+
+        def spy_thread(*args, **kwargs):
+            thread = real_thread(*args, **kwargs)
+            created.append(thread)
+            return thread
+
+        def mock_play(path):
+            played.append(Path(path).name)
+            stop.set()  # opener の後で止める (Phase 4 の長い待ちに入らない)
+            return True
+
+        with patch("lab_lounge.filler._FILLER_CACHE_DIR", tmp_path), \
+             patch("lab_lounge.audio_io.play_audio_file", side_effect=mock_play), \
+             patch("lab_lounge.filler._generate_filler_text", side_effect=RuntimeError("想定外")), \
+             patch("threading.Thread", side_effect=spy_thread), \
+             patch("threading.excepthook", lambda args: thread_errors.append(args.exc_type)):
+            run_filler_loop("mimi", stop)
+            # 準備のスレッドが終わるのを、excepthook の差し替えが効いている間に待つ
+            for thread in created:
+                thread.join(timeout=5)
+
+        assert played == ["opener_00.wav"]
+        assert len(created) == 1
+        assert thread_errors == []
+
 
 # ─── TestGetCachedFillerPaths ─────────────────────────────────────
 
@@ -375,10 +451,10 @@ class TestGetCachedFillerPaths:
         cache_dir.mkdir()
         with patch("lab_lounge.filler._FILLER_CACHE_DIR", tmp_path):
             result = get_cached_filler_paths("test")
-            # Phase 0.5-A フェーズ 2: handraise カテゴリを含む 5 カテゴリすべてが空 list
+            # handraise (Phase 0.5-A フェーズ 2) と degraded (失敗のときの定型句) を含む全カテゴリが空 list
             assert result == {
                 "opener": [], "continue": [], "bridge": [],
-                "closer": [], "handraise": [],
+                "closer": [], "handraise": [], "degraded": [],
             }
 
     def test_returns_categorized_paths(self, tmp_path):
@@ -462,9 +538,9 @@ class TestEnsureFillerCacheHandraise:
         # KeyError なく完了 (修正前は handraise エントリ反復時に KeyError)
         result = ensure_filler_cache("mimi")
 
-        # 5 カテゴリ全部が dict に存在
+        # 全カテゴリが dict に存在
         assert set(result.keys()) == {
-            "opener", "continue", "bridge", "closer", "handraise",
+            "opener", "continue", "bridge", "closer", "handraise", "degraded",
         }
         # handraise の wav パスが正しく格納される
         assert len(result["handraise"]) == 1
@@ -473,9 +549,9 @@ class TestEnsureFillerCacheHandraise:
         assert len(result["opener"]) == 1
         assert result["opener"][0].name == "opener_00.wav"
 
-    def test_empty_phrase_set_returns_5_categories(self, tmp_path, monkeypatch):
-        """phrase_set が空でも返り値 dict は 5 カテゴリすべて含む。"""
-        from lab_lounge.filler import FillerPhraseSet, ensure_filler_cache
+    def test_empty_phrase_set_returns_all_categories(self, tmp_path, monkeypatch):
+        """phrase_set が空でも返り値 dict はすべてのカテゴリを含む。"""
+        from lab_lounge.filler import CATEGORIES, FillerPhraseSet, ensure_filler_cache
 
         empty_set = FillerPhraseSet()
         monkeypatch.setattr(
@@ -484,11 +560,216 @@ class TestEnsureFillerCacheHandraise:
         monkeypatch.setattr("lab_lounge.filler._FILLER_CACHE_DIR", tmp_path)
 
         result = ensure_filler_cache("mimi")
-        assert set(result.keys()) == {
-            "opener", "continue", "bridge", "closer", "handraise",
-        }
+        assert set(result.keys()) == set(CATEGORIES)
         for cat_paths in result.values():
             assert cat_paths == []
+
+    def test_degraded_phrase_is_cached_like_the_others(self, tmp_path, monkeypatch):
+        """degraded の節も degraded_NN.wav に作る (どの節が欠けても、どの節を足しても KeyError にならない)。"""
+        from lab_lounge.filler import FillerPhrase, FillerPhraseSet, ensure_filler_cache
+
+        phrase_set = FillerPhraseSet(degraded=[FillerPhrase(text="失礼いたしましたわ", emotion=None)])
+        monkeypatch.setattr("lab_lounge.filler.load_filler_phrases", lambda slug: phrase_set)
+        monkeypatch.setattr("lab_lounge.filler._FILLER_CACHE_DIR", tmp_path)
+        (tmp_path / "mimi").mkdir()
+        (tmp_path / "mimi" / "degraded_00.wav").write_bytes(b"\x00\x00")
+
+        result = ensure_filler_cache("mimi")
+
+        assert [p.name for p in result["degraded"]] == ["degraded_00.wav"]
+
+
+# ─── 失敗のときの定型句 ([degraded]) ─────────────────────────────────
+
+
+def _write_wav(path: Path, *, seconds: float = 0.5, rate: int = 24000) -> None:
+    """無音の WAV を書く (長さと sample rate を確かめるため、中身のある WAV にする)。"""
+    import wave
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(rate)
+        wf.writeframes(b"\x00\x00" * int(rate * seconds))
+
+
+class TestDegradedPhrases:
+    """data/filler_phrases の [degraded] の節 (失敗のときの定型句)。"""
+
+    @pytest.mark.parametrize("slug", ["mimi", "chisame", "sakura", "octamaid", "aruka", "ruka"])
+    def test_characters_have_degraded_lines(self, slug):
+        phrases = load_filler_phrases(slug).degraded
+        assert len(phrases) == 3
+        assert all(p.text for p in phrases)
+
+    @pytest.mark.parametrize("slug", ["aruka", "ruka"])
+    def test_aruka_and_ruka_have_only_degraded_lines(self, slug):
+        """aruka と ruka は定型句だけ。opener などは無いままなので、ふだんのフィラーは今までどおり鳴らない。"""
+        counts = {cat: len(lst) for cat, lst in load_filler_phrases(slug).by_category().items()}
+        assert counts == {"opener": 0, "continue": 0, "bridge": 0, "closer": 0, "handraise": 0, "degraded": 3}
+
+    def test_degraded_only_file_does_not_warn_about_continue(self, tmp_path, caplog):
+        """opener の無いファイルでは、continue が無くても警告しない（フィラーのループ自体が鳴らないため）。"""
+        (tmp_path / "only.txt").write_text("[degraded]\n失礼しました\n", encoding="utf-8")
+        with patch("lab_lounge.filler._FILLER_PHRASES_DIR", tmp_path), \
+                caplog.at_level(logging.WARNING, logger="lab_lounge.filler"):
+            load_filler_phrases("only")
+        assert "セクションなし" not in caplog.text
+
+    def test_opener_without_continue_still_warns(self, tmp_path, caplog):
+        """opener があって continue が無いときは、今までどおり警告する（ループが opener の 1 本で終わるため）。"""
+        (tmp_path / "half.txt").write_text("[opener]\nええと\n", encoding="utf-8")
+        with patch("lab_lounge.filler._FILLER_PHRASES_DIR", tmp_path), \
+                caplog.at_level(logging.WARNING, logger="lab_lounge.filler"):
+            load_filler_phrases("half")
+        assert "[continue] セクションなし" in caplog.text
+
+    def test_emotion_is_read_like_the_other_sections(self):
+        phrases = load_filler_phrases("mimi").degraded
+        assert phrases[0].emotion == {"happy": 30}
+
+    def test_other_sections_are_unchanged(self):
+        """節を足しても、既存の節の数は変わらない (読み込みの対応づけを 1 か所にまとめた後の確かめ)。"""
+        result = load_filler_phrases("mimi")
+        counts = {cat: len(lst) for cat, lst in result.by_category().items()}
+        assert counts == {"opener": 4, "continue": 7, "bridge": 3, "closer": 0, "handraise": 3, "degraded": 3}
+
+
+class TestSelectDegradedLine:
+    def test_returns_text_and_cached_wav(self, tmp_path, monkeypatch):
+        from lab_lounge.filler import select_degraded_line
+
+        monkeypatch.setattr("lab_lounge.filler._FILLER_CACHE_DIR", tmp_path)
+        for idx in range(3):
+            _write_wav(tmp_path / "chisame" / f"degraded_{idx:02d}.wav")
+
+        line = select_degraded_line("chisame")
+
+        phrases = [p.text for p in load_filler_phrases("chisame").degraded]
+        assert line.text in phrases
+        assert line.audio == tmp_path / "chisame" / f"degraded_{phrases.index(line.text):02d}.wav"
+
+    def test_no_wav_means_audio_none(self, tmp_path, monkeypatch):
+        from lab_lounge.filler import select_degraded_line
+
+        monkeypatch.setattr("lab_lounge.filler._FILLER_CACHE_DIR", tmp_path)
+
+        line = select_degraded_line("sakura")
+
+        assert line.text and line.audio is None
+
+    def test_character_without_the_section_is_none(self, tmp_path):
+        """[degraded] の節が無いキャラ (ファイルの無いキャラを含む) は None。呼び出し元は音なしで続ける。
+
+        WHY 一時的なフォルダで: 実在の 6 キャラはどれも [degraded] を持つので、節の無いファイルと、
+        ファイルの無いキャラを、ここで作って確かめる。
+        """
+        from lab_lounge.filler import select_degraded_line
+
+        (tmp_path / "no_section.txt").write_text("[opener]\nええと\n[continue]\nつまり\n", encoding="utf-8")
+        with patch("lab_lounge.filler._FILLER_PHRASES_DIR", tmp_path):
+            assert select_degraded_line("no_section") is None
+            assert select_degraded_line("no_file_at_all") is None
+
+    def test_same_line_is_not_repeated(self, monkeypatch):
+        """同じ文面が続けて流れないようにする。"""
+        from lab_lounge.filler import select_degraded_line
+
+        seen = [select_degraded_line("octamaid").text for _ in range(30)]
+        assert all(a != b for a, b in zip(seen, seen[1:]))
+
+
+class TestCopyForPlayback:
+    """再生キューへ渡すキャッシュの音は写す。再生の後始末 (run_loop の _cleanup_audio) で消えるのは写しだけ。"""
+
+    def test_copies_into_the_output_dir_and_leaves_the_cache(self, tmp_path):
+        from lab_lounge.filler import copy_for_playback
+
+        cache = tmp_path / "cache" / "bridge_00.wav"
+        cache.parent.mkdir()
+        cache.write_bytes(b"RIFFdata")
+        out = tmp_path / "audio"  # まだ無い置き場所も作る
+
+        copied = copy_for_playback(cache, out, "bridge_mimi")
+
+        assert copied.parent == out
+        assert copied.name.startswith("bridge_mimi_") and copied.suffix == ".wav"
+        assert copied.read_bytes() == b"RIFFdata"
+        copied.unlink()  # 再生の後始末と同じ
+        assert cache.exists()
+
+    def test_each_copy_has_its_own_name(self, tmp_path):
+        """同じ音を続けて渡しても、写しは別の名前 (先に渡した写しが後始末で消されても、次の写しは残る)。"""
+        from lab_lounge.filler import copy_for_playback
+
+        cache = tmp_path / "bridge_00.wav"
+        cache.write_bytes(b"RIFFdata")
+        first = copy_for_playback(cache, tmp_path / "audio", "bridge_mimi")
+        second = copy_for_playback(cache, tmp_path / "audio", "bridge_mimi")
+        assert first != second
+
+    def test_missing_source_raises_oserror(self, tmp_path):
+        """写せなければ OSError (呼び出し側がつなぎを省く)。"""
+        from lab_lounge.filler import copy_for_playback
+
+        with pytest.raises(OSError):
+            copy_for_playback(tmp_path / "nope.wav", tmp_path / "audio", "bridge_mimi")
+
+
+class TestPrepareDegradedAudio:
+    def test_cached_wav_is_copied_not_handed_over(self, tmp_path):
+        """キャッシュの WAV そのものは渡さない (再生の後始末が消すので、次の失敗から鳴らなくなる)。"""
+        from lab_lounge.filler import DegradedLine, prepare_degraded_audio
+
+        cached = tmp_path / "cache" / "degraded_00.wav"
+        _write_wav(cached, seconds=0.5, rate=24000)
+        out_dir = tmp_path / "audio"
+
+        with patch("lab_lounge.tts.synthesize") as synthesize:
+            audio = prepare_degraded_audio("mimi", DegradedLine(text="失礼", audio=cached), out_dir)
+
+        synthesize.assert_not_called()
+        from lab_lounge.audio_io import _uri_to_path
+
+        copied = Path(_uri_to_path(audio.url))
+        assert copied.parent == out_dir.resolve()
+        assert copied != cached and copied.read_bytes() == cached.read_bytes()
+        assert (audio.duration_ms, audio.sample_rate, audio.format) == (500, 24000, "wav")
+        assert cached.is_file()
+
+    def test_synthesizes_when_no_wav(self, tmp_path):
+        from lab_lounge import degradation
+        from lab_lounge.filler import DegradedLine, prepare_degraded_audio
+
+        result = MagicMock(audio_url="file:///T:/x/phrase.wav", duration_ms=1200, sample_rate=24000, format="wav")
+        with patch("lab_lounge.tts.synthesize", return_value=result) as synthesize:
+            audio = prepare_degraded_audio("chisame", DegradedLine(text="失礼しました"), tmp_path)
+
+        assert audio.url == "file:///T:/x/phrase.wav"
+        assert synthesize.call_args.args[0] == "失礼しました"
+        assert "tts_error" not in degradation.snapshot()
+
+    def test_synthesis_failure_is_silent_and_counted(self, tmp_path):
+        """合成も失敗したら音なし (None) で、tts_error に数える。例外は外へ出さない。"""
+        from lab_lounge import degradation
+        from lab_lounge.filler import DegradedLine, prepare_degraded_audio
+
+        with patch("lab_lounge.tts.synthesize", side_effect=RuntimeError("TTS が止まっている")):
+            audio = prepare_degraded_audio("chisame", DegradedLine(text="失礼しました"), tmp_path)
+
+        assert audio is None
+        assert degradation.snapshot()["tts_error"]["count"] == 1
+
+    def test_no_synthesis_when_not_allowed(self, tmp_path):
+        """本文の合成が失敗した直後は、同じ TTS をもう一度待たない。"""
+        from lab_lounge.filler import DegradedLine, prepare_degraded_audio
+
+        with patch("lab_lounge.tts.synthesize") as synthesize:
+            audio = prepare_degraded_audio("chisame", DegradedLine(text="失礼しました"), tmp_path, allow_synthesis=False)
+
+        assert audio is None
+        synthesize.assert_not_called()
 
 
 # ─── TestGenerateFillerText ───────────────────────────────────────

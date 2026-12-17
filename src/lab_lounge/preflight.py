@@ -75,6 +75,8 @@ from uuid import uuid4
 
 from dotenv import dotenv_values
 
+from . import degradation
+
 EXIT_OK = 0
 EXIT_FAILED = 1
 EXIT_REFUSED = 2
@@ -184,6 +186,8 @@ _NUMERIC_ENV = (
     ("L2_LLM_MAX_RETRIES", int),
     ("L2_AGENT_INVOKE_TIMEOUT_SEC", float),
     ("L2_AGENT_RECURSION_LIMIT", int),
+    # web_search ツールが検索のたびに読む。壊れていると、そのツールの呼び出しが例外になり、Agent の失敗になる。
+    ("L2_WEB_SEARCH_TIMEOUT_SEC", float),
     ("L2_C2_RETRIEVER_TOP_K", int),
     ("L2_C2_RETRIEVER_BUDGET_MS", float),
     ("L2_C2_RECENT_TOP_K", int),
@@ -196,6 +200,9 @@ _NUMERIC_ENV = (
     ("L2_TTS_IRODORI_TIMEOUT_SEC", float),
     ("L2_TTS_IRODORI_NUM_STEPS", int),
     ("L2_TTS_IRODORI_SEED", int),
+    # VOICEVOX の合成で読む（audio_query と synthesis の時間切れ。octamaid の合成のたびに読む）。
+    ("L2_TTS_VOICEVOX_QUERY_TIMEOUT_SEC", float),
+    ("L2_TTS_VOICEVOX_SYNTH_TIMEOUT_SEC", float),
     # VOICEPEAK の合成で読む。次の 2 つはワーカーのスレッドの中なので、例外で死ぬと合成の呼び出しが永久に待つ。
     ("L2_VOICEPEAK_RETRY_WAIT_SEC", float),
     ("L2_VOICEPEAK_MAX_RETRIES", int),
@@ -254,7 +261,9 @@ _DEFAULT_PORTS = {"http": 80, "https": 443, "redis": 6379, "ws": 80, "wss": 443}
 # 配信文脈が古いと、過去の配信の話を「今日の話」として全キャラの prompt に入れてしまう。
 _STREAM_CONTEXT_STALE_DAYS = 14
 
-# 出力が途中で切れたことを示す finish_reason。切れた JSON は本番で別の経路へ落ちる。
+# 出力が途中で切れたことを示す finish_reason（graph.py の _TRUNCATED_FINISH と同じ集合）。
+# 本番の _run_agent は、切れた応答を失敗にしてフォールバックへ流す。点検は _run_agent を通さない経路
+# （check_agent の直接呼び）でも、同じ基準で見る。
 _TRUNCATED_FINISH = {"length", "max_tokens", "MAX_TOKENS"}
 
 # WHY: create_agent の既定は上限が事実上ない。応答が構造化出力の検証を通らないと再試行を
@@ -263,8 +272,10 @@ _TRUNCATED_FINISH = {"length", "max_tokens", "MAX_TOKENS"}
 #      課金の上限を抑える値にする。
 _AGENT_RECURSION_LIMIT = 10
 
-# timeout のない経路の壁時計。Agent の 90 秒 + フォールバックの 80 秒 + TTS を上回る値にする。
-_TAVILY_DEADLINE_SEC = 30
+# timeout のない経路の壁時計。パイプラインは、Agent の 90 秒 + フォールバックの 80 秒 + TTS を上回る値にする。
+# Tavily は、本番の web_search の既定（mcp_servers/web_search.py の DEFAULT_TIMEOUT_SEC、L2_WEB_SEARCH_TIMEOUT_SEC）
+# と同じ 8 秒。点検は TavilySearch を直接呼ぶので、本番が持つ時間切れの外にあり、ここで同じ長さに切る。
+_TAVILY_DEADLINE_SEC = 8
 _EMBED_DEADLINE_SEC = 30
 _PIPELINE_DEADLINE_SEC = 420
 
@@ -316,7 +327,8 @@ _INPUT_VALUE = re.compile(r"\b(input_value|stderr|stdout)=.*")
 
 # 手元の例外の文言に続く、相手の応答やモデルの出力。ここから後ろを切る。全文は問題ログに残る。
 #   HTTP nnn:        tts.py がサイドカーの応答本文を続ける（サーバは入力をエコーしうる）
-#   invalid literal: tts.py の int() がモデルの返した値を続ける（speed や emotion の欄）
+#   invalid literal: 組み込みの int() の失敗は、変換に失敗した値をそのまま続ける。tts.py の speed / emotion は
+#                    読めない値を捨てるようになり、この例外は出なくなったが、ほかの経路への備えとして残す
 _PEER_TEXT = re.compile(r"(HTTP \d{3}|invalid literal for [^:]+):.*", re.S)
 
 # 手元の例外の文言に入る接続先の URL。設定にない接続先の host も、これで伏せられる。
@@ -1205,12 +1217,14 @@ def _numeric_env_use(name: str, characters: list[Any] | None) -> tuple[bool, boo
         return _raw_llm_routes_enabled(), True
     if name == "L2_LLM_MAX_RETRIES":
         return real_llm or _raw_llm_routes_enabled(), True
-    if name in ("L2_AGENT_INVOKE_TIMEOUT_SEC", "L2_AGENT_RECURSION_LIMIT"):
+    if name in ("L2_AGENT_INVOKE_TIMEOUT_SEC", "L2_AGENT_RECURSION_LIMIT", "L2_WEB_SEARCH_TIMEOUT_SEC"):
         return real_llm and _is_truthy(os.environ.get("L2_ENABLE_TOOLS")), True
     if name in ("L2_C2_RETRIEVER_TOP_K", "L2_C2_RETRIEVER_BUDGET_MS", "L2_C2_RECENT_TOP_K"):
         return _c2_retriever_enabled(), True
     if name in ("L2_TTS_IRODORI_TIMEOUT_SEC", "L2_TTS_IRODORI_NUM_STEPS", "L2_TTS_IRODORI_SEED"):
         return _tts_engine_use("irodori_vd", characters)
+    if name in ("L2_TTS_VOICEVOX_QUERY_TIMEOUT_SEC", "L2_TTS_VOICEVOX_SYNTH_TIMEOUT_SEC"):
+        return _tts_engine_use("voicevox", characters)
     if name.startswith("L2_VOICEPEAK_"):
         return _tts_engine_use("voicepeak", characters)
     if name == "L2_VAD_AGGRESSIVENESS":
@@ -1429,7 +1443,7 @@ def _check_endpoints(report: Report, characters: list[Any] | None = None) -> Non
         characters: 点検するキャラ。None なら全キャラ
 
     WHY: Windows の localhost は ::1 を先に試すので、IPv4 だけで待ち受ける相手には接続ごとに
-         約 2 秒失う。C2 の RAG は 600 ms の予算なので、これだけで検索なしに落ちる。
+         約 2 秒失う。C2 の RAG は 800 ms の予算なので、これだけで検索なしに落ちる。
     """
     c2_used = _c2_retriever_enabled()
     voicevox_used, voicevox_required = _tts_engine_use("voicevox", characters)
@@ -1588,8 +1602,8 @@ def _tracing_state() -> str:
 def _check_obs(report: Report, characters: list[Any]) -> None:
     """OBS への接続と立ち絵の有無を、本番と同じ関数で確かめる。
 
-    OBS がなくても配信の主機能は動くので、結果は WARN までに留める。
-    ただし URL の形が不正なときだけは、本番の init_obs が例外で落ちて起動できないので FAIL にする。
+    OBS がなくても配信の主機能は動くので、結果は WARN までに留める。URL の形が不正なときも、本番の init_obs は
+    OBS 連携を無効にして起動を続ける（立ち絵が動かず、V2 の /status に「OBS 未接続」の帯が出る）ので WARN にする。
     接続先と例外文は host / port を含むので表示しない（obs.py と同じ方針）。
 
     WHY: グループがあっても中のソース名が規約と違うと、set_pose は INFO のログだけで何もしない。切替の可否を
@@ -1611,7 +1625,7 @@ def _check_obs(report: Report, characters: list[Any]) -> None:
     try:
         obs._parse_ws_url(url)
     except ValueError:
-        report.add("obs", "FAIL", "L2_OBS_WS_URL の形が不正です。本番は起動できません（値は表示しません）")
+        report.add("obs", "WARN", "L2_OBS_WS_URL の形が不正です。OBS 連携は無効のまま起動します（値は表示しません）")
         return
 
     obs.init_obs()
@@ -1814,7 +1828,7 @@ def _validate_filler_answer(text: str) -> str | None:
         data = json.loads(stripped)
     except ValueError:
         return f"JSON として読めません (len={len(text)})"
-    # {" で始まるので data は必ず dict。本番は str() して読むので、null は「None」と読み上げてしまう。
+    # {" で始まるので data は必ず dict。null は本番の抽出器が空文字にするので、読み上げる本文がない。
     response = data.get("response")
     if not (isinstance(response, str) and response.strip()):
         return "JSON に response がありません"
@@ -2081,8 +2095,9 @@ def _agent_problems(summary: dict[str, Any], logs: list[str]) -> list[str]:
 def _with_deadline(call: Callable[[], Any], seconds: float) -> Any:
     """call を別スレッドで流し、seconds を超えたら TimeoutError にする。
 
-    WHY: langchain_tavily と VOICEVOX は timeout なしで通信し、埋め込みは SDK の既定で
-         最長 30 分待つ。相手が応答を止めると、残りの行も要約も出ないまま点検が固まる。
+    WHY: 点検が直接呼ぶ langchain_tavily は timeout なしで通信し、埋め込みは SDK の既定で最長 30 分待つ。
+         パイプラインと協働の 1 往復も、各所の時間切れの外に待つ経路がありうる。
+         相手が応答を止めると、残りの行も要約も出ないまま点検が固まる。
          固まった worker は、コマンドラインでは _cli の os._exit で消える。
     """
     ctx = contextvars.copy_context()
@@ -2300,7 +2315,7 @@ def check_memory(report: Report, capture: _LogCapture, stream_id: str | None = N
 
     WHY: 本番は失敗を文字列や空リストに変えて LLM へ渡すので、声は止まらず記憶だけが無音で消える。
          embeddings と c2 の行は部品を別々に見るだけで、c2 の行は 5 秒待つ別のクライアントを使う。
-         本番の組み立て、既定 600 ms の予算、k、/retrieve/recent を通るのはここだけ。
+         本番の組み立て、既定 800 ms の予算、k、/retrieve/recent を通るのはここだけ。
 
          FAIL: エラー文が返った、または seed の検索が例外になった。C2 が有効だと seed の例外は CompositeRetriever が
                飲み込むが、C2 が無効な構成ならエラー文になる同じ壊れ方なので、C2 の有無で判定を変えない。
@@ -2369,8 +2384,9 @@ def _spoken_text(raw: str) -> str:
 def _spoken_problems(text: str) -> list[str]:
     """読み上げる本文の問題を挙げる。pipeline、協働、単一ノードの本応答で同じ判定を使う。
 
-    WHY: 本番はこの文字列をそのまま TTS へ渡す。{"response": null} は str() されて「None」と読み上げ、
-         切れた JSON や response のない JSON は _parse_voicepeak_json を素通りして断片を読み上げる。
+    WHY: 本番はこの文字列をそのまま TTS へ渡す。切れた JSON や response のない JSON は _parse_voicepeak_json を
+         素通りして断片を読み上げる。{"response": null} は抽出器が空文字にするので、「空」として見つかる
+         （以前は str(None) の「None」を読み上げた。文字列の「None」も、同じく空として数える）。
     """
     stripped = text.strip()
     if not stripped or stripped == "None":
@@ -2380,6 +2396,36 @@ def _spoken_problems(text: str) -> list[str]:
     if stripped.startswith("エラー:"):
         return ["エラー文が読み上げに入っています"]
     return []
+
+
+def _new_degradation(before: dict[str, dict]) -> list[str]:
+    """before のあとに、連続の回数が増えた劣化の種類を返す（degradation.KINDS の順）。
+
+    Args:
+        before: 流す前の degradation.snapshot()
+
+    WHY: 本番は失敗を定型句やフォールバックへ変えて会話を続け、帯（system.degraded）に数える。
+         点検でも、ターンの中で劣化が起きていないこと（配信前の確かめの「degraded 0」）を機械で見る。
+         preflight は degradation.configure を呼ばない（V2 へ送らない）ので、送られた payload ではなく、
+         数えた状態の増え方を見る。流す前から残っていた記録（静的な点検の obs_disconnected など）は、
+         このターンの失敗にしない。
+    """
+    after = degradation.snapshot()
+    return [
+        kind for kind in degradation.KINDS
+        if after.get(kind, {}).get("count", 0) > before.get(kind, {}).get("count", 0)
+    ]
+
+
+def _degradation_problems(before: dict[str, dict]) -> list[str]:
+    """流す前の記録 before から、ターンの中で増えた劣化を、FAIL の理由として 1 件挙げる。なければ空。
+
+    行に出すのは種類（固定の語彙）だけ。モデルや status は出さない（全文は本番のログにある）。
+    """
+    kinds = _new_degradation(before)
+    if not kinds:
+        return []
+    return [f"劣化が記録されました（本番なら /status に帯が出ます）: {', '.join(kinds)}"]
 
 
 def _pipeline_problems(result: Any, slug: str, logs: list[str]) -> list[str]:
@@ -2400,6 +2446,10 @@ def _pipeline_problems(result: Any, slug: str, logs: list[str]) -> list[str]:
     if "tts.done" not in types:
         problems.append("tts.done がありません")
     for event in result.events:
+        # 定型句で答えたターンは、llm.final の answer_mode が degraded になる。劣化の記録（check_pipeline が別に見る）
+        # とは独立に、出力の側でも確かめる。
+        if event.get("type") == "llm.final" and (event.get("payload") or {}).get("answer_mode") == "degraded":
+            problems.append("定型句で答えています")
         if event.get("type") != "tts.done":
             continue
         text = (event.get("payload") or {}).get("text")
@@ -2421,10 +2471,10 @@ def check_pipeline(
     *,
     required: bool,
 ) -> None:
-    """emitter と同じ 1 ターンを流し、途中で無音のフォールバックがなかったかを確かめる。
+    """emitter と同じ 1 ターンを流し、途中で握りつぶされた失敗（フォールバック、定型句）がなかったかを確かめる。
 
     直接呼びと違って Redis への publish と TTS まで通る。_run_agent が内部で握りつぶすので、
-    結果だけでなくログも見て判定する。
+    結果だけでなくログと、劣化の記録（本番なら /status に帯が出る失敗）も見て判定する。
     """
     from .pipeline import run_pipeline
     from .router import _ROUTING_EXCLUDED_SLUGS
@@ -2436,6 +2486,7 @@ def check_pipeline(
         return
 
     mark = capture.mark()
+    degraded_before = degradation.snapshot()
     started = time.monotonic()
     try:
         result = _with_deadline(
@@ -2463,6 +2514,7 @@ def check_pipeline(
             report.output_tokens += payload.get("output_tokens") or 0
 
     problems = _pipeline_problems(result, character.slug, capture.messages_since(mark))
+    problems.extend(_degradation_problems(degraded_before))
     # 文言を挙げずにレベルで見るので、本番のログの文言が増えても追従が要らない。全文は問題ログに残る。
     errors, warnings = capture.problem_counts(mark)
     if errors:
@@ -2505,8 +2557,10 @@ def _collab_problems(logs: list[str], target_slug: str) -> list[str]:
 def _chunk_problems(chunks: list[tuple[str, str]], target_slug: str) -> list[str]:
     """協働で読み上げる本文の問題を挙げる。
 
-    WHY: 本番はこの文字列をそのまま TTS へ渡す。_run_agent は finish_reason を "stop" に固定するので、
-         max_tokens で切れた JSON やエラー文は、ここで中身を見ないと分からない。
+    WHY: 本番はこの文字列をそのまま TTS へ渡す。協働先の応答と導入セリフは、本番も読み上げられない形
+         （切れた JSON、エラー文、拒否、出力の上限での打ち切り）を弾いて固定文や失敗へ回す
+         （ask_character の _collab_response_problem / _intro_problem）が、点検は、読み上げに入った文字列そのものを
+         見て、弾く側の抜けを見つける。「Agent 実行完了」の行と終わった理由だけでは、中身の断片は分からない。
     """
     problems = []
     if not any(character == target_slug for character, _ in chunks):
@@ -2561,6 +2615,7 @@ def check_collab(
             chunks.append((character, chunk_text))
 
     mark = capture.mark()
+    degraded_before = degradation.snapshot()
     started = time.monotonic()
     set_ask_character_context(
         on_tts_chunk=collect_chunk,
@@ -2597,6 +2652,8 @@ def check_collab(
     problems = _collab_problems(capture.messages_since(mark), target.slug)
     problems.extend(_agent_problems(summary, []))
     problems.extend(_chunk_problems(chunks, target.slug))
+    # 協働先の失敗は collab_error に数えられる。ログの判定とは独立に、本番なら帯が出るかどうかでも見る。
+    problems.extend(_degradation_problems(degraded_before))
     detail = (
         f"{model} {time.monotonic() - started:.1f}s steps={summary['steps']}"
         f" called={','.join(summary['tools']) or '-'} chunks={len(chunks)}"
@@ -2733,7 +2790,10 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def _select_characters(raw: str | None) -> list[Any]:
-    """--characters を解釈する。省略時は全キャラ。
+    """--characters を解釈する。省略時は、声で話すキャラ全員。
+
+    WHY 声で話さないキャラ（speaks=False。例: ruka）を既定から外す: 本番でそのキャラが声の経路を通ることは無く、
+         声も無いので、点検すると必ず落ちる行が並ぶだけになる。名前を指定すれば、そのキャラも流せる。
 
     Raises:
         KeyError: 未知のキャラ（main が終了コード 64 にする）
@@ -2741,7 +2801,7 @@ def _select_characters(raw: str | None) -> list[Any]:
     from .characters import get_all_characters, get_character
 
     if raw is None:
-        return get_all_characters()
+        return [character for character in get_all_characters() if character.speaks]
     return [get_character(slug.strip()) for slug in raw.split(",") if slug.strip()]
 
 

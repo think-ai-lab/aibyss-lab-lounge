@@ -2,25 +2,34 @@
 llm.py — LLM アダプタ
 
 責務:
-  - LLM API 呼び出しをこのファイルに閉じ込める
-  - provider 切替しやすい構造にする（現在: "openai" のみ実装）
+  - LangChain の各社の Chat モデルを 1 回呼ぶ処理を、このファイルに閉じ込める
+    （provider は "openai" / "google" / "anthropic"。provider を切り替えやすい構造にする）
   - call_llm() は LLMResult を返す
-  - graph.py から呼ばれる。直接呼ぶことも想定する
+  - graph.py（ツール無効時の単一ノードと、Agent が失敗した後のフォールバック）と、
+    ask_character（導入セリフ）から呼ばれる。直接呼ぶことも想定する
+  - 応答の読み方（extract_text、reason_text）をまとめて持つ
+
+【応答の読み方】
+  - 本文: extract_text で、content の text のブロックだけをつなぐ（thinking などは読まない。None は空文字）
+  - 終わった理由（finish_reason）: response_metadata の finish_reason、無ければ stop_reason（Anthropic）、
+    どちらも無ければ "stop"。値は各社の綴りのまま（OpenAI: stop / length、Anthropic: end_turn / max_tokens /
+    refusal、Gemini: STOP / MAX_TOKENS / SAFETY）。OpenAI の拒否（message.refusal）だけは "refusal" に読み替える
 
 【拡張方法】
   provider を追加する場合は _PROVIDERS ディクショナリに関数を登録する。
   例: _PROVIDERS["ollama"] = _call_ollama
 
 【前提パッケージ (real mode)】
-  langchain-openai が必要。
-  uv add --optional llm langchain-openai でインストールしてください。
-  OPENAI_API_KEY 環境変数が必要。
+  provider ごとの extras が必要: uv sync --extra llm（openai）/ --extra llm-google / --extra llm-anthropic。
+  API キーは OPENAI_API_KEY / GOOGLE_API_KEY / ANTHROPIC_API_KEY。
 """
 
+import enum
 import logging
 import os
 import time
 from dataclasses import dataclass
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
@@ -87,9 +96,10 @@ def get_llm_max_output_tokens() -> int | None:
         L2_LLM_MAX_OUTPUT_TOKENS の整数値 (既定 4096)。"0" / 空文字 / 負値は None
         (= 上限なし、opt-out) を返す。
 
-    注意: 正常な可視出力は ~250-400 トークン程度 (= 既定 4096 は十分な余裕)。上限超過時は
-    finish_reason=length で打ち切られ、構造化出力の JSON が壊れて呼出元のフォールバックに
-    流れる。極端に長い応答を出したい用途では env で引き上げる。
+    注意: 正常な可視出力は ~250-400 トークン程度 (= 既定 4096 は十分な余裕)。上限に達すると
+    応答が途中で切れ、finish_reason が length (OpenAI) / max_tokens (Anthropic) / MAX_TOKENS (Gemini)
+    になる (推論だけで使い切ると本文は空)。Agent の経路は、空の応答や切れた応答を単一ノードの
+    フォールバックへ流す (graph._run_agent)。極端に長い応答を出したい用途では env で引き上げる。
     """
     raw = os.environ.get("L2_LLM_MAX_OUTPUT_TOKENS", "4096").strip()
     if not raw:
@@ -105,7 +115,19 @@ def get_llm_max_output_tokens() -> int | None:
 
 @dataclass
 class LLMResult:
-    """LLM 呼び出し結果。pipeline.py / graph.py から参照する。"""
+    """LLM 呼び出し結果。pipeline.py / graph.py から参照する。
+
+    Attributes:
+        text:          本文（extract_text で読んだもの。読めなければ空文字）
+        model:         呼んだモデル名
+        input_tokens:  入力のトークン数（読めなければ 0）
+        output_tokens: 出力のトークン数（読めなければ 0）
+        latency_ms:    呼び出しの所要時間
+        finish_reason: 応答が終わった理由。各社の綴りのまま（モジュールの説明を参照）。
+                       上限で切れたら length / max_tokens / MAX_TOKENS、拒否は refusal / SAFETY など
+        degraded:      本文を出せずに諦めたときの劣化の種類（"agent_fallback" / "refusal"）。普段は None。
+                       graph._run_agent が本応答のターンで設定し、graph._generation_node が定型句に置き換える
+    """
 
     text: str
     model: str
@@ -113,6 +135,155 @@ class LLMResult:
     output_tokens: int
     latency_ms: int
     finish_reason: str
+    degraded: str | None = None
+
+
+# ─── 応答の読み方 ─────────────────────────────────────────────────
+
+# 本文として読むブロックの type。LangChain と Anthropic は "text"、OpenAI の Responses API は "output_text"。
+_TEXT_BLOCK_TYPES = frozenset({"text", "output_text"})
+
+
+def extract_text(content: Any) -> str:
+    """LLM の応答の content から、本文（text のブロック）だけをつないで返す。
+
+    読める形:
+      - 文字列: そのまま
+      - None: 空文字
+      - list / tuple: 各要素を次の規則で読み、本文だけを順につなぐ
+          - 文字列: そのまま（LangChain は本文の断片を文字列で並べることがある）
+          - dict（LangChain のブロック）: type が text / output_text なら "text" を読む。
+            type の無い dict は "text" が文字列なら読む
+          - SDK のブロック（.type と .text を持つオブジェクト。anthropic の TextBlock など）:
+            type が text / output_text なら .text を読む
+          - type を持たず .text を持つオブジェクト（google-genai の Part）: thought が真でなければ .text を読む
+        thinking / reasoning / tool_use など、本文でないブロックは読まない
+      - dict やブロックが 1 つだけ: 要素 1 つの list として読む
+      - それ以外: 空文字（repr を本文にしない）
+
+    WHY: 以前は str(content) で、thinking があるとブロックの list の repr（[{'type': 'thinking', ...}]）を
+    本文にし、TTS が考えの中身ごと読み上げていた。type で読めば、SDK の新旧でブロックの形
+    （dict か SDK のオブジェクトか）が違っても同じ結果になる。
+
+    Args:
+        content: AIMessage.content、SDK の応答の content など
+
+    Returns:
+        本文。text のブロックが無ければ空文字（前後の空白はそのまま）
+    """
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    blocks = content if isinstance(content, (list, tuple)) else [content]
+    return "".join(_block_text(block) for block in blocks)
+
+
+def _block_text(block: Any) -> str:
+    """extract_text の 1 要素ぶん。本文でなければ空文字を返す。"""
+    if isinstance(block, str):
+        return block
+    if isinstance(block, dict):
+        kind = block.get("type")
+        text = block.get("text")
+        if kind is None or kind in _TEXT_BLOCK_TYPES:
+            return text if isinstance(text, str) else ""
+        return ""
+    kind = getattr(block, "type", None)
+    text = getattr(block, "text", None)
+    if kind is not None:
+        return text if kind in _TEXT_BLOCK_TYPES and isinstance(text, str) else ""
+    if getattr(block, "thought", False):
+        # google-genai の Part は type を持たず、考えの要約は thought=True で来る。
+        return ""
+    return text if isinstance(text, str) else ""
+
+
+def reason_text(value: Any) -> str | None:
+    """finish_reason / stop_reason の値を、ログと LLMResult に載せる文字列にする。
+
+    WHY enum の値を取る: google-genai の FinishReason は (str, Enum) で、str() が "FinishReason.MAX_TOKENS" になる
+    （Python 3.11 から）。API の綴り（MAX_TOKENS）でログに出し、grep で理由ごとに数えられるようにする。
+
+    Returns:
+        文字列。None や空は None
+    """
+    if value is None:
+        return None
+    if isinstance(value, enum.Enum):
+        value = value.value
+    text = str(value)
+    return text or None
+
+
+def _finish_reason(response: Any) -> str:
+    """LangChain の AIMessage から、応答が終わった理由を読む。
+
+    OpenAI と Gemini は finish_reason、Anthropic（langchain-anthropic）は stop_reason にだけ入れる。
+    以前は finish_reason だけを読んでいたので、Anthropic は max_tokens で切れても常に "stop" になっていた。
+
+    OpenAI の拒否は finish_reason が stop のまま、拒否の文が message.refusal（LangChain では
+    additional_kwargs["refusal"]）に入る。これだけは "refusal" に読み替える（Anthropic の stop_reason と同じ綴り）。
+    呼び出し元が「本文の無い普通の応答」と拒否を見分け、拒否を同じモデルで再試行しないため。
+
+    Returns:
+        各社の綴りのままの理由（OpenAI の拒否は "refusal"）。どちらも無ければ "stop"
+    """
+    extra = getattr(response, "additional_kwargs", None)
+    if isinstance(extra, dict) and isinstance(extra.get("refusal"), str) and extra["refusal"]:
+        return "refusal"
+    meta = getattr(response, "response_metadata", None)
+    if not isinstance(meta, dict):
+        return "stop"
+    return reason_text(meta.get("finish_reason")) or reason_text(meta.get("stop_reason")) or "stop"
+
+
+def read_sdk_reply(provider: str, resp: Any) -> tuple[str, str]:
+    """各社の SDK（anthropic / openai / google-genai）を直接呼んだ応答から、本文と終わった理由を読む。
+
+    router と filler は LangChain を通さず SDK を直接呼ぶ。読み方をここ 1 か所にまとめ、SDK の更新で
+    片方だけ壊れるのを防ぐ。本文が空かどうかの判断（失敗にするか）は呼び出し側が行う。
+
+    読み方:
+      - anthropic: content の text のブロックだけ（先頭の thinking は飛ばす）。理由は stop_reason
+      - openai:    choices[0].message.content。理由は finish_reason。拒否は message.refusal に入るので、
+                   あれば ``refusal=true`` を足す（拒否の文面はログに出さない）
+      - google:    resp.text（thought の部分は SDK が除く。本文が無ければ None）。理由は最初の候補の
+                   finish_reason。プロンプトごと止められたら prompt_feedback.block_reason を足す
+
+    WHY 以前の読み方を変えたか: content[0].text は、先頭が thinking だと本文を取れず、拒否（content が空）では
+    IndexError になった。Gemini の resp.text は本文が無いと None で、.strip() が AttributeError になった。
+    どれも例外のログだけが残り、上限切れか拒否か SDK の故障かを後から分けられなかった。
+
+    Args:
+        provider: "anthropic" / "openai" / "google"
+        resp:     SDK の応答（Message / ChatCompletion / GenerateContentResponse）
+
+    Returns:
+        (本文, 理由)。本文は前後の空白を除かない。理由は WARNING にそのまま載せる ``key=value`` の並び
+        （例: ``stop_reason=max_tokens``、``finish_reason=stop refusal=true``、``finish_reason=SAFETY``）。
+        値が無い項目は ``-``
+    """
+    if provider == "anthropic":
+        text = extract_text(getattr(resp, "content", None))
+        return text, f"stop_reason={reason_text(getattr(resp, 'stop_reason', None)) or '-'}"
+    if provider == "google":
+        text = getattr(resp, "text", None)
+        candidates = getattr(resp, "candidates", None) or []
+        finish = reason_text(getattr(candidates[0], "finish_reason", None)) if candidates else None
+        reason = f"finish_reason={finish or '-'}"
+        block = reason_text(getattr(getattr(resp, "prompt_feedback", None), "block_reason", None))
+        if block:
+            reason += f" block_reason={block}"
+        return (text if isinstance(text, str) else ""), reason
+    choices = getattr(resp, "choices", None) or []
+    choice = choices[0] if choices else None
+    message = getattr(choice, "message", None)
+    reason = f"finish_reason={reason_text(getattr(choice, 'finish_reason', None)) or '-'}"
+    refusal = getattr(message, "refusal", None)
+    if isinstance(refusal, str) and refusal:
+        reason += " refusal=true"
+    return extract_text(getattr(message, "content", None)), reason
 
 
 # ─── OpenAI adapter ───────────────────────────────────────────────
@@ -182,12 +353,11 @@ def _call_openai(
     usage = getattr(response, "usage_metadata", None) or {}
     input_tokens = usage.get("input_tokens", 0)
     output_tokens = usage.get("output_tokens", 0)
-    finish_reason = (
-        (getattr(response, "response_metadata", None) or {}).get("finish_reason", "stop")
-    )
+    finish_reason = _finish_reason(response)
 
     return LLMResult(
-        text=str(response.content),
+        # str(content) にしない: thinking などのブロックがあると list の repr を読み上げる (extract_text を参照)
+        text=extract_text(response.content),
         model=model,
         input_tokens=input_tokens,
         output_tokens=output_tokens,
@@ -249,26 +419,12 @@ def _call_google(
     usage = getattr(response, "usage_metadata", None) or {}
     input_tokens = usage.get("input_tokens", 0)
     output_tokens = usage.get("output_tokens", 0)
-    finish_reason = (
-        (getattr(response, "response_metadata", None) or {}).get("finish_reason", "stop")
-    )
-
-    # Gemini は content をリスト形式で返すことがある
-    # [{'type': 'text', 'text': '...', 'extras': {...}}]
-    content = response.content
-    if isinstance(content, list):
-        text_parts = []
-        for part in content:
-            if isinstance(part, dict) and part.get("type") == "text":
-                text_parts.append(part.get("text", ""))
-            elif isinstance(part, str):
-                text_parts.append(part)
-        response_text = "".join(text_parts)
-    else:
-        response_text = str(content)
+    finish_reason = _finish_reason(response)
 
     return LLMResult(
-        text=response_text,
+        # Gemini は content をブロックの list（[{'type': 'text', 'text': '...', 'extras': {...}}]）で返すことがある。
+        # 読み方は 3 社とも extract_text にまとめる。
+        text=extract_text(response.content),
         model=model,
         input_tokens=input_tokens,
         output_tokens=output_tokens,
@@ -329,12 +485,11 @@ def _call_anthropic(
     usage = getattr(response, "usage_metadata", None) or {}
     input_tokens = usage.get("input_tokens", 0)
     output_tokens = usage.get("output_tokens", 0)
-    finish_reason = (
-        (getattr(response, "response_metadata", None) or {}).get("finish_reason", "stop")
-    )
+    finish_reason = _finish_reason(response)
 
     return LLMResult(
-        text=str(response.content),
+        # str(content) にしない: thinking などのブロックがあると list の repr を読み上げる (extract_text を参照)
+        text=extract_text(response.content),
         model=model,
         input_tokens=input_tokens,
         output_tokens=output_tokens,
@@ -370,7 +525,7 @@ def call_llm(
     Args:
         text:          入力テキスト（utterance.final の payload.text）
         model:         使用するモデル名
-        provider:      LLM プロバイダ（現在 "openai" のみ対応）
+        provider:      LLM プロバイダ（"openai" / "google" / "anthropic"）
         context:       RAG で取得した参照テキスト（省略時は non-RAG 動作）
         system_prompt: キャラクター別システムプロンプト（省略時は従来動作）
         caller_slug:   応答を生成するキャラ slug。ログ強化 L-3 (Phase 0.5-A 後) で
@@ -381,11 +536,13 @@ def call_llm(
         **kwargs:      プロバイダ固有のオプション（temperature 等）
 
     Returns:
-        LLMResult
+        LLMResult。本文が空（上限で切れた、拒否された）でも例外にはしない。
+        呼び出し元が text と finish_reason を見て扱う
 
     Raises:
         ValueError:  未対応 provider
         ImportError: provider のパッケージが未インストール
+        各社の SDK の例外（APIStatusError など）: そのまま呼び出し元へ抜ける
     """
     fn = _PROVIDERS.get(provider)
     if fn is None:

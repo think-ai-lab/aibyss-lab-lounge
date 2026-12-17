@@ -635,6 +635,74 @@ class TestPipelineCheck:
         check, _ = self._run(capture, _pipeline_result(events=events))
         assert check.status == "FAIL"
 
+    def _run_recording(self, capture, *kinds, before=()):
+        """1 ターンの中で劣化を記録する偽の run_pipeline で check_pipeline を流す。
+
+        Args:
+            kinds:  ターンの中で degradation.record_failure を呼ぶ種類
+            before: ターンの前に記録済みにしておく種類（静的な点検や前の行が残したもの）
+        """
+        from lab_lounge import degradation
+
+        for kind in before:
+            degradation.record_failure(kind)
+
+        def fake_pipeline(*args, **kwargs):
+            for kind in kinds:
+                degradation.record_failure(kind, model="gpt-5.5", status=429)
+            return _pipeline_result()
+
+        report = preflight.Report()
+        with patch("lab_lounge.pipeline.run_pipeline", fake_pipeline):
+            preflight.check_pipeline(report, capture, get_character("mimi"), "preflight-x", None, required=True)
+        return _status(report, "pipeline/mimi")
+
+    def test_degradation_during_the_turn_is_fail_even_when_voice_was_produced(self, isolated, capture):
+        """本番なら /status に帯が出る失敗がターンの中にあれば、声が出ていても FAIL にする（G1 の degraded 0）。
+
+        WHY: 本番は失敗を定型句やフォールバックへ変えて会話を続けるので、結果だけでは緑に見える。
+        """
+        check = self._run_recording(capture, "agent_fallback", "tts_error")
+        assert check.status == "FAIL"
+        assert "劣化が記録されました" in check.detail
+        # 見せるのは種類だけ。モデルや status は行に出さない
+        assert "agent_fallback" in check.detail and "tts_error" in check.detail
+        assert "gpt-5.5" not in check.detail and "429" not in check.detail
+
+    def test_degradation_from_before_the_turn_is_not_blamed_on_it(self, isolated, capture):
+        """ターンの前に残っていた記録（静的な点検の obs_disconnected など）を、このターンの失敗にしない。"""
+        assert self._run_recording(capture, before=("obs_disconnected", "router_none")).status == "PASS"
+
+    def test_another_failure_of_a_kind_that_was_already_counted_is_blamed(self, isolated, capture):
+        check = self._run_recording(capture, "agent_fallback", before=("agent_fallback",))
+        assert check.status == "FAIL" and "agent_fallback" in check.detail
+
+    def test_degraded_answer_mode_is_fail(self, isolated, capture):
+        """定型句で答えたターンは、llm.final の answer_mode が degraded になる。劣化の記録とは別に、これでも見る。"""
+        events = [
+            {"type": "llm.final", "payload": {"answer_mode": "degraded", "input_tokens": 1, "output_tokens": 1}},
+            *_pipeline_result().events,
+        ]
+        check, _ = self._run(capture, _pipeline_result(events=events))
+        assert check.status == "FAIL"
+        assert "定型句" in check.detail
+
+    def test_ordinary_answer_mode_stays_green(self, isolated, capture):
+        events = [{"type": "llm.final", "payload": {"answer_mode": "fallback"}}, *_pipeline_result().events]
+        check, _ = self._run(capture, _pipeline_result(events=events))
+        assert check.status == "PASS"
+
+    def test_new_degradation_lists_only_the_kinds_that_grew_in_a_fixed_order(self, isolated):
+        from lab_lounge import degradation
+
+        degradation.record_failure("router_none")
+        before = degradation.snapshot()
+        degradation.record_failure("tts_error")
+        degradation.record_failure("agent_fallback")
+        degradation.record_failure("router_none")
+        assert preflight._new_degradation(before) == ["router_none", "agent_fallback", "tts_error"]
+        assert preflight._new_degradation(degradation.snapshot()) == []
+
     def test_tokens_from_llm_final_are_counted(self, isolated, capture):
         events = [
             {"type": "llm.final", "payload": {"input_tokens": 7, "output_tokens": 3}},
@@ -695,7 +763,7 @@ class TestCollabCheck:
         ([], "1 つも届きません"),
     ])
     def test_spoken_chunks_are_inspected(self, chunks, fragment):
-        """_run_agent は finish_reason を stop に固定するので、切れた応答は中身を見ないと分からない。"""
+        """読み上げに入った文字列そのものを見る。終わった理由やログの行だけでは、切れた応答の断片は分からない。"""
         assert any(fragment in problem for problem in preflight._chunk_problems(chunks, "chisame"))
 
     def test_clean_chunks_have_no_problem(self):
@@ -715,10 +783,12 @@ class TestCollabCheck:
         problems = preflight._collab_problems(logs, "chisame")
         assert any(fragment in problem for problem in problems)
 
-    def _run(self, capture, *, tools=("ask_character_tool",), logs=_COLLAB_OK_LOGS, structured=True, chunks=True, invoke_error=None, agent=object()):
+    def _run(self, capture, *, tools=("ask_character_tool",), logs=_COLLAB_OK_LOGS, structured=True, chunks=True, invoke_error=None, agent=object(), during=None):
         from lab_lounge.mcp_servers import ask_character as ac
 
         def fake_invoke(*args, **kwargs):
+            if during:
+                during()  # 往復の途中で起きること（劣化の記録など）
             if invoke_error:
                 raise invoke_error
             # 本物の contextvar に入ったコールバックを呼んで、再生キューへの投入を模す。
@@ -745,6 +815,21 @@ class TestCollabCheck:
         check, direct = self._run(capture)
         assert check.status == "PASS"
         direct.assert_not_called()
+
+    def test_degradation_during_the_round_trip_is_fail(self, isolated, capture):
+        """協働先の失敗は collab_error に数えられる。往復が通って声が出ていても、本番なら帯が出るので FAIL にする。"""
+        from lab_lounge import degradation
+
+        check, _ = self._run(capture, during=lambda: degradation.record_failure("collab_error", model="m", status=429))
+        assert check.status == "FAIL"
+        assert "劣化が記録されました" in check.detail and "collab_error" in check.detail
+
+    def test_degradation_from_before_the_round_trip_is_not_blamed_on_it(self, isolated, capture):
+        from lab_lounge import degradation
+
+        degradation.record_failure("collab_error")
+        check, _ = self._run(capture)
+        assert check.status == "PASS"
 
     def test_no_voice_from_target_is_fail(self, isolated, capture):
         check, _ = self._run(capture, chunks=False)
@@ -907,7 +992,7 @@ class TestMainPaidPath:
         _write_real_env(isolated, L2_IRODORI_VOICES_JSON=str(voices))
         code, agent = self._main(isolated)
         assert code == preflight.EXIT_OK
-        assert agent.call_count == 6
+        assert agent.call_count == 5  # 声で話す 5 キャラ（ruka は speaks=False で既定の点検から外れる）
 
     def test_required_failure_is_one(self, isolated, voices):
         _write_real_env(isolated, L2_IRODORI_VOICES_JSON=str(voices))
@@ -1829,11 +1914,17 @@ class TestStaticFindings:
         assert _status(report, "tts-config/mimi").status == "FAIL"
 
     def test_missing_voicepeak_of_non_required_does_not_fail_the_run(self, isolated):
+        """必須でないキャラの VOICEPEAK が無くても、点検の全体は落とさない。
+
+        WHY 設定の写しで: 今 VOICEPEAK を使う実キャラはいないので、必須でない aruka の写しを VOICEPEAK にして確かめる
+        （仕組みは、VOICEPEAK に戻すキャラのために残っている）。
+        """
         os.environ["L2_USE_REAL_TTS"] = "true"
         os.environ["L2_TTS_VOICEPEAK_PATH"] = str(isolated / "no-such.exe")
+        character = dataclasses.replace(get_character("aruka"), tts_provider="voicepeak", tts_voice="Asumi Ririse")
         report = preflight.Report()
-        preflight._check_tts_config(report, [get_character("ruka")])
-        assert _status(report, "tts-config/ruka").status == "FAIL"
+        preflight._check_tts_config(report, [character])
+        assert _status(report, "tts-config/aruka").status == "FAIL"
         assert report.exit_code() == preflight.EXIT_OK
 
     def test_tts_config_is_skipped_for_dummy_mode(self, isolated):
@@ -2139,6 +2230,7 @@ class TestNumericEnvCoverage:
         ("L2_LLM_MAX_RETRIES", {**_RAW_LLM_OFF, "L2_USE_REAL_LLM": "true"}),
         ("L2_AGENT_INVOKE_TIMEOUT_SEC", {"L2_USE_REAL_LLM": "true", "L2_ENABLE_TOOLS": "true"}),
         ("L2_AGENT_RECURSION_LIMIT", {"L2_USE_REAL_LLM": "true", "L2_ENABLE_TOOLS": "true"}),
+        ("L2_WEB_SEARCH_TIMEOUT_SEC", {"L2_USE_REAL_LLM": "true", "L2_ENABLE_TOOLS": "true"}),  # web_search ツールが読む
         ("L2_C2_RETRIEVER_TOP_K", _C2_ON),
         ("L2_C2_RETRIEVER_BUDGET_MS", _C2_ON),
         ("L2_C2_RECENT_TOP_K", _C2_ON),
@@ -2149,6 +2241,8 @@ class TestNumericEnvCoverage:
         ("L2_TTS_IRODORI_TIMEOUT_SEC", _REAL_TTS),
         ("L2_TTS_IRODORI_NUM_STEPS", _REAL_TTS),
         ("L2_TTS_IRODORI_SEED", _REAL_TTS),
+        ("L2_TTS_VOICEVOX_QUERY_TIMEOUT_SEC", _REAL_TTS),  # octamaid の合成のたびに読む
+        ("L2_TTS_VOICEVOX_SYNTH_TIMEOUT_SEC", _REAL_TTS),
         ("L2_RECORD_SECONDS", {}),  # run_loop の起動で読む
         ("L2_WAKE_TIMEOUT", {}),
         ("L2_SILENCE_THRESHOLD", {"L2_VAD_BACKEND": "webrtc"}),  # .env.example の説明と違い、VAD によらず float() する
@@ -2181,12 +2275,16 @@ class TestNumericEnvCoverage:
         ("L2_AGENT_INVOKE_TIMEOUT_SEC", {"L2_ENABLE_TOOLS": "true"}),  # ダミー LLM
         ("L2_AGENT_RECURSION_LIMIT", {"L2_USE_REAL_LLM": "true"}),  # ツールが無効なら Agent を作らない
         ("L2_AGENT_RECURSION_LIMIT", {"L2_ENABLE_TOOLS": "true"}),  # ダミー LLM
+        ("L2_WEB_SEARCH_TIMEOUT_SEC", {"L2_USE_REAL_LLM": "true"}),  # ツールが無効なら web_search を呼ばない
+        ("L2_WEB_SEARCH_TIMEOUT_SEC", {"L2_ENABLE_TOOLS": "true"}),  # ダミー LLM
         ("L2_C2_RETRIEVER_TOP_K", {**_C2_ON, "L2_USE_C2_RETRIEVER": "false"}),
         ("L2_C2_RETRIEVER_BUDGET_MS", {**_C2_ON, "L2_ENABLE_RAG": "false"}),
         ("L2_C2_RECENT_TOP_K", {**_C2_ON, "L2_USE_C2_RETRIEVER": "1"}),  # graph.py は "true" だけを真と読む
         ("L2_TTS_IRODORI_TIMEOUT_SEC", {}),  # ダミー TTS
         ("L2_TTS_IRODORI_NUM_STEPS", {}),
         ("L2_TTS_IRODORI_SEED", {}),
+        ("L2_TTS_VOICEVOX_QUERY_TIMEOUT_SEC", {}),  # ダミー TTS
+        ("L2_TTS_VOICEVOX_SYNTH_TIMEOUT_SEC", {}),
         ("L2_VOICEPEAK_MAX_RETRIES", {}),
         ("L2_VOICEPEAK_OUTPUT_RETRY_MAX_ATTEMPTS", {}),
         ("L2_VAD_AGGRESSIVENESS", {"L2_VAD_BACKEND": "rms"}),
@@ -2211,21 +2309,35 @@ class TestNumericEnvCoverage:
         preflight._check_numeric_env(report, [get_character(slug)])
         assert _status(report, f"flag/{name}").status == status
 
+    @pytest.mark.parametrize("name", ["L2_TTS_VOICEVOX_QUERY_TIMEOUT_SEC", "L2_TTS_VOICEVOX_SYNTH_TIMEOUT_SEC"])
+    @pytest.mark.parametrize("slug,status", [("octamaid", "FAIL"), ("mimi", "WARN")])
+    def test_voicevox_values_follow_the_characters_being_checked(self, isolated, name, slug, status):
+        """VOICEVOX を使うのは octamaid だけ。irodori のキャラだけを点検するときは、誤りを知らせるだけにする。"""
+        os.environ.update({name: _MARK, **_REAL_TTS})
+        report = preflight.Report()
+        preflight._check_numeric_env(report, [get_character(slug)])
+        assert _status(report, f"flag/{name}").status == status
+
     @pytest.mark.parametrize("name", [
         "L2_VOICEPEAK_RETRY_WAIT_SEC", "L2_VOICEPEAK_MAX_RETRIES",
         "L2_VOICEPEAK_OUTPUT_RETRY_INTERVAL_SEC", "L2_VOICEPEAK_OUTPUT_RETRY_MAX_ATTEMPTS",
     ])
     def test_voicepeak_values_do_not_fail_the_run_for_a_character_off_the_air(self, isolated, name):
-        """VOICEPEAK を使うのは配信に出ない ruka だけなので、別枠の FAIL に留める。"""
+        """VOICEPEAK を使うのが配信に出ない（必須でない）キャラだけなら、別枠の FAIL に留める。
+
+        WHY 設定の写しで: 今 VOICEPEAK を使う実キャラはいない（ruka の暫定の声は破棄し、irodori にそろえた）。
+        仕組みは VOICEPEAK に戻すキャラのために残っているので、必須でない aruka の写しを VOICEPEAK にして確かめる。
+        """
         os.environ.update({name: _MARK, **_REAL_TTS})
+        off_air = dataclasses.replace(get_character("aruka"), tts_provider="voicepeak", tts_voice="Asumi Ririse")
+        with_off_air = preflight.Report()
+        preflight._check_numeric_env(with_off_air, [get_character("mimi"), off_air])
+        check = _status(with_off_air, f"flag/{name}")
+        assert (check.status, check.required) == ("FAIL", False)
+        assert with_off_air.exit_code() == preflight.EXIT_OK
         everyone = preflight.Report()
         preflight._check_numeric_env(everyone, get_all_characters())
-        check = _status(everyone, f"flag/{name}")
-        assert (check.status, check.required) == ("FAIL", False)
-        assert everyone.exit_code() == preflight.EXIT_OK
-        only_mimi = preflight.Report()
-        preflight._check_numeric_env(only_mimi, [get_character("mimi")])
-        assert _status(only_mimi, f"flag/{name}").status == "WARN"
+        assert _status(everyone, f"flag/{name}").status == "WARN"  # 今の実キャラは誰も VOICEPEAK を使わない
 
     @pytest.mark.parametrize("name", ["L2_HANDRAISE_LAPSE_SEC", "L2_HANDRAISE_LAPSE_UTTERANCE_COUNT"])
     def test_handraise_values_fail_even_with_handraise_off(self, isolated, name):
@@ -5710,12 +5822,17 @@ class TestMemoryRow:
         assert "status=500" in check.detail
         assert not _shows_answer(check.detail)
 
-    def test_top_k_over_the_c2_limit_is_a_warning(self, isolated):
-        """CompositeRetriever は top_k*3 を送るので、L2_RAG_TOP_K=7 で /retrieve の上限 20 を超える。"""
-        _memory_env(isolated, L2_RAG_TOP_K="7")
+    @pytest.mark.parametrize("top_k", ["7", "30"])
+    def test_top_k_over_the_c2_limit_is_cut_and_still_passes(self, isolated, top_k):
+        """CompositeRetriever は top_k*3 を /retrieve の上限 20 で切って送るので、L2_RAG_TOP_K=7 以上でも 422 にならない。
+
+        以前は切らずに送り、L2_RAG_TOP_K=7（21 件）で C2 が 422 を返して、C2 の検索結果だけが黙って消えていた
+        （このテストは WARN を期待していた）。偽の C2 は本物と同じ k の上限で答える（_c2_ok）。
+        """
+        _memory_env(isolated, L2_RAG_TOP_K=top_k)
         check, _ = _run_memory()
-        assert check.status == "WARN"
-        assert "status=422" in check.detail
+        assert check.status == "PASS"
+        assert " c2=" in check.detail  # C2 の検索結果が返っている
 
     def test_top_k_within_the_c2_limit_is_pass(self, isolated):
         _memory_env(isolated, L2_RAG_TOP_K="6")
@@ -6273,16 +6390,24 @@ class TestSpokenProblems:
     """読み上げる本文の判定。本番はこの文字列をそのまま TTS へ渡すので、pipeline、協働、単一ノードで同じ判定を使う。"""
 
     @pytest.mark.parametrize("text", ["None", " None\n"])
-    def test_collab_null_response_is_empty(self, text):
-        """{"response": null} は本番で str() され、協働でも「None」と読み上げる。"""
+    def test_collab_literal_none_is_empty(self, text):
+        """文字列の「None」は、読み上げる本文として空と同じに扱う。
+
+        {"response": null} は抽出器が空文字にするようになったが、LLM が「None」と文字で書く場合や、
+        別の経路で str(None) が混ざる場合の備えとして、この判定は残す。
+        """
         problems = preflight._chunk_problems([("chisame", text)], "chisame")
         assert any("空" in p for p in problems)
 
-    def test_the_production_parser_turns_null_into_the_word_none(self):
-        """_chunk_problems へ届く文字列を、本番の抽出器で作って確かめる。"""
+    def test_the_production_parser_turns_null_into_empty_text(self):
+        """_chunk_problems へ届く文字列を、本番の抽出器で作って確かめる。
+
+        以前は str(None) の「None」を読み上げた。今は空文字になり、空として FAIL になる。
+        """
         from lab_lounge.tts import _parse_voicepeak_json
 
         spoken = _parse_voicepeak_json(json.dumps({"response": None, "speed": 100, "pose": "neutral"}))[0]
+        assert spoken == ""
         problems = preflight._chunk_problems([("chisame", spoken)], "chisame")
         assert any("空" in p for p in problems)
 
@@ -6694,6 +6819,12 @@ def _stall(release):
 class TestDeadlines:
     """timeout のない経路で相手が応答を止めても、残りの行と要約を出す。"""
 
+    def test_tavily_deadline_is_the_production_default(self):
+        """点検は TavilySearch を直接呼ぶので、本番の web_search が持つ時間切れと同じ長さで切る。"""
+        from lab_lounge.mcp_servers.web_search import DEFAULT_TIMEOUT_SEC
+
+        assert preflight._TAVILY_DEADLINE_SEC == DEFAULT_TIMEOUT_SEC == 8
+
     def test_stalled_tavily_is_one_fail_row(self, isolated, capture, monkeypatch):
         """langchain_tavily は timeout なしで通信する。"""
         pytest.importorskip("langchain_tavily")
@@ -6725,7 +6856,7 @@ class TestDeadlines:
         assert "TimeoutError" in _status(report, "embeddings").detail
 
     def test_stalled_pipeline_is_one_fail_row(self, isolated, capture, monkeypatch):
-        """VOICEVOX は timeout なしで通信する。"""
+        """パイプラインは、各所の時間切れの外にも待つ経路がありうる（TTS のエンジンなど）。全体にも上限を置く。"""
         monkeypatch.setattr(preflight, "_PIPELINE_DEADLINE_SEC", 0.2)
         release = threading.Event()
         report = preflight.Report()
@@ -7546,16 +7677,24 @@ class TestLeakPeerText:
             _construct_lc_result_from_responses_api(response)
         assert not _shows_answer(preflight._describe_exc(caught.value))
 
-    @pytest.mark.parametrize("raw", [{"response": "x", "speed": _LEAK_LONG_BODY}, {"response": "x", "emotion": {"happy": _LEAK_LONG_BODY}}], ids=["speed", "emotion"])
-    def test_model_value_in_a_failed_conversion_is_hidden(self, raw):
-        """本番の _parse_voicepeak_json は int() で読む。組み込みの例外の文言に、モデルの返した値がそのまま載る。"""
-        from lab_lounge.tts import _parse_voicepeak_json
+    def test_model_value_in_a_failed_conversion_is_hidden(self):
+        """組み込みの int() の例外の文言には、変換に失敗した値がそのまま載る。
 
+        本番の _parse_voicepeak_json は、読めない speed / emotion を捨てるようになったので、この例外はもう出ない。
+        ほかの経路で同じ形の例外が出ても、モデルの返した値を行へ出さないことを、素の int() で確かめる。
+        """
         with pytest.raises(ValueError) as caught:
-            _parse_voicepeak_json(json.dumps(raw, ensure_ascii=False))
+            int(_LEAK_LONG_BODY)
         described = preflight._describe_exc(caught.value)
         assert not _shows_answer(described)
         assert "invalid literal for int()" in described
+
+    @pytest.mark.parametrize("raw", [{"response": "x", "speed": _LEAK_LONG_BODY}, {"response": "x", "emotion": {"happy": _LEAK_LONG_BODY}}], ids=["speed", "emotion"])
+    def test_the_production_parser_drops_a_model_value_it_cannot_read(self, raw):
+        """上の例外の元だった入力。例外にせず本文を返すので、点検の行にも値は届かない。"""
+        from lab_lounge.tts import _parse_voicepeak_json
+
+        assert _parse_voicepeak_json(json.dumps(raw, ensure_ascii=False))[0] == "x"
 
     def test_shortened_pydantic_value_leaves_no_fragment(self):
         """pydantic は長い値の中ほどを ... に縮める。全文を探す形だと、前後の断片が残っていても見逃す。"""
@@ -8087,7 +8226,7 @@ class TestReadsFlagsLikeProduction:
     @pytest.mark.parametrize("text,ok", [
         ('{"response": "こんにちは"}', True),
         ("プレーンな文", True),
-        ('{"response": null}', False),  # 本番は str() して「None」と読み上げる
+        ('{"response": null}', False),  # 抽出器が空文字にするので、読み上げるものがない
         ('{"response": ["a"]}', False),  # 本番は "['a']" と読み上げる
         ('{"response": 1}', False),
     ])
@@ -8100,32 +8239,36 @@ class TestReadsFlagsLikeProduction:
         assert check.status == "FAIL"
 
     def test_null_response_reaching_tts_is_empty(self, isolated, capture):
-        """単一ノードの経路で {"response": null} が届くと、本番は「None」と読み上げる。"""
+        """単一ノードの経路で {"response": null} が届くと、抽出器が空文字にする。読み上げる本文が無いので FAIL。"""
         events = [{"type": "tts.done", "payload": {"text": '{"response": null}'}}]
         check, _, _ = _run_pipeline_check(capture, events=events)
         assert check.status == "FAIL"
 
-    def test_malformed_obs_url_is_a_fail_row(self, isolated, monkeypatch):
-        """接続の失敗と違い、本番は起動できない。WARN のままだと緑で配信が始まらない。"""
+    def test_malformed_obs_url_is_a_warn_row(self, isolated, monkeypatch):
+        """本番は OBS 連携を無効にして起動を続ける（立ち絵が動かないだけ）。接続の失敗と同じ WARN にする。
+
+        FAIL にすると、配信を止めなくてよい設定の誤りで --static が不合格になる。
+        """
         os.environ["L2_OBS_WS_URL"] = "ws://127.0.0.1:abc"
         fake = MagicMock()
         monkeypatch.setitem(sys.modules, "obsws_python", fake)
         report = preflight.Report()
         preflight._check_obs(report, [get_character("mimi")])
         check = _status(report, "obs")
-        assert check.status == "FAIL"
+        assert check.status == "WARN"
         assert "abc" not in check.detail
+        assert report.exit_code() == preflight.EXIT_OK
         fake.ReqClient.assert_not_called()
 
-    def test_production_really_stops_on_a_malformed_obs_url(self, isolated, monkeypatch):
-        """上の FAIL の根拠。init_obs が no-op に直ったら、このテストが落ちるので FAIL を WARN へ下げる。"""
+    def test_production_really_continues_on_a_malformed_obs_url(self, isolated, monkeypatch):
+        """上の WARN の根拠。init_obs がまた例外で止まるようになったら、このテストが落ちるので WARN を FAIL へ戻す。"""
         from lab_lounge import obs
 
         os.environ["L2_OBS_WS_URL"] = "ws://127.0.0.1:abc"
         monkeypatch.setitem(sys.modules, "obsws_python", MagicMock())
         monkeypatch.setattr(obs, "_init_attempted", False)
-        with pytest.raises(ValueError):
-            obs.init_obs()
+        obs.init_obs()  # 例外にならない
+        assert obs._client is None
 
 
 class TestEndpointValues:
@@ -8233,7 +8376,14 @@ class TestServiceRowsDetails:
         mocks, _ = _run_paid_with_fakes(capture, with_pipeline=True)
         required = {call.args[1].slug: call.kwargs["required"] for call in mocks["check_tts_engine"].call_args_list}
         assert required["mimi"] is True
-        assert required["ruka"] is False
+        assert required["aruka"] is False
+        assert required["ruka"] is False  # この補助は全キャラを明示して渡す（main の既定では ruka は外れる）
+
+    def test_default_characters_leave_out_the_one_without_a_voice(self):
+        """--characters を省くと、声で話すキャラ全員。ruka（speaks=False）は外れ、名前を指定すれば流せる。"""
+        slugs = [character.slug for character in preflight._select_characters(None)]
+        assert "ruka" not in slugs and {"mimi", "chisame", "sakura", "octamaid", "aruka"} <= set(slugs)
+        assert [character.slug for character in preflight._select_characters("ruka")] == ["ruka"]
 
 
 class _Exited(BaseException):
@@ -8600,11 +8750,9 @@ class TestReadmeSample:
             if line.startswith("  FAIL"):
                 assert line in printed
 
-    def test_counts_fit_the_rows_that_always_exist(self):
-        """ruka が流れれば pipeline/ruka は必ず SKIP になる。SKIP 0 の例は本物の出力と食い違う。"""
-        sample = "\n".join(_readme_sample())
-        if "filler/ruka" in sample:
-            assert not re.search(r"SKIP 0\b", sample)
+    def test_sample_has_no_rows_of_a_character_without_a_voice(self):
+        """ruka（speaks=False）は既定の --paid では流れないので、抜粋に ruka の行を載せない（載せると本物の出力と食い違う）。"""
+        assert not any(row.group(3).endswith("/ruka") for row in _sample_rows())
 
     def test_rows_appear_in_a_real_run_in_the_same_order(self, isolated, voices, capsys):
         """抜粋の名前と順序が、実際の --paid の流れと同じであること。"""
@@ -8619,7 +8767,7 @@ class TestReadmeSample:
         by_name = {row.group(3): row for row in real}
         for row in _sample_rows():
             name = row.group(3)
-            if name in ("key/openai", "model/mimi", "pipeline/ruka"):
+            if name in ("key/openai", "model/mimi"):
                 assert by_name[name].group(0) == row.group(0)
             elif name.startswith(("filler/", "main/", "collab/")):
                 # 先頭の語がモデル名。FAIL の行はモデル名の直後に : が付く。

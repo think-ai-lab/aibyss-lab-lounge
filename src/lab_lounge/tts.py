@@ -133,6 +133,11 @@ def _generate_voicevox_single_file(
     API フロー:
       1. POST /audio_query?text=<>&speaker=<id>  → audio_query JSON
       2. POST /synthesis?speaker=<id> + audio_query body → WAV bytes
+
+    時間切れ (秒、環境変数で変更可。irodori の L2_TTS_IRODORI_TIMEOUT_SEC と同じ書き方):
+      - L2_TTS_VOICEVOX_QUERY_TIMEOUT_SEC (既定 10): audio_query。文を解析するだけなので短い
+      - L2_TTS_VOICEVOX_SYNTH_TIMEOUT_SEC (既定 30): synthesis。音声の長さに比例して重い
+    超えると TimeoutError (または URLError) を送出する。呼び出し側の合成の失敗の道に乗る。
     """
     import io
     import json as _json
@@ -140,11 +145,16 @@ def _generate_voicevox_single_file(
     import urllib.request
     import wave
 
+    # WHY: urlopen は既定では時間切れがない。Engine が固まると、合成を呼んだスレッドが永久に待ち、
+    #      そのターンは声も定型句も出ないまま消える。
+    query_timeout = float(os.environ.get("L2_TTS_VOICEVOX_QUERY_TIMEOUT_SEC", "10"))
+    synth_timeout = float(os.environ.get("L2_TTS_VOICEVOX_SYNTH_TIMEOUT_SEC", "30"))
+
     # 1. audio_query
     query_params = urllib.parse.urlencode({"text": text, "speaker": speaker_id})
     query_url = f"{voicevox_url}/audio_query?{query_params}"
     with urllib.request.urlopen(
-        urllib.request.Request(query_url, method="POST")
+        urllib.request.Request(query_url, method="POST"), timeout=query_timeout
     ) as resp:
         audio_query = _json.loads(resp.read().decode("utf-8"))
 
@@ -157,7 +167,7 @@ def _generate_voicevox_single_file(
         method="POST",
         headers={"Content-Type": "application/json", "Accept": "audio/wav"},
     )
-    with urllib.request.urlopen(req) as resp:
+    with urllib.request.urlopen(req, timeout=synth_timeout) as resp:
         wav_bytes = resp.read()
 
     # duration + sample_rate from WAV header
@@ -320,6 +330,21 @@ def _extract_say_lines(text: str) -> str:
     return text
 
 
+def _as_int_or_none(value: object) -> int | None:
+    """JSON の値を int にする。読めない値は例外にせず None を返す。
+
+    LLM が返す emotion / speed は、"fast"、null、list、"100.5"（int() は小数の文字列を読めない）、
+    NaN / Infinity（json.loads は受け付ける）、1e999（桁あふれで inf になる）のように、
+    int() が ValueError / TypeError / OverflowError で落ちる値になりうる。
+    ここで落ちると、本文が正しくても合成が始まらず、そのターンの声が消える。
+    読めない値だけを捨て、本文の読み上げは止めない。
+    """
+    try:
+        return int(value)  # type: ignore[call-overload]
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
 def _parse_voicepeak_json(
     text: str,
 ) -> tuple[str, dict[str, int] | None, int | None, str | None]:
@@ -333,6 +358,11 @@ def _parse_voicepeak_json(
 
     Phase 0.5-M: response field 抽出後、octamaid の "SAY: ...\\nLOG: ..." 形式から
     SAY 行のみ抽出する (= _extract_say_lines 経由、他キャラは影響なし)。
+
+    壊れた値でも例外にしない（呼び出し元は合成、HUD の本文、協働、filler など 10 か所ある）:
+      - {"response": null} の本文は空文字にする。str(None) の「None」は読み上げられていた。
+        空かどうかの判断は呼び出し側（graph の定型句、ask_character の空判定）に任せる。
+      - emotion / speed の読めない値は捨てる（emotion は項目ごと、speed は None）。
 
     Returns:
         (say_text, emotion_dict_or_None, speed_or_None, pose_or_None)
@@ -367,18 +397,22 @@ def _parse_voicepeak_json(
     if not isinstance(obj, dict) or "response" not in obj:
         return text, None, None, None
 
-    say_text = str(obj["response"])
+    # null は str() すると「None」になる。空文字にして、読み上げの事故を断つ。
+    say_text = "" if obj["response"] is None else str(obj["response"])
     # Phase 0.5-M: octamaid 形式 ("SAY: ...\nLOG: ...") から SAY 行のみ抽出。
     # 他キャラ (mimi/chisame/sakura) は SAY: prefix なしなので変更なし (= 安全側)。
     say_text = _extract_say_lines(say_text)
     emotion = obj.get("emotion")
     if isinstance(emotion, dict):
-        emotion = {str(k): int(v) for k, v in emotion.items()}
+        # 項目ごとに読む。1 つの壊れた値で、ほかの感情の指定まで失わない。
+        emotion = {
+            str(k): strength
+            for k, v in emotion.items()
+            if (strength := _as_int_or_none(v)) is not None
+        }
     else:
         emotion = None
-    speed_val = obj.get("speed")
-    if speed_val is not None:
-        speed_val = int(speed_val)
+    speed_val = _as_int_or_none(obj.get("speed"))
     pose_val = obj.get("pose")
     if pose_val is not None:
         pose_val = str(pose_val).strip().lower()
@@ -1161,6 +1195,10 @@ def _normalize_decimals(text: str) -> str:
                  "14" を「じゅうよん」と読ませない)
     に正規化する。数字に挟まれない "." (A.I.byss / 文末 等) は対象外。読み辞書と同じく
     **喋るテキストにだけ** 適用し、HUD/字幕には元の "5.5" を残す (呼出側で元 chunk を渡す)。
+
+    対象は **ASCII の数字 (0-9) どうし** だけ。全角の「３.１４」などは変換せず、そのまま通す。
+    WHY: `\\d` は全角やアラビア・インドの数字にも当たり、カナ表 (_DECIMAL_DIGIT_KANA) の
+    KeyError でそのターンの合成が落ちていた。
     """
     import re as _re
 
@@ -1168,7 +1206,7 @@ def _normalize_decimals(text: str) -> str:
         int_part, frac = m.group(1), m.group(2)
         return int_part + "てん" + "".join(_DECIMAL_DIGIT_KANA[d] for d in frac)
 
-    return _re.sub(r"(\d+)\.(\d+)", _repl, text)
+    return _re.sub(r"([0-9]+)\.([0-9]+)", _repl, text)
 
 
 def _irodori_url() -> str:

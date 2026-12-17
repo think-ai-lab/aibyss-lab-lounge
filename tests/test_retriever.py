@@ -243,6 +243,13 @@ def _mock_c2_response(results: list[dict], timed_out: bool = False, elapsed_ms: 
 class TestC2Retriever:
     """C2Retriever の HTTP クライアント動作を httpx モックで検証する。"""
 
+    def test_default_timeout_is_800_ms(self):
+        """既定の時間切れは 800 ms (graph の L2_C2_RETRIEVER_BUDGET_MS の既定と同じ)。"""
+        from lab_lounge.retriever import RecentC2Retriever
+
+        assert C2Retriever("http://localhost:8100")._timeout_s == 0.8
+        assert RecentC2Retriever("http://localhost:8100")._timeout_s == 0.8
+
     def test_returns_empty_on_connection_error(self, caplog):
         """httpx.ConnectError → 空リスト + warning ログ (fail-open)。"""
         import httpx
@@ -437,6 +444,55 @@ class TestCompositeRetriever:
         docs = composite.retrieve("テスト", top_k=3)
 
         assert len(docs) == 3
+
+    @pytest.mark.parametrize("top_k,pool", [
+        (1, 10),    # 下限 10
+        (3, 10),
+        (5, 15),    # 既定の L2_RAG_TOP_K。max(top_k * 3, 10)
+        (6, 18),
+        (7, 20),    # 21 になるところを C2 の /retrieve の上限 20 で切る。以前は 422 で C2 の結果が丸ごと消えた
+        (10, 20),
+        (50, 20),
+    ])
+    def test_pool_size_per_retriever_never_exceeds_the_c2_limit(self, top_k, pool):
+        """各 retriever へ渡す k は max(top_k * 3, 10) を C2 の上限 20 で切る。
+
+        WHY: C2 の GET /retrieve は k が 20 を超えると 422 を返す。C2Retriever は fail-open で空リストにするので、
+             L2_RAG_TOP_K を 7 以上にすると、C2 の検索結果だけが黙って消えていた。
+        """
+        from lab_lounge.retriever import C2_RETRIEVE_MAX_K
+
+        assert C2_RETRIEVE_MAX_K == 20
+        asked: list[int] = []
+
+        class _Recording:
+            def retrieve(self, query: str, top_k: int = 3) -> list[RetrievedDoc]:
+                asked.append(top_k)
+                return []
+
+        CompositeRetriever([_Recording(), _Recording()]).retrieve("テスト", top_k=top_k)
+        assert asked == [pool, pool]
+
+    def test_c2_accepts_the_largest_pool_the_composite_asks_for(self):
+        """Composite が出せる最大の k でも、C2Retriever は C2 の上限の範囲で要求する。"""
+        from unittest.mock import MagicMock
+
+        sent: dict = {}
+
+        def fake_get(url, params=None):
+            sent.update(params or {})
+            response = MagicMock()
+            response.json.return_value = {"results": []}
+            return response
+
+        client = MagicMock()
+        client.__enter__ = MagicMock(return_value=client)
+        client.__exit__ = MagicMock(return_value=False)
+        client.get = fake_get
+        retriever = C2Retriever("http://localhost:8100")
+        with patch("httpx.Client", return_value=client):
+            CompositeRetriever([retriever]).retrieve("テスト", top_k=100)
+        assert sent["k"] == 20
 
     def test_one_retriever_failing_does_not_break_all(self, caplog):
         """1 つの retriever が例外を投げても他方の結果は返る。"""

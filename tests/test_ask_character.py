@@ -4,9 +4,11 @@ test_ask_character.py — ask_character MCP サーバーのユニットテスト
 Phase 3: AITuber 掛け合い
 """
 
+import contextlib
 import logging
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -28,33 +30,44 @@ def _reset_context():
     reset_ask_character_context()
 
 
+@pytest.fixture(autouse=True)
+def _empty_filler_cache(monkeypatch, tmp_path):
+    """フィラーのキャッシュの置き場所を、空の一時フォルダに向ける (どの機械でも「つなぎ無し」が既定)。
+
+    WHY: 開発機には data/filler_cache/<slug>/bridge_*.wav があり、CI には無い (WAV は gitignore)。
+    協働の相手のつなぎは写してから再生キューへ渡すので、キャッシュが見えると、テストが本物の WAV を
+    tts_output_dir (多くは "/tmp/audio") へ書いてしまう。つなぎを確かめるテストは mock_bridge_filler_path を使う。
+    """
+    monkeypatch.setattr("lab_lounge.filler._FILLER_CACHE_DIR", tmp_path / "empty_filler_cache")
+
+
 @pytest.fixture
-def mock_bridge_filler_path():
-    """bridge filler の `select_filler_path` を mock する (Phase 0.5-D-d-9)。
+def mock_bridge_filler_path(tmp_path):
+    """bridge filler の `select_filler_path` を、一時フォルダの本物の WAV を返すように差し替える (Phase 0.5-D-d-9)。
 
     【WHY】
-    実走環境では `data/audio/cache/<slug>/bridge_*.wav` が存在し
+    実走環境では `data/filler_cache/<slug>/bridge_*.wav` が存在し
     `select_filler_path(slug, "bridge")` が `(Path, idx)` を返す。
     しかしテスト環境 / CI では .gitignore で *.wav が除外されているため
-    `(None, -1)` が返り、ask_character.py の bridge filler 投入経路
-    (line 1024-1097) が `bridge_path is None` で skip されてしまう。
+    `(None, -1)` が返り、ask_character.py の bridge filler 投入経路が
+    `bridge_path is None` で skip されてしまう。
 
     本 fixture は `lab_lounge.filler.select_filler_path` を patch し、
     テストでも bridge filler chunk 投入経路を検証可能にする。実走挙動は
     中間実走 12 シナリオ B (= run_loop_20260510_014113.log) で確認済。
 
-    Path object は MagicMock で stub (= Windows / Linux 両対応の as_uri)。
+    つなぎは写してから再生キューへ渡す (filler.copy_for_playback) ので、偽物のパスではなく、写せる本物の
+    ファイルを返す。使うテストは、tts_output_dir も一時フォルダにする (写しの置き場所になる)。
     """
-    mock_path = MagicMock()
-    mock_path.as_uri.return_value = "file:///tmp/bridge_dummy.wav"
-    mock_path.name = "bridge_dummy.wav"
-    # 関数スコープ動的 import (ask_character.py:1025) のため、
-    # patch 対象は元 module の名前空間 `lab_lounge.filler.select_filler_path`。
+    bridge = tmp_path / "filler_cache" / "bridge_dummy.wav"
+    bridge.parent.mkdir(parents=True)
+    bridge.write_bytes(b"RIFF\x00\x00\x00\x00WAVEdummy")  # 中身は使わない (再生は差し替え済み)
+    # 関数スコープ動的 import のため、patch 対象は元 module の名前空間 `lab_lounge.filler.select_filler_path`。
     with patch(
         "lab_lounge.filler.select_filler_path",
-        return_value=(mock_path, 0),
+        return_value=(bridge, 0),
     ):
-        yield mock_path
+        yield bridge
 
 
 class TestSetAskCharacterContext:
@@ -129,6 +142,26 @@ class TestAskCharacterImpl:
         result = _ask_character_impl("nonexistent_char", "テスト質問")
         assert "エラー" in result
         assert "存在しません" in result
+
+    def test_character_without_a_voice_is_refused_before_anything_runs(self):
+        """声で話さないキャラ (ruka) には質問できず、協働先の Agent も導入セリフも動かない。"""
+        set_ask_character_context(caller_slug="mimi")
+        with patch("lab_lounge.mcp_servers.ask_character._generate_intro") as intro, \
+                patch("lab_lounge.mcp_servers.ask_character._run_collaboration_agent") as collab:
+            result = _ask_character_impl("ruka", "テスト質問")
+        assert "エラー" in result and "声で話さない" in result
+        intro.assert_not_called()
+        collab.assert_not_called()
+
+    def test_tool_descriptions_do_not_offer_a_character_without_a_voice(self):
+        """協働の道具の説明 (LLM が読む相手の一覧) に、声で話さないキャラを載せない。"""
+        import inspect
+
+        from lab_lounge import graph
+        from lab_lounge.mcp_servers import ask_character as module
+
+        for source in (inspect.getsource(module._register_tools), inspect.getsource(graph._load_mcp_tools)):
+            assert '"ruka"' not in source and "/ruka/" not in source
 
     def test_returns_response_text(self):
         """正常系: 協働先の応答テキストが返ること。"""
@@ -262,14 +295,14 @@ class TestCollaborationFailure:
     _COMMON = {"stream_id": "s1", "session_id": "ss-collab-fail", "trace_id": "t1"}
 
     @pytest.fixture()
-    def stage(self, monkeypatch, mock_bridge_filler_path):
+    def stage(self, monkeypatch, mock_bridge_filler_path, tmp_path):
         """本物の TTS の経路を有効にし、協働先 (chisame) が話そうとしたら分かるようにする。"""
         monkeypatch.setenv("L2_USE_REAL_TTS", "true")
         chunks = MagicMock()
         status = MagicMock()
         set_ask_character_context(
             on_tts_chunk=chunks,
-            tts_output_dir="/tmp/audio",
+            tts_output_dir=str(tmp_path / "audio"),
             caller_slug="mimi",
             common=dict(self._COMMON),
             status_manager=status,
@@ -306,12 +339,90 @@ class TestCollaborationFailure:
         "   \n",
         '{"response": "", "emotion": {"happy": 0}, "speed": 100, "pose": "neutral"}',
         '```json\n{"response": "  ", "pose": "neutral"}\n```',
-        # str(None) で "None" になり、「None」と読み上げてしまう (査読で見つかった)
+        # null は parser が空文字にする (以前は str(None) の「None」を読み上げた。査読で見つかった)
         '{"response": null, "pose": "neutral"}',
     ], ids=["empty", "blank", "empty-json-response", "blank-fenced-json", "null-json-response"])
     def test_blank_response_is_not_spoken(self, stage, response):
         with patch(_COLLAB, return_value=response):
             result = _ask_character_impl("chisame", "質問")
+        assert result == self._no_response()
+        self._assert_target_silent(stage)
+
+    @pytest.mark.parametrize("response", [
+        '{"response": "切れた',                       # max_tokens で切れた JSON。以前はそのまま声になった
+        '```json\n{"response": "切れた',             # コードブロックの中で切れた
+        '{"say": "response がない"}',                 # response のない JSON は解釈されず、素通りして声になる
+        "[{'type': 'thinking', 'thinking': 'x'}]",    # thinking のブロックの list が文字列にされたもの
+        "エラー: Error code: 404 - model not found",  # 道具のエラー文が本文に混ざったもの
+        "None",
+    ], ids=["truncated-json", "truncated-fenced-json", "no-response-field", "list-repr", "error-text", "none-word"])
+    def test_unspeakable_response_is_not_spoken(self, stage, response):
+        """空でなくても、読み上げられない形の応答は、協働先の声にも caller への戻り値にもしない。"""
+        with patch(_COLLAB, return_value=response):
+            result = _ask_character_impl("chisame", "質問")
+        assert result == self._no_response()
+        assert response not in result
+        self._assert_target_silent(stage)
+
+    def test_failure_is_counted_as_collab_error(self, stage):
+        """失敗は劣化 (collab_error) に数え、V2 の /status に出す。モデルは協働先のもの。"""
+        from lab_lounge import degradation
+
+        with patch(_COLLAB, return_value='{"response": "切れた'):
+            _ask_character_impl("chisame", "質問")
+        record = degradation.snapshot()["collab_error"]
+        assert (record["count"], record["status"]) == (1, None)
+        assert record["model"] == degradation.clean_model(get_character("chisame").llm_model)
+
+    def test_http_status_is_counted_but_the_error_text_is_not_sent(self, stage):
+        """status は例外の属性から取る。例外の文面 (API の応答が入りうる) は、帯にも C2 の記録にも載せない。"""
+        from lab_lounge import degradation
+
+        sent: list[dict] = []
+        degradation.configure(lambda event_type, payload: sent.append(payload))
+
+        class _ApiError(RuntimeError):
+            status_code = 429
+
+        with patch(_COLLAB, side_effect=_ApiError("rate limited: SECRETBODY")):
+            _ask_character_impl("chisame", "質問")
+        assert degradation.snapshot()["collab_error"]["status"] == 429
+        assert [p["kind"] for p in sent] == ["collab_error"]
+        assert "SECRETBODY" not in str(sent)
+
+    def test_timeout_is_counted_as_collab_error(self, stage, monkeypatch):
+        from lab_lounge import degradation
+
+        monkeypatch.setattr("lab_lounge.mcp_servers.ask_character._COLLAB_JOIN_TIMEOUT_SEC", 0.1)
+        release = threading.Event()
+        try:
+            with patch(_COLLAB, side_effect=lambda **_kwargs: release.wait(timeout=10)):
+                _ask_character_impl("chisame", "質問")
+        finally:
+            release.set()
+        assert degradation.snapshot()["collab_error"]["count"] == 1
+
+    def test_answer_recovers_collab_error(self, stage):
+        """協働先が答えたら、数えていた失敗を回復にする (帯が消える)。"""
+        from lab_lounge import degradation
+
+        sent: list[dict] = []
+        degradation.configure(lambda event_type, payload: sent.append(payload))
+        with patch(_COLLAB, side_effect=RuntimeError("boom")):
+            _ask_character_impl("chisame", "質問")
+        answer = '{"response": "ダイオウイカですね", "pose": "neutral"}'
+        with patch(_COLLAB, return_value=answer):
+            _ask_character_impl("chisame", "質問")
+            wait_bg_tts_complete(self._COMMON["session_id"], timeout=5)
+        assert "collab_error" not in degradation.snapshot()
+        assert [(p["kind"], p["count"]) for p in sent] == [("collab_error", 1), ("collab_error", 0)]
+
+    def test_failure_never_makes_the_target_speak_a_degraded_line(self, stage):
+        """協働先は定型句を話さない。話すと、caller が実在しない発話に反応してしまう。"""
+        with patch("lab_lounge.filler.select_degraded_line") as pick, \
+                patch(_COLLAB, side_effect=RuntimeError("boom")):
+            result = _ask_character_impl("chisame", "質問")
+        pick.assert_not_called()
         assert result == self._no_response()
         self._assert_target_silent(stage)
 
@@ -366,6 +477,216 @@ class TestCollaborationFailure:
         assert any(c.args[3] == "chisame" for c in stage.chunks.call_args_list)
 
 
+class TestCollaborationVoiceFailure:
+    """協働先の声 (TTS) が作れなかったとき: 帯に tts_error を数え、caller には「視聴者に届いていない」と伝える。
+
+    いつもの戻り値は「この応答はすでに協働先の声で視聴者に再生されています」と伝える。声が最初から作れなかった
+    のにそう伝えると、caller が視聴者の聞いていない発言を受けて話してしまう。
+    """
+
+    _COMMON = {"stream_id": "s1", "session_id": "ss-collab-voice", "trace_id": "t1"}
+    _ANSWER = '{"response": "ダイオウイカですね", "emotion": {"happy": 50}, "speed": 100, "pose": "neutral"}'
+
+    @pytest.fixture()
+    def stage(self, monkeypatch, mock_bridge_filler_path, tmp_path):
+        """本物の TTS の経路を有効にし、再生キューへ入った声を見られるようにする。"""
+        monkeypatch.setenv("L2_USE_REAL_TTS", "true")
+        chunks = MagicMock()
+        set_ask_character_context(
+            on_tts_chunk=chunks,
+            tts_output_dir=str(tmp_path / "audio"),
+            caller_slug="mimi",
+            common=dict(self._COMMON),
+        )
+        with patch("lab_lounge.pipeline._publish_bubble"), \
+                patch("lab_lounge.mcp_servers.ask_character._generate_intro",
+                      return_value="ちさめ、深海の話を聞かせてちょうだい"):
+            yield SimpleNamespace(chunks=chunks)
+
+    @staticmethod
+    def _fake_synthesize(*, intro: str = "ok", target: str = "ok"):
+        """speaker で導入の一言 (mimi) と協働先の応答 (chisame) を分ける、偽の synthesize を作る。
+
+        intro / target の値:
+          - "ok":   一切れ渡して終わる
+          - "fail": 一切れも渡さずに例外 (TTS のエンジンが止まっている形)
+          - "fail_after_chunk": 一切れ渡してから例外 (途中で切れた形。target だけ)
+          - "hold": 返した Event が立つまで待ってから一切れ渡す (遅い形。target だけ)
+
+        Returns:
+            (偽の synthesize, "hold" を解く Event)
+        """
+        release = threading.Event()
+
+        def fake(text, **kwargs):
+            on_chunk = kwargs.get("on_chunk_ready")
+            speaker = kwargs.get("speaker")
+            mode = intro if speaker == "mimi" else target
+            if mode == "fail":
+                raise RuntimeError("TTS が止まっている")
+            if mode == "hold":
+                release.wait(timeout=10)
+            if on_chunk:
+                on_chunk(f"file:///tmp/{speaker}.wav", text, mode != "fail_after_chunk", speaker)
+            if mode == "fail_after_chunk":
+                raise RuntimeError("2 切れ目で止まった")
+            return MagicMock()
+
+        return fake, release
+
+    def _ask(self, fake) -> str:
+        with patch(_COLLAB, return_value=self._ANSWER), patch("lab_lounge.tts.synthesize", side_effect=fake):
+            result = _ask_character_impl("chisame", "深海で一番好きな生き物は？")
+            wait_bg_tts_complete(self._COMMON["session_id"], timeout=5)
+        return result
+
+    @staticmethod
+    def _voice_chunks(stage, slug: str) -> list:
+        """再生キューへ入った、そのキャラの声 (bridge filler を除く)。"""
+        return [c for c in stage.chunks.call_args_list if c.args[0] == f"file:///tmp/{slug}.wav"]
+
+    def test_voice_that_never_started_is_counted_and_the_caller_is_told(self, stage):
+        """一切れも作れなかったら、帯に数え、caller には「視聴者に届いていない」と中身を返す。"""
+        from lab_lounge import degradation
+
+        fake, _ = self._fake_synthesize(target="fail")
+        result = self._ask(fake)
+
+        assert "視聴者には聞こえていません" in result
+        assert "すでに" not in result            # 「もう再生された」とは言わない
+        assert "ダイオウイカですね" in result      # 中身は渡す (caller が自分の言葉で紹介できるように)
+        assert "{" not in result                 # 生の JSON は渡さない
+        assert self._voice_chunks(stage, "chisame") == []
+        record = degradation.snapshot()["tts_error"]
+        assert record["count"] == 1
+        assert record["model"] == degradation.clean_model(get_character("chisame").tts_provider)
+
+    def test_voice_that_started_keeps_the_usual_reply(self, stage):
+        """一切れでも再生キューに入ったら、いつもの戻り値。視聴者は協働先の声を聞き始めている。途中の失敗は帯に数える。"""
+        from lab_lounge import degradation
+
+        fake, _ = self._fake_synthesize(target="fail_after_chunk")
+        result = self._ask(fake)
+
+        assert "すでに" in result
+        assert "届いていません" not in result
+        assert len(self._voice_chunks(stage, "chisame")) == 1
+        assert degradation.snapshot()["tts_error"]["count"] == 1
+
+    def test_usual_voice_keeps_the_usual_reply_without_a_band(self, stage):
+        """対照: 声が作れたら、いつもの戻り値で、帯には何も出ない (上のテストが何も見ていないのではないことの確かめ)。"""
+        from lab_lounge import degradation
+
+        fake, _ = self._fake_synthesize()
+        result = self._ask(fake)
+
+        assert "すでに" in result
+        assert len(self._voice_chunks(stage, "chisame")) == 1
+        assert "tts_error" not in degradation.snapshot()
+
+    def test_slow_voice_falls_back_to_the_usual_reply(self, stage, monkeypatch, caplog):
+        """最初の一切れが上限まで来なければ、今までどおり返す (遅いだけなら、後から声が流れる)。"""
+        monkeypatch.setattr("lab_lounge.mcp_servers.ask_character._TARGET_FIRST_CHUNK_WAIT_SEC", 0.2)
+        fake, release = self._fake_synthesize(target="hold")
+        try:
+            with caplog.at_level(logging.WARNING, logger="lab_lounge.mcp_servers.ask_character"), \
+                    patch(_COLLAB, return_value=self._ANSWER), \
+                    patch("lab_lounge.tts.synthesize", side_effect=fake):
+                started = time.monotonic()
+                result = _ask_character_impl("chisame", "質問")
+                elapsed = time.monotonic() - started
+        finally:
+            release.set()
+        wait_bg_tts_complete(self._COMMON["session_id"], timeout=5)
+
+        assert "すでに" in result
+        assert elapsed < 5
+        assert any("最初の一切れ" in r.getMessage() for r in caplog.records)
+
+    def test_intro_voice_failure_is_counted_and_keeps_the_wording_preflight_reads(self, stage, caplog):
+        """導入の一言の声の失敗も帯に数える。協働先の声は出たので、戻り値はいつもどおりで、帯は回復で消える。"""
+        from lab_lounge import degradation
+
+        sent: list[dict] = []
+        degradation.configure(lambda event_type, payload: sent.append(payload))
+        fake, _ = self._fake_synthesize(intro="fail")
+        with caplog.at_level(logging.WARNING, logger="lab_lounge.mcp_servers.ask_character"):
+            result = self._ask(fake)
+
+        # preflight が協働の TTS の失敗の判定に読む文言は、そのまま
+        assert any(r.getMessage() == "導入セリフ TTS 失敗: TTS が止まっている" for r in caplog.records)
+        assert "すでに" in result
+        assert [(p["kind"], p["count"]) for p in sent] == [("tts_error", 1), ("tts_error", 0)]
+        assert sent[0]["model"] == degradation.clean_model(get_character("mimi").tts_provider)
+
+
+class TestBridgeFillerCopy:
+    """協働の相手のつなぎ (bridge filler) は、キャッシュの WAV を写してから再生キューへ渡す。
+
+    再生キューの後始末 (run_loop の _cleanup_audio) は、再生した WAV を消す。以前はキャッシュの WAV を
+    そのまま渡していたので、使うたびにキャッシュから消えていた (2026-11 に chisame と octamaid の bridge が消えた)。
+    """
+
+    _COMMON = {"stream_id": "s1", "session_id": "ss-bridge-copy", "trace_id": "t1"}
+    _ANSWER = '{"response": "ダイオウイカですね", "emotion": {"happy": 50}, "speed": 100, "pose": "neutral"}'
+
+    def _run(self, monkeypatch, tmp_path, *, copy_error: bool = False) -> tuple[str, list[tuple]]:
+        """協働を 1 回流し、(caller への戻り値, 再生キューへ渡した chunk の引数の一覧) を返す。"""
+        monkeypatch.setenv("L2_USE_REAL_TTS", "true")
+        calls: list[tuple] = []
+        set_ask_character_context(
+            on_tts_chunk=lambda *args: calls.append(args),
+            tts_output_dir=str(tmp_path / "audio"),
+            caller_slug="mimi",
+            common=dict(self._COMMON),
+        )
+        patches = [
+            patch(_COLLAB, return_value=self._ANSWER),
+            patch("lab_lounge.tts.synthesize"),
+            patch("lab_lounge.pipeline._publish_bubble"),
+            patch("lab_lounge.mcp_servers.ask_character._generate_intro", return_value="ちさめ、聞かせて"),
+        ]
+        if copy_error:
+            patches.append(patch("lab_lounge.filler.copy_for_playback", side_effect=OSError("disk full")))
+        with contextlib.ExitStack() as stack:
+            for p in patches:
+                stack.enter_context(p)
+            result = _ask_character_impl("chisame", "質問")
+            wait_bg_tts_complete(self._COMMON["session_id"], timeout=5)
+        return result, calls
+
+    @staticmethod
+    def _bridge_calls(calls: list[tuple]) -> list[tuple]:
+        """つなぎの chunk (協働先の slug で、文面が空)。"""
+        return [c for c in calls if c[3] == "chisame" and c[1] == ""]
+
+    def test_bridge_is_queued_as_a_copy_and_the_cache_survives_cleanup(
+        self, monkeypatch, tmp_path, mock_bridge_filler_path,
+    ):
+        from lab_lounge.audio_io import _uri_to_path
+
+        _, calls = self._run(monkeypatch, tmp_path)
+
+        bridges = self._bridge_calls(calls)
+        assert len(bridges) == 1
+        queued = Path(_uri_to_path(bridges[0][0]))
+        assert queued.resolve() != mock_bridge_filler_path.resolve()
+        assert queued.resolve().parent == (tmp_path / "audio").resolve()
+        assert queued.name.startswith("bridge_chisame_")
+        assert queued.read_bytes() == mock_bridge_filler_path.read_bytes()
+        # 再生の後始末 (run_loop の _cleanup_audio) と同じく、再生した WAV を消しても、キャッシュは残る
+        queued.unlink()
+        assert mock_bridge_filler_path.exists()
+
+    def test_bridge_is_skipped_when_it_cannot_be_copied(self, monkeypatch, tmp_path, mock_bridge_filler_path):
+        """写せなければつなぎを省く (キャッシュをそのまま渡して消すより、つなぎ無しのほうがよい)。協働は続く。"""
+        result, calls = self._run(monkeypatch, tmp_path, copy_error=True)
+
+        assert self._bridge_calls(calls) == []
+        assert "ダイオウイカですね" in result
+        assert mock_bridge_filler_path.exists()
+
+
 class TestCollaborationAgentArguments:
     """協働先の _run_agent に provider と人格を渡す。Agent が失敗したときのフォールバックが使う。"""
 
@@ -408,6 +729,111 @@ class TestCollaborationAgentArguments:
         assert (kwargs["provider"], kwargs["model"], kwargs["system_prompt"]) == (
             "google", "gemini-3.1-pro-preview", "PERSONA-FIXTURE",
         )
+
+
+class TestCollaborationReplyChecks:
+    """協働先の応答の終わり方を見る。拒否と、出力の上限で切れた応答は、話さずに失敗として扱う。
+
+    WHY: 協働先の Agent は _run_agent が空・打ち切り・拒否を見て、失敗なら単一ノードのフォールバックへ回る。
+         そのフォールバックと、ツールなしの単一ノードの応答は、終わった理由を見ないまま本文だけを返していた。
+         構造化 JSON の打ち切りは断片として弾けるが、プレーンな文の打ち切りは、途中で切れた文を
+         協働先の声で話してしまう。
+    """
+
+    _KWARGS = TestCollaborationAgentArguments._KWARGS
+
+    @staticmethod
+    def _result(text: str, finish: str):
+        from lab_lounge.llm import LLMResult
+
+        return LLMResult(text=text, model="m", input_tokens=1, output_tokens=1, latency_ms=1, finish_reason=finish)
+
+    @pytest.fixture()
+    def agent_parts(self):
+        """ツールの読み込み、LLM、Agent の構築を身代わりにする。_run_agent は呼び出しごとに差し替える。"""
+        tool = MagicMock()
+        tool.name = "web_search_tool"
+        with patch("lab_lounge.graph._load_mcp_tools", return_value=[tool]), \
+                patch("lab_lounge.graph._get_llm_for_agent", return_value=MagicMock()), \
+                patch("langgraph.prebuilt.create_react_agent", return_value=MagicMock()):
+            yield
+
+    @pytest.mark.parametrize("finish", ["length", "max_tokens", "MAX_TOKENS"])
+    def test_truncated_reply_is_an_error(self, agent_parts, finish):
+        from lab_lounge.mcp_servers.ask_character import _run_collaboration_agent
+
+        with patch("lab_lounge.graph._run_agent", return_value=self._result("途中で切れた応", finish)):
+            with pytest.raises(RuntimeError, match="出力の上限"):
+                _run_collaboration_agent(**self._KWARGS)
+
+    @pytest.mark.parametrize("finish", ["refusal", "SAFETY", "content_filter"])
+    def test_refusal_is_an_error(self, agent_parts, finish):
+        from lab_lounge.mcp_servers.ask_character import _run_collaboration_agent
+
+        with patch("lab_lounge.graph._run_agent", return_value=self._result("", finish)):
+            with pytest.raises(RuntimeError, match="拒"):
+                _run_collaboration_agent(**self._KWARGS)
+
+    @pytest.mark.parametrize("finish", ["stop", "end_turn", "STOP"])
+    def test_complete_reply_is_returned_as_before(self, agent_parts, finish):
+        """対照: 終わり方が普通なら、今までどおり本文が返る (上のテストが何でも弾くのではないことの確かめ)。"""
+        from lab_lounge.mcp_servers.ask_character import _run_collaboration_agent
+
+        with patch("lab_lounge.graph._run_agent", return_value=self._result("ダイオウイカですね", finish)):
+            assert _run_collaboration_agent(**self._KWARGS) == "ダイオウイカですね"
+
+    def test_truncated_reply_of_the_fallback_is_an_error(self, agent_parts):
+        """本物の _run_agent を通す。Agent が時間切れでフォールバックへ回り、その応答が切れていた形。"""
+        from lab_lounge.mcp_servers.ask_character import _run_collaboration_agent
+
+        with patch("lab_lounge.graph._invoke_agent_with_timeout", side_effect=TimeoutError("agent.invoke が 90s を超過")), \
+                patch("lab_lounge.graph.call_llm", return_value=self._result("途中で切れた応", "length")):
+            with pytest.raises(RuntimeError, match="出力の上限"):
+                _run_collaboration_agent(**self._KWARGS)
+
+    def test_truncated_reply_without_tools_is_an_error(self, agent_parts):
+        """ツールが 1 つもないと、Agent を作らず call_llm を直接呼ぶ。この経路も見る。"""
+        from lab_lounge.mcp_servers.ask_character import _run_collaboration_agent
+
+        with patch("lab_lounge.graph._load_mcp_tools", return_value=[]), \
+                patch("lab_lounge.llm.call_llm", return_value=self._result("途中で切れた応", "length")):
+            with pytest.raises(RuntimeError, match="出力の上限"):
+                _run_collaboration_agent(**self._KWARGS)
+        with patch("lab_lounge.graph._load_mcp_tools", return_value=[]), \
+                patch("lab_lounge.llm.call_llm", return_value=self._result("答えです", "stop")):
+            assert _run_collaboration_agent(**self._KWARGS) == "答えです"
+
+    def test_truncated_reply_without_langgraph_is_an_error(self):
+        """langgraph が無い環境の単一ノードの経路も同じ。"""
+        from lab_lounge.mcp_servers.ask_character import _run_collaboration_agent
+
+        with patch.dict("sys.modules", {"langgraph.prebuilt": None}), \
+                patch("lab_lounge.llm.call_llm", return_value=self._result("途中で切れた応", "max_tokens")):
+            with pytest.raises(RuntimeError, match="出力の上限"):
+                _run_collaboration_agent(**self._KWARGS)
+
+    @pytest.mark.parametrize("finish", ["length", "refusal"])
+    def test_unusable_reply_ends_as_a_silent_failure(self, finish, monkeypatch, mock_bridge_filler_path):
+        """上の例外が、_ask_character_impl では「応答を得られませんでした」になり、協働先は話さない。"""
+        monkeypatch.setenv("L2_USE_REAL_TTS", "true")
+        chunks = MagicMock()
+        set_ask_character_context(
+            on_tts_chunk=chunks, tts_output_dir="/tmp/audio", caller_slug="mimi",
+            common={"stream_id": "s1", "session_id": "ss-reply-check", "trace_id": "t1"},
+        )
+        tool = MagicMock()
+        tool.name = "web_search_tool"
+        with patch("lab_lounge.tts.synthesize") as synthesize, \
+                patch("lab_lounge.pipeline._publish_bubble"), \
+                patch("lab_lounge.mcp_servers.ask_character._generate_intro", return_value="ちさめ、聞かせて"), \
+                patch("lab_lounge.graph._load_mcp_tools", return_value=[tool]), \
+                patch("lab_lounge.graph._get_llm_for_agent", return_value=MagicMock()), \
+                patch("langgraph.prebuilt.create_react_agent", return_value=MagicMock()), \
+                patch("lab_lounge.graph._run_agent", return_value=self._result("途中で切れた応", finish)):
+            result = _ask_character_impl("chisame", "質問")
+        assert result == f"{get_character('chisame').display_name}から応答を得られませんでした"
+        assert [c.kwargs.get("speaker") for c in synthesize.call_args_list] == ["mimi"]
+        assert [c for c in chunks.call_args_list if c.args[3] == "chisame"] == []
 
 
 # ─── Phase 0.5-B-β-1 commit 4: target キャラのステータス反映 ────────────
@@ -1393,6 +1819,86 @@ class TestGenerateIntroPromptBranch:
         assert "波心ちさめ" in second_prompt
         # 現 target が文中に含まれる
         assert target.display_name in second_prompt
+
+
+class TestGenerateIntroGuard:
+    """導入セリフが caller の声にできない形なら、使わずに固定文へ落とす。
+
+    WHY: 導入セリフは caller の声で読み上げられる。LLM の応答が切れた JSON、list の repr、エラー文、
+         出力の上限で切れた文、拒否のときも、本文が空でなければそのまま声になっていた。
+         ログの文言（導入セリフ生成完了 / 導入セリフ LLM 生成失敗）は preflight が読む。
+    """
+
+    _FIXED = "ふふ、少し聞いてみますわ"
+
+    def _generate(self, result, *, fixed=_FIXED):
+        from lab_lounge.mcp_servers.ask_character import _generate_intro
+
+        with patch("lab_lounge.llm.call_llm", return_value=result), \
+                patch("lab_lounge.pipeline._load_bubble_messages", return_value={"mimi": {"ask_character": fixed}}):
+            return _generate_intro(
+                caller_char=get_character("mimi"), target_char=get_character("chisame"),
+                user_question="深海で一番好きな生き物は？",
+            )
+
+    @staticmethod
+    def _result(text: str, finish: str = "stop"):
+        from lab_lounge.llm import LLMResult
+
+        return LLMResult(text=text, model="m", input_tokens=1, output_tokens=1, latency_ms=1, finish_reason=finish)
+
+    def test_normal_intro_is_used_as_is(self, caplog):
+        with caplog.at_level(logging.INFO, logger="lab_lounge.mcp_servers.ask_character"):
+            intro = self._generate(self._result('{"response": "ちさめ、聞かせてちょうだい", "pose": "happy"}'))
+        assert intro == '{"response": "ちさめ、聞かせてちょうだい", "pose": "happy"}'
+        messages = [r.getMessage() for r in caplog.records]
+        assert any(m.startswith("導入セリフ生成完了") for m in messages)
+        assert not any("導入セリフ LLM 生成失敗" in m for m in messages)
+
+    @pytest.mark.parametrize("text,finish", [
+        ('{"response": "ちさめ、深海の', "stop"),                 # 切れた JSON (終わった理由が読めなくても弾く)
+        ('{"response": null}', "stop"),
+        ("[{'type': 'thinking', 'thinking': 'x'}]", "stop"),      # list の repr
+        ("エラー: Error code: 404 - model not found", "stop"),
+        ("", "stop"),
+        ("ちさめ、深海の話を聞", "length"),                        # プレーンな文の打ち切り
+        ("ちさめ、深海の話を聞", "max_tokens"),
+        ("申し訳ありませんが、お答えできません", "refusal"),        # 拒否
+        ("", "SAFETY"),
+    ], ids=["truncated-json", "null-response", "list-repr", "error-text", "empty",
+            "truncated-length", "truncated-max-tokens", "refusal", "safety"])
+    def test_unspeakable_intro_falls_back_to_the_fixed_line(self, caplog, text, finish):
+        with caplog.at_level(logging.INFO, logger="lab_lounge.mcp_servers.ask_character"):
+            intro = self._generate(self._result(text, finish))
+        assert intro == self._FIXED
+        messages = [r.getMessage() for r in caplog.records]
+        # preflight は、この行があれば失敗、「導入セリフ生成完了」がなければ固定文へ落ちたと読む
+        assert any(m.startswith("導入セリフ LLM 生成失敗") for m in messages)
+        assert not any(m.startswith("導入セリフ生成完了") for m in messages)
+        # 失敗の行に、応答の本文は載せない (ログは配信の記録に貼られることがある)
+        assert not any(text and text in m for m in messages if m.startswith("導入セリフ LLM 生成失敗"))
+
+    def test_unreadable_fixed_line_does_not_stop_the_collaboration(self, caplog):
+        """固定文の読み込みが失敗しても例外にしない (導入セリフなしで協働は続く)。"""
+        from lab_lounge.mcp_servers.ask_character import _generate_intro
+
+        with patch("lab_lounge.llm.call_llm", return_value=self._result("", "stop")), \
+                patch("lab_lounge.pipeline._load_bubble_messages", side_effect=ValueError("壊れた JSON")), \
+                caplog.at_level(logging.WARNING, logger="lab_lounge.mcp_servers.ask_character"):
+            intro = _generate_intro(
+                caller_char=get_character("mimi"), target_char=get_character("chisame"), user_question="質問",
+            )
+        assert intro == ""
+
+    def test_llm_exception_still_falls_back(self):
+        from lab_lounge.mcp_servers.ask_character import _generate_intro
+
+        with patch("lab_lounge.llm.call_llm", side_effect=RuntimeError("boom")), \
+                patch("lab_lounge.pipeline._load_bubble_messages", return_value={"mimi": {"ask_character": self._FIXED}}):
+            intro = _generate_intro(
+                caller_char=get_character("mimi"), target_char=get_character("chisame"), user_question="質問",
+            )
+        assert intro == self._FIXED
 
 
 class TestMCPServer:

@@ -13,7 +13,7 @@ conftest.py — テストを実環境から切り離す共通設定
 
 ほかに、次のものもここで用意する:
   - AIBYSS_SCHEMA_PATH を兄弟の aibyss-workspace から解決し、validator のキャッシュをテストごとに捨てる
-  - OBS モジュールの状態をテストごとに捨てる
+  - bus、degradation（劣化の数え方）、OBS モジュールの状態をテストごとに捨てる
 """
 
 import asyncio
@@ -311,6 +311,19 @@ def reset_bus_state():
     _reset_for_tests()
     yield
     _reset_for_tests()
+
+
+@pytest.fixture(autouse=True)
+def reset_degradation_state():
+    """劣化の数え方 (degradation) の状態と、登録された publisher を、テストの前後で消す。
+
+    WHY: 連続の回数はモジュールの状態なので、残ると次のテストで「2 回目の失敗」として送られたり、
+         前のテストが登録した publisher へ送られたりする。テストの順序で結果が変わらないようにする。
+    """
+    from lab_lounge import degradation
+    degradation.reset()
+    yield
+    degradation.reset()
 
 
 @pytest.fixture(autouse=True)

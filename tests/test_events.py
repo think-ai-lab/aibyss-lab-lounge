@@ -13,6 +13,7 @@ from lab_lounge.events import (
     build_dispatcher_handraise_update,
     build_dispatcher_queue_update,
     build_llm_final,
+    build_system_degraded,
     build_tts_done,
     build_utterance_final,
     validate_event,
@@ -756,5 +757,56 @@ class TestCharacterStatusUpdate:
         validate_event(ev)
         assert ev["payload"]["status"] == "future_status_added_later"
         assert ev["payload"]["metadata"]["future_field"] == "xxx"
+
+
+class TestSystemDegraded:
+    """system.degraded (劣化の帯、L2 → V2)。payload は kind / count / model / status の 4 項目だけ。"""
+
+    def test_schema_valid_and_fixed_fields(self):
+        ev = build_system_degraded("router_none", 3, "claude-haiku-4-5", 429, **COMMON)
+        validate_event(ev)
+        assert ev["type"] == "system.degraded"
+        assert ev["source"] == "lab-lounge"
+        assert ev["ver"] == "0.1"
+        assert UUID_PATTERN.match(ev["event_id"])
+        assert "stream_idx" not in ev  # Guardrail G-1
+
+    def test_payload_has_exactly_four_keys(self):
+        """例外の本文などを足さない (C2 の正史に残るため)。V2 はこの 4 項目だけを読む。"""
+        ev = build_system_degraded("tts_error", 1, "irodori-vd", None, **COMMON)
+        assert ev["payload"] == {"kind": "tts_error", "count": 1, "model": "irodori-vd", "status": None}
+
+    def test_recovery_is_count_zero_with_nulls(self):
+        ev = build_system_degraded("router_none", 0, None, None, **COMMON)
+        validate_event(ev)
+        assert ev["payload"] == {"kind": "router_none", "count": 0, "model": None, "status": None}
+
+    def test_all_ten_kinds_validate(self):
+        from lab_lounge.degradation import KINDS
+
+        for kind in KINDS:
+            validate_event(build_system_degraded(kind, 1, None, None, **COMMON))
+
+    def test_unknown_kind_raises(self):
+        with pytest.raises(ValueError):
+            build_system_degraded("router_nnone", 1, None, None, **COMMON)
+
+    @pytest.mark.parametrize("count", [-1, True, 1.0, "1", None])
+    def test_count_must_be_a_non_negative_int(self, count):
+        with pytest.raises(ValueError):
+            build_system_degraded("tts_error", count, None, None, **COMMON)
+
+    @pytest.mark.parametrize("model, expected", [
+        ("models/gemini-3.1-flash-lite", "models/gemini-3.1-flash-lite"),
+        ("x" * 80, "x" * 64),
+        ("gpt 5 です", None),
+    ])
+    def test_model_is_cleaned(self, model, expected):
+        """英数字と .-_:/ の 64 字まで。形の合わない値は null (崩れた設定や発話の混入を残さない)。"""
+        assert build_system_degraded("tts_error", 1, model, None, **COMMON)["payload"]["model"] == expected
+
+    @pytest.mark.parametrize("status, expected", [(503, 503), ("503", None), (True, None), (42, None)])
+    def test_status_is_an_http_int_or_null(self, status, expected):
+        assert build_system_degraded("tts_error", 1, None, status, **COMMON)["payload"]["status"] == expected
 
 

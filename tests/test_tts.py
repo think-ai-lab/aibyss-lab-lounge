@@ -380,3 +380,171 @@ class TestParseVoicepeakJson:
         """_extract_say_lines: SAY 以外の行 (MODE / LOG / 自由文) は除去される。"""
         text = "MODE: solo\nSAY: 主機能を試験中です。\nLOG: 状態=点検 / 確度=高"
         assert tts_mod._extract_say_lines(text) == "主機能を試験中です。"
+
+
+class TestParseVoicepeakJsonGuards:
+    """_parse_voicepeak_json が、壊れた値でも本文を返し、合成を例外で落とさないこと。
+
+    WHY: 呼び出し元は 10 か所ある（VOICEPEAK / VOICEVOX / irodori の合成、HUD の本文、協働、filler、点検）。
+         ここで直せば全部に効く。例外で落ちると、そのターンの声が消える。
+    """
+
+    def test_null_response_is_empty_text_not_the_word_none(self):
+        """{"response": null} を str() すると「None」になり、そのまま読み上げられていた。"""
+        say, _, _, _ = tts_mod._parse_voicepeak_json('{"response": null}')
+        assert say == ""
+
+    def test_null_response_keeps_the_other_fields(self):
+        """本文だけが空になり、speed や pose は今までどおり取り出せる（空かどうかの判断は呼び出し側）。"""
+        text = '{"emotion": {"happy": 50}, "speed": 110, "pose": "happy", "response": null}'
+        say, emotion, speed, pose = tts_mod._parse_voicepeak_json(text)
+        assert (say, emotion, speed, pose) == ("", {"happy": 50}, 110, "happy")
+
+    def test_the_string_none_is_left_alone(self):
+        """文字列の "None" は LLM が書いた本文なので、ここでは触らない（読み上げるかは graph 側の判定）。"""
+        say, _, _, _ = tts_mod._parse_voicepeak_json('{"response": "None"}')
+        assert say == "None"
+
+    @pytest.mark.parametrize("raw", [
+        '"fast"',        # 数字でない文字列
+        '"1.5x"',
+        '"100.5"',       # int() は小数の文字列を読めない
+        "[100]",         # list
+        '{"v": 1}',      # dict
+        "NaN",           # json.loads は NaN / Infinity を受け付ける。int(float("nan")) は ValueError
+        "Infinity",      # int(float("inf")) は OverflowError
+        "-Infinity",
+        "1e999",         # 桁あふれは inf になる
+    ])
+    def test_unreadable_speed_becomes_none_and_the_text_survives(self, raw):
+        text = '{"speed": %s, "response": "こんにちは", "pose": "happy"}' % raw
+        say, _, speed, pose = tts_mod._parse_voicepeak_json(text)
+        assert (say, speed, pose) == ("こんにちは", None, "happy")
+
+    @pytest.mark.parametrize("raw,expected", [("120", 120), ('"120"', 120), ("120.9", 120), ("null", None)])
+    def test_readable_speed_is_unchanged(self, raw, expected):
+        """直す前から読めていた形は、同じ値のまま。"""
+        text = '{"speed": %s, "response": "x"}' % raw
+        assert tts_mod._parse_voicepeak_json(text)[2] == expected
+
+    def test_unreadable_emotion_entries_are_dropped_one_by_one(self):
+        """読めない項目だけを捨てる。1 つの壊れた値で、ほかの感情の指定まで失わない。"""
+        text = (
+            '{"emotion": {"happy": 50, "sad": "very", "fun": null, "calm": [1], "angry": 1e999,'
+            ' "bored": "30", "shy": 12.7}, "response": "x"}'
+        )
+        _, emotion, _, _ = tts_mod._parse_voicepeak_json(text)
+        assert emotion == {"happy": 50, "bored": 30, "shy": 12}
+
+    def test_emotion_with_no_readable_entry_is_an_empty_dict(self):
+        """dict のままにして、「emotion の指定なし」を VOICEPEAK 側の `if emotion:` が読み分ける。"""
+        _, emotion, _, _ = tts_mod._parse_voicepeak_json('{"emotion": {"happy": "high"}, "response": "x"}')
+        assert emotion == {}
+
+    def test_bad_values_do_not_stop_a_whole_voicevox_turn(self, tmp_path, monkeypatch):
+        """VOICEVOX の経路（octamaid）で、speed と emotion が壊れた応答でも合成まで届く。"""
+        spoken: list[str] = []
+
+        def fake_generate(text, *, speaker_id, voicevox_url, filepath):
+            spoken.append(text)
+            filepath.write_bytes(b"RIFF\x00\x00\x00\x00WAVE")
+            return (1000, 24000)
+
+        monkeypatch.setattr(tts_mod, "_generate_voicevox_single_file", fake_generate)
+        text = '{"speed": "fast", "emotion": {"happy": "high"}, "response": "了解です。"}'
+        result = tts_mod._call_voicevox(text, voice="89", output_dir=str(tmp_path), speaker="octamaid")
+        assert spoken == ["了解です。"]
+        assert result.duration_ms == 1000
+
+
+def _wav_bytes(n_frames: int = 2400) -> bytes:
+    """合成の応答の代わりにする、無音の WAV（24kHz、モノラル、16bit）。"""
+    import io
+    import wave
+
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(24000)
+        wf.writeframes(b"\x00\x00" * n_frames)
+    return buf.getvalue()
+
+
+class _FakeHttpResponse:
+    """urlopen が返す、with 文で使える応答の代わり。"""
+
+    def __init__(self, data: bytes):
+        self._data = data
+
+    def read(self) -> bytes:
+        return self._data
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+class TestVoicevoxTimeouts:
+    """VOICEVOX Engine への HTTP 呼び出しに時間切れがあること。
+
+    WHY: urlopen は既定では時間切れがない。Engine が固まると、合成を呼んだスレッドが永久に待ち、
+         そのターンは声も定型句も出ないまま消える。audio_query は軽い処理なので短く（10 秒）、
+         synthesis は文の長さに比例して重いので長め（30 秒）にする。
+    """
+
+    @pytest.fixture
+    def calls(self, monkeypatch):
+        """urlopen へ渡された (URL, timeout) を順に集める。"""
+        seen: list[tuple[str, float | None]] = []
+
+        def fake_urlopen(req, timeout=None):
+            seen.append((req.full_url, timeout))
+            if "/audio_query" in req.full_url:
+                return _FakeHttpResponse(b'{"speedScale": 1.0}')
+            return _FakeHttpResponse(_wav_bytes())
+
+        monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+        return seen
+
+    def _generate(self, tmp_path, url="http://127.0.0.1:15021"):
+        return tts_mod._generate_voicevox_single_file(
+            "こんにちは", speaker_id=89, voicevox_url=url, filepath=tmp_path / "out.wav",
+        )
+
+    def test_defaults_are_10s_for_audio_query_and_30s_for_synthesis(self, tmp_path, calls):
+        self._generate(tmp_path)
+        assert [(url.split("?")[0].rsplit("/", 1)[-1], timeout) for url, timeout in calls] == [
+            ("audio_query", 10.0),
+            ("synthesis", 30.0),
+        ]
+
+    def test_env_changes_each_timeout(self, tmp_path, calls, monkeypatch):
+        monkeypatch.setenv("L2_TTS_VOICEVOX_QUERY_TIMEOUT_SEC", "3")
+        monkeypatch.setenv("L2_TTS_VOICEVOX_SYNTH_TIMEOUT_SEC", "7.5")
+        self._generate(tmp_path)
+        assert [timeout for _, timeout in calls] == [3.0, 7.5]
+
+    def test_a_silent_engine_stops_the_call_instead_of_waiting_forever(self, tmp_path, monkeypatch):
+        """実際のソケットで確かめる。接続は受け付けるが、何も返さない Engine。"""
+        import socket
+        import time
+        import urllib.error
+
+        monkeypatch.setenv("L2_TTS_VOICEVOX_QUERY_TIMEOUT_SEC", "0.3")
+        # 保険: 時間切れのない実装でもテストが固まらないよう、ソケット既定の待ちを 3 秒にしておく。
+        # 下の「1.5 秒未満」で、env の 0.3 秒が効いたこと（この保険の 3 秒ではないこと）を見分ける。
+        socket.setdefaulttimeout(3)
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as silent:
+                # accept しなくても、接続は待ち行列に入る。応答だけが返らない。
+                silent.bind(("127.0.0.1", 0))
+                silent.listen(1)
+                started = time.monotonic()
+                with pytest.raises((TimeoutError, urllib.error.URLError)):
+                    self._generate(tmp_path, url=f"http://127.0.0.1:{silent.getsockname()[1]}")
+                assert time.monotonic() - started < 1.5
+        finally:
+            socket.setdefaulttimeout(None)

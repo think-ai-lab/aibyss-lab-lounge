@@ -125,14 +125,19 @@ class TestGetLLMReasoningEffort:
 
 
 class TestGetLLMForAgentKwargs:
-    def test_openai_client_gets_timeout_and_retries(self, monkeypatch):
+    def test_openai_client_gets_timeout_but_no_retries(self, monkeypatch):
+        """OpenAI の Agent だけは L2_LLM_MAX_RETRIES に関わらず再試行しない (時間切れは L2_LLM_TIMEOUT_SEC のまま)。
+
+        WHY: gpt-5.5 は道具の結果を受けた次の step で出力の上限まで考え続けることがあり、同じ入力の再試行も
+        同じく考え続ける。時間切れの後の再試行は待ちを延ばすだけ (最悪 約 85 秒 → 約 45 秒)。
+        """
         monkeypatch.setenv("L2_LLM_TIMEOUT_SEC", "60")
         monkeypatch.setenv("L2_LLM_MAX_RETRIES", "2")
         monkeypatch.setenv("L2_LLM_MAX_OUTPUT_TOKENS", "4096")
         with patch("langchain_openai.ChatOpenAI") as MockChat:
             _get_llm_for_agent("openai", "gpt-x")
         MockChat.assert_called_once_with(
-            model="gpt-x", timeout=60.0, max_retries=2, max_tokens=4096,
+            model="gpt-x", timeout=60.0, max_retries=0, max_tokens=4096,
         )
 
     def test_openai_agent_omits_reasoning_effort(self, monkeypatch):

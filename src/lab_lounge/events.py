@@ -26,6 +26,9 @@ from uuid import uuid4
 import jsonschema
 import jsonschema.protocols
 
+from .degradation import KINDS as _DEGRADED_KINDS
+from .degradation import clean_model, clean_status
+
 
 # ---------------------------------------------------------------------------
 # スキーマ管理
@@ -515,6 +518,61 @@ def build_character_status_update(
         "type": "character.status.update",
         "source": "lab-lounge",
         "payload": payload,
+    }
+    validate_event(event)
+    return event
+
+
+def build_system_degraded(
+    kind: str,
+    count: int,
+    model: str | None,
+    status: int | None,
+    *,
+    stream_id: str,
+    session_id: str,
+    trace_id: str,
+) -> dict[str, Any]:
+    """
+    system.degraded イベントを組み立てて検証する。
+
+    LLM / TTS / OBS / Redis の劣化（失敗の連続）を V2 の /status に知らせるイベント。
+    degradation.py が送る頻度を決め、run_loop の publisher がこの関数で組んで publish する。
+    V2 は種類ごとに最新の状態を持ち、count 0 か 180 秒の更新の無さで帯を消す。OBS の吹き出しには出さない。
+
+    Args:
+        kind:   劣化の種類（degradation.KINDS の 10 種のどれか）
+        count:  連続の回数（0 以上の int）。**0 は回復**
+        model:  失敗した呼び出しのモデル ID。英数字と ``.-_:/`` だけの 64 字までに整え、合わなければ null
+        status: HTTP の status（100〜599 の int）。それ以外は null
+
+    payload は上の 4 項目だけ（例外の本文は入れない。C2 の正史に残るため）::
+
+        {"kind": "router_none", "count": 3, "model": "claude-haiku-4-5", "status": 429}
+
+    Raises:
+        ValueError: kind が 10 種のどれでもない、または count が 0 以上の int でない
+                    （呼び出し側の誤り。degradation.py は正しい値しか渡さない）
+    """
+    if kind not in _DEGRADED_KINDS:
+        raise ValueError(f"知らない劣化の種類です: {kind!r}")
+    if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+        raise ValueError(f"count は 0 以上の int にしてください: {count!r}")
+    event: dict[str, Any] = {
+        "ver": "0.1",
+        "event_id": _new_uuid(),
+        "ts": _now_iso(),
+        "stream_id": stream_id,
+        "session_id": session_id,
+        "trace_id": trace_id,
+        "type": "system.degraded",
+        "source": "lab-lounge",
+        "payload": {
+            "kind": kind,
+            "count": count,
+            "model": clean_model(model),
+            "status": clean_status(status),
+        },
     }
     validate_event(event)
     return event

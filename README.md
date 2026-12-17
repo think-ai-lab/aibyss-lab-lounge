@@ -172,8 +172,10 @@ cp .env.example .env   # 既定値のまま動作する。秘匿値（API キー
 | `chisame` | 波心ちさめ | ちさめさん | Google `gemini-3.1-pro-preview` | irodori VoiceDesign（chisame） |
 | `sakura` | 八重笠さくら | さくらさん | Anthropic `claude-sonnet-4-6` | irodori VoiceDesign（sakura） |
 | `octamaid` | オクタメイド | オクタメイド | 既定（OpenAI） | VOICEVOX（89 / Voidoll） |
-| `ruka` | 坂東ルカ | *(なし)* | 既定（OpenAI） | VOICEPEAK（Frimomen） |
+| `ruka` | 坂東ルカ | *(なし)* | 既定（OpenAI） | irodori VoiceDesign（ruka。声はまだ無い） |
 | `aruka` | アルカ（AIホスト） | アルカさん | 既定（OpenAI） | irodori VoiceDesign（aruka） |
+
+`ruka` は配信者本人のキャラで、声で話す経路を持たない（`characters.py` の `speaks=False`）。呼びかけと挙手の振り分け、協働の相手（`ask_character`）、`preflight` の既定の点検、定型句の WAV づくりから外れている。機械的に話す必要が出たら、本人の声をサンプルに irodori で声を作り、`reference_voices/voices.json` に `ruka` を足してから `speaks` を `True` にする。
 
 VOICEPEAK に戻すには `characters.py` の該当キャラの `tts_provider="voicepeak"` ＋ `tts_voice`（Asumi Ririse / Miyamai Moca / Haruno Sora）を編集する。
 
@@ -308,8 +310,24 @@ uv run python -m lab_lounge.run_loop --no-play
 **前提**:
 - Redis 起動済み（`aibyss-workspace` で `docker compose up -d`）
 - 開発 C2（port 8101 / `c2-dev.db` / `aibyss:events-dev`、`aibyss-coral-chronicle/scripts/run_dev.ps1`。検索に使わない設定なら、止まっていても黄色で知らせて起動する）と V2（port 3200、`aibyss-nautilus-v2/scripts/run_dev.ps1`。別の URL なら `L2_V2_URL` で指す）が稼働
-- 本番 C2（port 8100 / `c2.db`）は過去の本番履歴を読むための副 C2 で、止まっていても起動できる。止まっている間は、検索のたびに副 C2 の分が `L2_C2_RETRIEVER_BUDGET_MS`（既定 600 ms）で打ち切りになり、本番の履歴なしで続く（`preflight --paid` の `c2/readonly` と `memory` は WARN）。本番 C2 を動かさない期間は `.env.dev` の `L2_C2_URL_READONLY` を空にすれば待たずに済む
+- 本番 C2（port 8100 / `c2.db`）は過去の本番履歴を読むための副 C2 で、止まっていても起動できる。止まっている間は、検索のたびに副 C2 の分が `L2_C2_RETRIEVER_BUDGET_MS`（既定 800 ms）で打ち切りになり、本番の履歴なしで続く（`preflight --paid` の `c2/readonly` と `memory` は WARN）。本番 C2 を動かさない期間は `.env.dev` の `L2_C2_URL_READONLY` を空にすれば待たずに済む
 - `.env.dev` を作成済み（`cp .env.dev.example .env.dev`）
+
+#### 故障注入（`--inject-invalid-key`、配信前の確かめ）
+
+API キーが無効になった（課金切れ、失効）ときに、配信で API のエラー文を読み上げず、無音にもならず、キャラの定型句で会話が続くことを、dev で実際に流して確かめる。
+
+```powershell
+# dev の分離値を環境変数へ入れる（.env を読む前に入れる。load_dotenv は既存の値を上書きしない）
+$env:REDIS_STREAM_KEY = "aibyss:events-dev"; $env:L2_C2_URL = "http://127.0.0.1:8101"
+uv run --frozen --all-extras --no-sync python -m lab_lounge.run_loop --wake-backend keyboard --inject-invalid-key openai   # openai / anthropic / google
+# 終わったら窓を閉じるか、Remove-Item Env:REDIS_STREAM_KEY, Env:L2_C2_URL で戻す
+```
+
+- **dev のときだけ受け付ける**: `REDIS_STREAM_KEY` が `aibyss:events-dev` で、かつ `L2_C2_URL` が dev の C2（ポート 8101）を指すときだけ。未設定、空、本番の値のどれかがあれば、何も差し替えずに終了コード 2 で止まる（`run_dev.ps1` は `run_loop` へ追加の引数を渡さないので、上のように直接起動する）。
+- **差し替えるのは、このプロセスの中の環境変数だけ**: `.env` などのファイルは読まず、書かない。プロセスを終えれば元に戻る。値は鍵の形ではない固定の文字列で、差し替えたときは WARNING をログに残す。
+- **提供元の鍵が丸ごと無効になる**: `openai` は本応答に加えて filler、導入セリフ、埋め込み（記憶の検索）も失敗する（STT が openai なら文字起こしも）。`google` は `GOOGLE_API_KEY` と `GEMINI_API_KEY` の両方を差し替える。
+- 見るもの: 定型句が鳴る、V2 の `/status` に赤い帯が出て回復で消える、ログに「エラー:」の読み上げと「Pipeline 失敗」がない。`preflight` には載せない（故障を入れた実行を、配信前の合格に使わないため）。
 
 ### 4. `preflight` — 配信前の点検
 
@@ -361,9 +379,9 @@ Redis と TTS エンジンは要らない（`tts/octamaid` はエンジンがな
 
 TTS まで通すときは `--no-pipeline` を外す。irodori のアンカー音声（`voices.json` と参照音声）は公開していないので、第三者は VOICEVOX を使う `octamaid` で試せる（本応答と filler は OpenAI、TTS は VOICEVOX。router と意図判定の既定は Anthropic）。
 
-**`--paid` が流さない経路**: 本応答が FAIL のキャラは `pipeline` を `SKIP` にします。同じ Agent を通すので情報が増えず、壊れた応答が続くと待ち時間と課金だけが増えるためです。呼び出し側の本応答が FAIL なら、その組の協働も同じ理由で `SKIP` にします。`L2_ENABLE_TOOLS` が無効なら本番は `ask_character` を使わないので、協働も `SKIP` にし、`tools` の WARN で配信前の合格に使えないと知らせます。同じく本番は `retrieve_memory` も使わないので、`embeddings`、`c2`、`memory` も `SKIP` にして課金しません（`L2_ENABLE_RAG` だけが真なら `--static` が「RAG は効きません」と `WARN` で知らせます）。ほかに、ルーティングの対象外の `pipeline/ruka` は常に `SKIP`、別枠のキャラの TTS エンジンが落ちていれば `pipeline` を `SKIP`、無効なフラグの経路（router、filler、Tavily、埋め込み、C2）も `SKIP` です。
+**`--paid` が流さない経路**: 本応答が FAIL のキャラは `pipeline` を `SKIP` にします。同じ Agent を通すので情報が増えず、壊れた応答が続くと待ち時間と課金だけが増えるためです。呼び出し側の本応答が FAIL なら、その組の協働も同じ理由で `SKIP` にします。`L2_ENABLE_TOOLS` が無効なら本番は `ask_character` を使わないので、協働も `SKIP` にし、`tools` の WARN で配信前の合格に使えないと知らせます。同じく本番は `retrieve_memory` も使わないので、`embeddings`、`c2`、`memory` も `SKIP` にして課金しません（`L2_ENABLE_RAG` だけが真なら `--static` が「RAG は効きません」と `WARN` で知らせます）。ほかに、名前を指定して流した `pipeline/ruka`（ルーティングの対象外）は常に `SKIP`、別枠のキャラの TTS エンジンが落ちていれば `pipeline` を `SKIP`、無効なフラグの経路（router、filler、Tavily、埋め込み、C2）も `SKIP` です。
 
-**`memory` の行**: 本番の `retrieve_memory` を、本番の組み立てと予算（`L2_C2_RETRIEVER_BUDGET_MS`、既定 600 ms）で 1 回流します。埋め込み 1 回分（C2 が有効なら C2 側の埋め込みも 1 回分）の課金が増えます。エラー文が返るか seed の検索が例外になると `FAIL`、C2 の打ち切りや HTTP エラーは `WARN` です（理由と ms を出します。1 回の遅さでは止めません）。戻り値は実発話を含むので、ms と件数と出どころの内訳だけを表示します。`c2` の行は 5 秒待って `search_mode` を見るだけなので、予算切れは `memory` でしか見えません。seed の索引（`L2_KB_PATH`、既定 `./data/index`）を読めないことは `--static` の `rag/index` で課金の前に分かります（未構築なら `scripts/build_index.py`）。埋め込みは OpenAI 固定なので、`--characters` で OpenAI のキャラを外しても `OPENAI_API_KEY` を確かめます。
+**`memory` の行**: 本番の `retrieve_memory` を、本番の組み立てと予算（`L2_C2_RETRIEVER_BUDGET_MS`、既定 800 ms）で 1 回流します。埋め込み 1 回分（C2 が有効なら C2 側の埋め込みも 1 回分）の課金が増えます。エラー文が返るか seed の検索が例外になると `FAIL`、C2 の打ち切りや HTTP エラーは `WARN` です（理由と ms を出します。1 回の遅さでは止めません）。戻り値は実発話を含むので、ms と件数と出どころの内訳だけを表示します。`c2` の行は 5 秒待って `search_mode` を見るだけなので、予算切れは `memory` でしか見えません。seed の索引（`L2_KB_PATH`、既定 `./data/index`）を読めないことは `--static` の `rag/index` で課金の前に分かります（未構築なら `scripts/build_index.py`）。埋め込みは OpenAI 固定なので、`--characters` で OpenAI のキャラを外しても `OPENAI_API_KEY` を確かめます。
 
 **`--paid` の副作用**: dev ストリームへ `preflight-<時刻>` の `stream_id` で publish するので、dev の C2 と V2 の HUD に点検の発話が入り、以後の dev の記憶にも混ざりうる。`data/audio/` に WAV が残る（gitignore 済み）。音は鳴らさず、OBS の立ち絵も切り替えない。`--allow-prod` を付けると、これらが本番の正史に恒久的に残る。`L2_DEBUG_ARTIFACTS` と LangSmith への送信は止めて流し、本番で有効なら `flag/*` の行に「この実行では止めています」と出す。
 
@@ -375,20 +393,19 @@ TTS まで通すときは `--no-pipeline` を外す。irodori のアンカー音
 [PASS ] key/openai: set
 [INFO ] url/REDIS_URL: loopback:6379
 [WARN ] stream_context: data/stream_context/current.md は 2026-05-24 更新（160 日前）。今日の話として全キャラの prompt に入ります
-[FAIL*] filler/ruka: gpt-5.4-nano: None が返りました (空応答)
+[FAIL*] filler/aruka: gpt-5.4-nano: None が返りました (空応答)
 [PASS ] memory: 412ms docs=5 c2=2 c2-recent=1 seed=2
 [PASS ] main/mimi: gpt-5.5 7.9s api=chat source=structured_response in=13980 out=210 steps=1 called=-
-[SKIP ] pipeline/ruka: ルーティングの対象外
 [PASS ] collab/sakura->chisame: claude-sonnet-4-6 21.4s steps=2 called=ask_character_tool chunks=2
 
 PASS 36 / FAIL 1 / WARN 2 / SKIP 1 / 本応答の tokens in=52310 out=840
-  FAIL（別枠） filler/ruka
+  FAIL（別枠） filler/aruka
 判定: 合格 (exit 0)
 ```
 
 `api=` は応答が通った API（OpenAI は `chat` か `responses`、他はプロバイダの名前）。`called=` はモデルが呼んだツールで、渡したツールではない（構造化出力の受け取りに使うものは除く）。
 
-`[FAIL*]` の行と要約の「（別枠）」は、終了コードに影響しない FAIL の印で、配信に出ないキャラ（ruka / aruka）などに付く。要約の下に並ぶ `FAIL` が、印のないものを含めて今回の失敗の一覧。
+`[FAIL*]` の行と要約の「（別枠）」は、終了コードに影響しない FAIL の印で、必須でないキャラ（aruka）などに付く。声で話さないキャラ（ruka、`speaks=False`）は、`--characters ruka` と名前を指定しない限り流さない。要約の下に並ぶ `FAIL` が、印のないものを含めて今回の失敗の一覧。
 
 出力は配信中のコンソールや記録に貼られることがあるので、API キーは `set` / `unset` だけで、値、発話本文、接続先の host は表示しない（loopback の `127.0.0.1` などは調査の手がかりなので残す）。API の応答やモデルの出力に由来するエラーも、画面には型と status、短い `type` / `code` / `param` だけを出し、全文は `logs/preflight/`（gitignore 済み）に残す。手元の例外も、文言に載った相手の応答は切り、URL は `<URL>`、設定された接続先の host は `[HOST]`、ホームのパスは `~` と表示する。
 
@@ -397,7 +414,7 @@ PASS 36 / FAIL 1 / WARN 2 / SKIP 1 / 本応答の tokens in=52310 out=840
 - `tts-config/<キャラ>` が FAIL: `L2_IRODORI_VOICES_JSON` の `voices.json` がないか、voice が未登録か、参照音声がないか、JSON の形が違う。既定の場所と `.env.example` の値は作者の環境のものなので、自分の `voices.json` を指す。全文は `logs/preflight/` に残る。LLM の経路だけ確かめるなら `--no-pipeline` で流せる
 - 終了コード 2 で `aibyss:events へ書き込むので止めました`: `--profile dev` なら `.env.dev` がないか `REDIS_STREAM_KEY` の誤り。`--allow-prod` は本番の正史へ書くので、dev の点検で付けない
 - `stream_context` が FAIL: `current.md` が UTF-8 以外で書かれている（PowerShell 5 の `>` など）。本番も起動時に同じ理由で落ちるので、UTF-8 で書き直す
-- `obs` が FAIL: `L2_OBS_WS_URL` の形が不正（port が数字でないなど）。接続の失敗は WARN だが、この形だと本番は起動できない
+- `obs` が WARN で「形が不正です」: `L2_OBS_WS_URL` の形が不正（port が数字でないなど）。本番は OBS 連携を無効にして起動を続ける（立ち絵が動かず、V2 の `/status` に「OBS 未接続」の帯が出る）。`ws://host:port` の形に直す
 - `flag/<設定名>` や `url/<設定名>` の値が読めない: 今の設定で本番が読むものは FAIL、読まないものは WARN（値は表示しない）。`flag/L2_VOICEPEAK_*` のように配信に出ないキャラだけが使うものは `[FAIL*]`
 - `env/quoting` が WARN: ダブルクォートの中の `\r` や `\v` が制御文字に変わっている。`python-dotenv` と `run_*.ps1` で読み方が違うので、パスは引用符を外して書く
 - `run-script/*` が WARN: `run_dev.ps1` / `run_prod.ps1` が起動を拒否する組（dev で `.env.dev` がない、dev で `L2_C2_URL` が `:8100`、prod で `:8101`）
@@ -410,8 +427,9 @@ PASS 36 / FAIL 1 / WARN 2 / SKIP 1 / 本応答の tokens in=52310 out=840
 - `mode/L2_NO_PLAY`: 真だと音声を一切再生しない。`--profile prod` では FAIL、`dev` では WARN
 - `url/L2_TTS_VOICEVOX_URL` が WARN: 末尾の `/` は外す（本番は `//audio_query` へ送る）。`50021` の警告は Windows だけで、macOS / Linux では VOICEVOX の既定のまま使える
 - `pipeline` が WARN: 1 ターンの中で本番が握りつぶした警告があった（記憶の検索や bubble の発行など）。ERROR のログがあれば FAIL になる。行には件数だけを出すので、全文は `logs/preflight/` で読む
+- `pipeline/<キャラ>` や `collab/<組>` が FAIL で「劣化が記録されました（本番なら /status に帯が出ます）: <種類>」: 1 ターンの中で、本番なら V2 の `/status` に赤い帯が出る失敗（Agent のフォールバック、定型句、TTS の失敗、協働先の失敗など。種類は `degradation.py` の `KINDS`）が起きた。声が出ていても FAIL にする。配信前の確かめでは、この種類が 0 であることを見る。理由の全文は `logs/preflight/` のログで読む
 - `pipeline` が FAIL で「音声の長さが 0 です」: TTS エンジンが空の音声を返している。本番の合成は例外にならないので、声が出ないまま 1 ターンが終わる
-- `tavily`、`embeddings`、`memory`、`pipeline` の `TimeoutError: <秒>s を超過`: 相手が応答を止めている。timeout のない経路なので、点検の壁時計で打ち切る（Tavily と埋め込みは 30 秒、1 ターンは 420 秒）
+- `tavily`、`embeddings`、`memory`、`pipeline` の `TimeoutError: <秒>s を超過`: 相手が応答を止めている。timeout のない経路なので、点検の壁時計で打ち切る（Tavily は本番の `web_search` と同じ 8 秒、埋め込みは 30 秒、1 ターンは 420 秒）
 - `model/collab-override` が WARN: `L2_ASK_CHARACTER_MODEL_OVERRIDE` があると、キャラの設定によらず協働先は全員 `L2_LLM_PROVIDER` のこのモデルを使う。意図した設定でなければ消す
 - `uv run` の `--no-sync` を外すと、実行前の同期で壊れた環境が黙って直り、版の検査が意味を失う
 - `import/anthropic` が FAIL で版は一致している: Windows のパス長の上限。anthropic は名前の長いファイルを含むので、`LongPathsEnabled` が無効なら venv のパスは約 126 文字以内に収める（anthropic 0.125 以降の目安。今の lock の 0.89 なら約 154 文字）
@@ -531,9 +549,10 @@ uv run --frozen --all-extras python -m lab_lounge.c2_probe timeouts --label past
 - **キャラクター・ルーティング** (`router.py`) — wake hint → 文字列一致 → LLM router（`L2_USE_LLM_ROUTER`）→ default の優先順で担当キャラを決定。
 - **挙手制自発介入 / Dispatcher** (`dispatcher.py`) — `bg-continuous` 上で「呼ばれていないが自分の関心領域に触れた」発話に対しキャラが自発的に挙手し、ルカが承認/却下する。状態機械は IDLE / RESPONDING / HANDRAISING。承認/却下/lapse（既定 300 秒）で解消し、`bubble.update`（raisehand 系）と `dispatcher.*` イベントで HUD に可視化。`L2_USE_HANDRAISE` で on/off。
 - **CharacterStatusManager** (`character_status.py`) — 全キャラの内部状態を 7 値（READY / THINKING / TOOL_CALLING / RAISEHAND / RAISEHAND_PROGRESSING / RAISEHAND_READY / TALKING）で一元管理。変化時に `character.status.update` を発行し、V2 の `/status` dashboard が可視化する。
-- **Agent モード / MCP ツール** (`graph.py`, `mcp_servers/`) — `L2_ENABLE_TOOLS=true` で LangGraph の ReAct エージェントが `ask_character`（他キャラへ質問）/ `web_search`（Tavily）/ `retrieve_memory`（C2 会話メモリ）を呼ぶ。
+- **Agent モード / MCP ツール** (`graph.py`, `mcp_servers/`) — `L2_ENABLE_TOOLS=true` で LangGraph の ReAct エージェントが `ask_character`（他キャラへ質問）/ `web_search`（Tavily）/ `retrieve_memory`（C2 会話メモリ）を呼ぶ。検索は補助なので、`web_search` は 8 秒（`L2_WEB_SEARCH_TIMEOUT_SEC`）で打ち切り、時間切れや API のエラーでは、エラーの本文を渡さずに「検索できませんでした」と返して会話を続ける。
 - **Retriever** (`retriever.py`) — `LocalRetriever`（seed corpus を numpy コサイン類似度で検索）/ `C2Retriever`（C2 の `/retrieve` を HTTP で叩く）/ `CompositeRetriever`（両者を RRF でマージ）。`L2_ENABLE_RAG` / `L2_USE_C2_RETRIEVER` で構成。
 - **フィラー** (`filler.py`) — 「えーっと」等のつなぎ発話を事前生成・キャッシュし、LLM 応答までの沈黙を埋める。VOICEPEAK キャラは emotion 付き。
+- **失敗のときの定型句と劣化の帯** (`filler.py`, `graph.py`, `degradation.py`) — LLM や TTS が失敗しても（課金切れ、429、拒否、出力の打ち切りなど）、API のエラー文や `None` を読み上げず、無音でターンを消さない。代わりにキャラの定型句（`data/filler_phrases/<slug>.txt` の `[degraded]` の節）を話す。定型句は前もって WAV を作っておけば合成せずに鳴る（`scripts/generate_filler_cache.py`）。失敗の連続は `system.degraded` として V2 の `/status` に赤い帯で出す（OBS の吹き出しには出さない）。
 - **OBS 立ち絵連携** (`obs.py`) — OBS WebSocket でキャラの pose/emotion ソースを切り替え、発話タイミングと同期。
 - **VAD（発話検知）** (`audio_io.py`) — WebRTC VAD（推奨、`aggressiveness` 0–3）または RMS 閾値方式。
 - **配信文脈** (`stream_context.py`) — 「今日の配信内容」を全キャラのシステムプロンプトに重ねる（下記参照）。
@@ -553,8 +572,11 @@ L2 はすべて Event Envelope (v0.1) でラップし、publish 前にスキー�
 | `character.status.update` | キャラ内部状態（7 状態 + metadata） | V2（`/status` dashboard） |
 | `dispatcher.queue.update` | wake_event キュー状態（運用デバッグ用） | V2（デバッグ HUD） |
 | `dispatcher.handraise.update` | 挙手中キャラ + 連続却下 cooldown（運用デバッグ用） | V2（デバッグ HUD） |
+| `system.degraded` | 劣化の帯。payload は `kind` / `count` / `model` / `status` の 4 項目だけ（例外の本文は入れない。`count` 0 は回復） | V2（`/status` の赤い帯）・C2 |
 
 links による因果: `llm.final.links = [utterance.final.event_id]`、`tts.done.links = [llm.final.event_id]`。
+
+`system.degraded` の `kind` は 10 種（`router_none`、`filler_none`、`agent_fallback`、`collab_error`、`empty_response`、`refusal`、`tts_error`、`pipeline_error`、`publish_fail`、`obs_disconnected`）。失敗が始まったときと回復はすぐ、続く間は 30 秒に 1 回まで送り、続いている帯は 60 秒ごとに送り直す（V2 は 180 秒更新の無い帯を消す）。`router_none` と `filler_none` は 2 回続いてから送る。`publish_fail` は Redis が戻った後に、失った件数を 1 回だけ送る。定型句を話したターンの `llm.final` は `answer_mode` が `degraded` になる。協働（`ask_character`）の声の失敗（導入の一言と、協働先の応答）も `tts_error` に数える。協働先の声が一切れも作れなかったときは、caller に「視聴者に届いていない」と中身を返し、話した前提で呼応させない（最初の一切れを最大 30 秒待ってから返す）。
 
 ---
 
@@ -596,6 +618,7 @@ echo "L2_STREAM_CONTEXT_FILE=./data/stream_context/20260506_01.md" >> .env
 - **別のマイク/スピーカーを使う**: `uv run python -c "import sounddevice; print(sounddevice.query_devices())"` で番号を確認し `--device N` または `L2_AUDIO_DEVICE` を指定。
 - **VOICEPEAK が並列実行エラー/クラッシュ**: 1 プロセス制限のためフィラーと本応答が衝突しうる。`L2_VOICEPEAK_RETRY_WAIT_SEC` / `L2_VOICEPEAK_MAX_RETRIES`（既定 1.0s × 8 回）で自動リトライ。
 - **LangSmith 401 警告**: `.env` に `LANGSMITH_TRACING=false` を明示する（`langsmith` は `langgraph` の依存として入る）。
+- **V2 の `/status` に赤い帯が出る / キャラが定型句しか話さない**: LLM や TTS の失敗が続いている印。帯の `kind` と HTTP の `status` で見当を付け（401 / 403 は鍵、429 / 529 は混雑や上限、`refusal` は拒否、`tts_error` は TTS エンジン）、L2 のログの `Agent 実行失敗`、`TTS 合成失敗`、`LLM ルーター: 本文の無い応答です` などの行で理由を読む。原因が消えて成功すれば、帯は回復の知らせで消える（L2 が止まっていても 180 秒で消える）。定型句の WAV が無いキャラは、失敗のときにその場で合成し、TTS も止まっていれば音なしになるので、新しい環境では `scripts/generate_filler_cache.py` を一度流しておく。`[degraded]` の節が無いキャラは音なしで続ける（ログと帯だけ）。
 - **`run_dev.ps1` / `run_prod.ps1` が起動前の確認で止まる**: `接続できません` はサービスが起動していない。`HTTP 503` は起動しているが Redis を読めていない（C2 は `reason=consumer_stale` など、V2 は `redis.sub` と `consumer` に理由が出る）。C2 の `reason=append_failing` は、Redis は読めているが DB に書けていない印。原因（DB の読み取り専用、ディスク不足、ロックなど）を取り除く。C2 は書けなかった発話を ack せずに待って読み直しているので、原因が消えれば再起動しなくても続きから追いつき、503 も消える（C2 の README の `/health` の節を参照）。`'aibyss:events-dev' を読んでいます` は別のモードのサービスが動いているので、止めて起動し直す（V2 のポートは dev と prod で同じ）。`/health が stream を返しません` は古いプロセスなので、同じく起動し直す。`HTTP 200。status が ok でも disabled でもなく` と `JSON でない応答` は、ポートに別のサービスがいる印。`aibyss-workspace/scripts/aibyss.ps1 status` で全体を確かめる。C2 も V2 も置かない構成なら `-SkipHealthCheck`。
 - **`REDIS_STREAM_KEY が未設定か空です` で `run_dev.ps1` が止まる**: `.env.dev` に `REDIS_STREAM_KEY=aibyss:events-dev` を書く（`.env.dev.example` を参照）。止めるのは、未設定だと `bus` が本番の `aibyss:events` へ publish するため。
 
@@ -682,6 +705,7 @@ aibyss-lab-lounge/
   src/lab_lounge/
     events.py             # Event Envelope ビルダー + スキーマ検証
     bus.py                # Redis Streams publisher (XADD)
+    degradation.py        # 劣化（LLM / TTS / Redis などの失敗の連続）を数え、system.degraded で V2 の /status に知らせる
     pipeline.py           # utterance/llm/tts を順に発行
     graph.py              # LangGraph（simple node ｜ ReAct agent）
     llm.py / stt.py / tts.py    # LLM / STT / TTS アダプタ（複数プロバイダ）
@@ -701,6 +725,7 @@ aibyss-lab-lounge/
     observability.py / log_setup.py / debug.py / decision_log.py
     emitter.py / run_once.py / run_loop.py   # 3 つのエントリポイント
     preflight.py          # 配信前の点検（本番経路からは呼ばれない）
+    fault_injection.py    # 故障注入（run_loop --inject-invalid-key。dev のときだけ、API キーをこのプロセスの中で無効な値にする）
     spend.py              # 有料の計測の価格表・支出の記録・上限（本番経路からは呼ばれない）
     replay_set.py         # 判定のリプレイのセット（実走ログから組み直し、確認のファイル）
     replay.py             # 判定のリプレイ（本物の判定の関数をセットにかけ、集計して基準の回と比べる）

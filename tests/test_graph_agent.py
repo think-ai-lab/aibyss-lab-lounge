@@ -577,11 +577,22 @@ class TestRunAgentRecursionLimit:
         """agent.invoke に渡った config を返す (壁時計のガードが別スレッドで invoke(input, config) を呼ぶ)。"""
         return agent.invoke.call_args.args[1]
 
+    @staticmethod
+    def _answer() -> dict:
+        """読み上げられる本文のある Agent の結果。
+
+        WHY 空の messages にしない: 本文の無い応答は失敗としてフォールバックへ流れる (本物の LLM を呼びに行く)。
+        ここで確かめたいのは config だけなので、成功の形にする。
+        """
+        from langchain_core.messages import AIMessage
+
+        return {"messages": [AIMessage(content="応答")]}
+
     def test_default_limit_is_25(self):
         from lab_lounge.graph import _run_agent
 
         agent = MagicMock()
-        agent.invoke.return_value = {"messages": []}
+        agent.invoke.return_value = self._answer()
         _run_agent(agent, "テスト", "model-x")
         assert self._invoked_config(agent)["recursion_limit"] == 25
 
@@ -590,7 +601,7 @@ class TestRunAgentRecursionLimit:
 
         monkeypatch.setenv("L2_AGENT_RECURSION_LIMIT", "7")
         agent = MagicMock()
-        agent.invoke.return_value = {"messages": []}
+        agent.invoke.return_value = self._answer()
         _run_agent(agent, "テスト", "model-x")
         assert self._invoked_config(agent)["recursion_limit"] == 7
 
@@ -599,7 +610,7 @@ class TestRunAgentRecursionLimit:
         from lab_lounge.graph import _run_agent
 
         agent = MagicMock()
-        agent.invoke.return_value = {"messages": []}
+        agent.invoke.return_value = self._answer()
         with patch("lab_lounge.bus.publish"), patch("lab_lounge.pipeline.publish"):
             _run_agent(
                 agent, "テスト", "model-x",
@@ -650,3 +661,180 @@ class TestRunAgentRecursionLimit:
             result = _run_agent(agent, "テスト", "model-x")
         assert result.text == "単一ノードの応答"
         agent.invoke.assert_not_called()
+
+
+def _ai(content="", *, finish=None, stop=None, refusal=None):
+    """Agent の最後の AI メッセージ (本物の AIMessage)。"""
+    from langchain_core.messages import AIMessage
+
+    meta = {}
+    if finish is not None:
+        meta["finish_reason"] = finish
+    if stop is not None:
+        meta["stop_reason"] = stop
+    extra = {"refusal": refusal} if refusal is not None else {}
+    return AIMessage(content=content, response_metadata=meta, additional_kwargs=extra)
+
+
+def _agent_returning(*messages, structured=None) -> MagicMock:
+    agent = MagicMock()
+    result = {"messages": list(messages)}
+    if structured is not None:
+        result["structured_response"] = structured
+    agent.invoke.return_value = result
+    return agent
+
+
+_FALLBACK = LLMResult(
+    text="フォールバックの応答", model="model-x", input_tokens=1, output_tokens=1,
+    latency_ms=1, finish_reason="stop",
+)
+
+
+class TestRunAgentChecksTheReply:
+    """読み上げられない応答は「Agent 実行完了」の行より前に失敗にし、フォールバックへ流す。
+
+    WHY: preflight と probe は「Agent 実行完了」の行を成功として数える。以前は空の応答 (推論で上限を使い切った
+    OpenAI の length) を成功として返し、配信のターンが無音になった。
+    """
+
+    @pytest.mark.parametrize("message", [
+        pytest.param(_ai(""), id="empty"),
+        pytest.param(_ai("", finish="length"), id="empty-length"),
+        pytest.param(_ai([{"type": "thinking", "thinking": "考え", "signature": "s"}], stop="max_tokens"), id="thinking-only"),
+        pytest.param(_ai("途中で切れた答え", finish="length"), id="truncated-text"),
+        pytest.param(_ai('{"response": "切れた JSON', finish="stop"), id="json-fragment"),
+        pytest.param(_ai('{"response": "", "pose": "neutral"}'), id="empty-response-field"),
+        pytest.param(_ai("None"), id="none-text"),
+        pytest.param(_ai("エラー: 検索に失敗しました"), id="error-text"),
+    ])
+    def test_unspeakable_reply_falls_back(self, caplog, message):
+        from lab_lounge.graph import _run_agent
+
+        with patch("lab_lounge.graph.call_llm", return_value=_FALLBACK) as fallback:
+            result = _run_agent(_agent_returning(message), "テスト", "model-x", character_slug="mimi")
+
+        assert result.text == "フォールバックの応答"
+        fallback.assert_called_once()
+        lines = [r.getMessage() for r in caplog.records]
+        assert any(line.startswith("Agent 実行失敗 [character=mimi]") for line in lines)
+        assert not any(line.startswith("Agent 実行完了 ") for line in lines)
+
+    def test_structured_reply_with_tool_call_finish_is_a_success(self):
+        """構造化の応答は最後のメッセージの理由が tool_calls でも完全な応答 (llm.final の finish_reason は stop)。"""
+        from lab_lounge.graph import _get_character_response_schema, _run_agent
+
+        schema = _get_character_response_schema("mimi")
+        agent = _agent_returning(
+            _ai("", finish="tool_calls"), structured=schema(response="わたくしですわ", speed=100, pose="neutral"),
+        )
+
+        with patch("lab_lounge.graph.call_llm") as fallback:
+            result = _run_agent(agent, "テスト", "model-x")
+
+        assert "わたくしですわ" in result.text
+        assert result.finish_reason == "stop"
+        fallback.assert_not_called()
+
+    @pytest.mark.parametrize("message", [
+        pytest.param(_ai([], stop="refusal"), id="anthropic"),
+        pytest.param(_ai("", finish="stop", refusal="I can't help with that."), id="openai"),
+        pytest.param(_ai("", finish="SAFETY"), id="gemini"),
+    ])
+    def test_refusal_is_not_retried_in_the_main_turn(self, message):
+        from lab_lounge import degradation
+        from lab_lounge.graph import _run_agent
+
+        with patch("lab_lounge.graph.call_llm") as fallback:
+            result = _run_agent(_agent_returning(message), "テスト", "model-x", main_turn=True)
+
+        fallback.assert_not_called()
+        assert (result.text, result.degraded) == ("", "refusal")
+        assert degradation.snapshot()["refusal"]["model"] == "model-x"
+
+    def test_refusal_raises_for_the_collaborator(self):
+        """協働先 (main_turn=False) は今までどおり例外にする。ask_character が失敗の道で「応答なし」を返す。"""
+        from lab_lounge import degradation
+        from lab_lounge.graph import _AgentRefused, _run_agent
+
+        with patch("lab_lounge.graph.call_llm") as fallback, pytest.raises(_AgentRefused):
+            _run_agent(_agent_returning(_ai([], stop="refusal")), "テスト", "model-x")
+
+        fallback.assert_not_called()
+        assert "refusal" not in degradation.snapshot(), "協働先の失敗を本応答の帯に数えている (ask_character が collab_error で数える)"
+
+
+class TestFallbackFailure:
+    """フォールバックも失敗したとき。本応答のターンは例外にせず諦め、協働先は今までどおり例外にする。"""
+
+    def test_main_turn_gives_up_with_an_empty_degraded_result(self, caplog):
+        from lab_lounge import degradation
+        from lab_lounge.graph import _run_agent
+
+        agent = MagicMock()
+        agent.invoke.side_effect = RuntimeError("Agent が壊れた")
+        with patch("lab_lounge.graph.call_llm", side_effect=RuntimeError("フォールバックも壊れた")):
+            result = _run_agent(agent, "テスト", "model-x", character_slug="mimi", main_turn=True)
+
+        assert (result.text, result.degraded, result.finish_reason) == ("", "agent_fallback", "error")
+        assert degradation.snapshot()["agent_fallback"]["count"] == 1
+        assert any("フォールバックも失敗しました" in r.getMessage() for r in caplog.records)
+
+    def test_collaborator_still_raises(self):
+        from lab_lounge import degradation
+        from lab_lounge.graph import _run_agent
+
+        agent = MagicMock()
+        agent.invoke.side_effect = RuntimeError("Agent が壊れた")
+        with patch("lab_lounge.graph.call_llm", side_effect=RuntimeError("フォールバックも壊れた")), \
+                pytest.raises(RuntimeError, match="フォールバックも壊れた"):
+            _run_agent(agent, "テスト", "model-x")
+
+        assert "agent_fallback" not in degradation.snapshot()
+
+    def test_refused_fallback_gives_up_as_refusal(self):
+        """フォールバックの応答が拒否 (本文なし、SAFETY など) なら、拒否として諦める。"""
+        from dataclasses import replace
+
+        from lab_lounge import degradation
+        from lab_lounge.graph import _run_agent
+
+        agent = MagicMock()
+        agent.invoke.side_effect = RuntimeError("構造化の読み取りに失敗")
+        refused = replace(_FALLBACK, text="", finish_reason="SAFETY")
+        with patch("lab_lounge.graph.call_llm", return_value=refused):
+            result = _run_agent(agent, "テスト", "model-x", main_turn=True)
+
+        assert (result.text, result.degraded) == ("", "refusal")
+        assert {"agent_fallback", "refusal"} <= set(degradation.snapshot())
+
+    def test_main_turn_success_recovers_the_band(self):
+        from lab_lounge import degradation
+        from lab_lounge.graph import _run_agent
+
+        sent = []
+        degradation.configure(lambda _t, payload: sent.append(payload))
+        broken = MagicMock()
+        broken.invoke.side_effect = RuntimeError("Agent が壊れた")
+        with patch("lab_lounge.graph.call_llm", return_value=_FALLBACK):
+            _run_agent(broken, "テスト", "model-x", main_turn=True)
+        _run_agent(_agent_returning(_ai("答えです")), "テスト", "model-x", main_turn=True)
+
+        assert [(p["kind"], p["count"]) for p in sent] == [("agent_fallback", 1), ("agent_fallback", 0)]
+
+
+class TestRunGraphBuildFailure:
+    def test_build_failure_falls_back(self, monkeypatch):
+        """Agent の組み立ての例外も、run_graph の外へ抜けずにフォールバックへ流れる。"""
+        from lab_lounge import graph
+
+        monkeypatch.setenv("L2_ENABLE_TOOLS", "true")
+
+        def broken(*_args, **_kwargs):
+            raise ValueError("組み立ての失敗")
+
+        monkeypatch.setattr(graph, "_build_agent_graph", broken)
+        with patch("lab_lounge.graph.call_llm", return_value=_FALLBACK):
+            result = graph.run_graph("テスト", model="model-x", provider="openai", character_slug="mimi")
+
+        assert result.text == "フォールバックの応答"

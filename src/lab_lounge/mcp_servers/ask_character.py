@@ -27,6 +27,8 @@ import threading
 import time
 from typing import Any, Callable
 
+from .. import degradation
+
 logger = logging.getLogger(__name__)
 
 # ─── セッションコンテキスト (contextvars) ────────────────────────────
@@ -113,30 +115,75 @@ _bg_cancel_flags: dict[str, threading.Event] = {}
 # テストでは短くする。
 _COLLAB_JOIN_TIMEOUT_SEC = 120.0
 
+# 協働先の声 (応答の TTS) の最初の一切れが再生キューに入るまで、caller へ返すのを待つ上限 (秒)。
+# WHY: いつもの戻り値は「この応答はすでに協働先の声で視聴者に再生されています」と伝える。声づくりが最初から
+#      失敗したのにそう伝えると、caller が視聴者の聞いていない発言を受けて話してしまう。そこで、最初の一切れが
+#      入ったか (または合成が終わったか) を見てから返す。1 切れ目は irodori / VOICEVOX で数秒、VOICEPEAK で
+#      約 22 秒なので、30 秒で切る。切れたら今までどおり返す (遅いだけなら、後から声が流れるため)。
+#      caller の締めの声は協働先の声が流れ終わってから鳴るので、この待ちは多くの場合、聞こえ方に出ない。
+# テストでは短くする。
+_TARGET_FIRST_CHUNK_WAIT_SEC = 30.0
 
-def _is_blank_collab_response(response_text: str | None) -> bool:
-    """協働先の応答に、声にする本文がなければ True を返す。
 
-    構造化 JSON の response が空 ({"response": ""}) のときも空とみなす。TTS と caller へ渡すのは、
-    _parse_voicepeak_json で取り出した本文なので。{"response": null} も空とみなす (_parse_voicepeak_json が
-    str() して "None" になり、そのまま「None」と読み上げてしまうため。preflight の _spoken_problems と同じ扱い)。
+def _collab_response_problem(response_text: str | None) -> str | None:
+    """協働先の応答が、声にできない理由を返す。声にできるなら None を返す。
+
+    次のものは、協働先の声にも caller への戻り値にもしない（失敗として扱う）:
+      - 空、空白だけ、構造化 JSON の response が空 ({"response": ""}) や null ({"response": null})
+      - 切れた JSON ({"response": "切れ ...、max_tokens で切れたもの)、response のない JSON、
+        list の repr (thinking のブロックの list が文字列にされたもの)、「エラー:」で始まる文、文字列の「None」
+    TTS と caller へ渡すのは _parse_voicepeak_json で取り出した本文なので、本文を取り出してから見る。
+    判定は本応答の読み上げの判定 (graph._spoken_text / graph._unspeakable_reason) と同じ。
+    以前は空だけを弾いていたため、切れた JSON の断片が、そのまま協働先の声で読み上げられていた。
 
     Args:
         response_text: 協働先の Agent の生の出力。None は未完了か失敗
 
     Returns:
-        本文が空か空白だけなら True
+        声にできない理由の説明 (ログに出す。応答の本文は含めない)。声にできるなら None
     """
     if not response_text or not response_text.strip():
-        return True
-    from ..tts import _parse_voicepeak_json
+        return "応答が空でした"
+    # 遅延 import: graph は ask_character を読み込む側なので、関数の中で読む（この関数の外でも同じ流儀）
+    from ..graph import _spoken_text, _unspeakable_reason
 
-    try:
-        say_text = _parse_voicepeak_json(response_text)[0]
-    except (TypeError, ValueError):
-        # emotion や speed が数でない JSON。本文の有無はここでは決めず、今までどおり後段へ渡す。
-        return False
-    return say_text.strip() in ("", "None")
+    reason = _unspeakable_reason(_spoken_text(response_text))
+    return None if reason is None else f"読み上げられる本文がありません: {reason}"
+
+
+def _finish_problem(result: Any) -> str | None:
+    """LLMResult の終わった理由が、拒否か出力の上限での打ち切りなら、その説明を返す。普通の終わり方なら None。
+
+    各社の綴りのまま比べる (graph の _REFUSAL_FINISH / _TRUNCATED_FINISH。preflight の点検と同じ集合)。
+    読めない値 (文字列でない、属性がない) は、問題なしとして通す: 判定の都合で、使える応答を捨てない。
+    """
+    from ..graph import _REFUSAL_FINISH, _TRUNCATED_FINISH
+
+    finish = getattr(result, "finish_reason", None)
+    if not isinstance(finish, str):
+        return None
+    if finish in _REFUSAL_FINISH:
+        return f"モデルが応答を拒みました (finish_reason={finish})"
+    if finish in _TRUNCATED_FINISH:
+        return f"応答が出力の上限で切れました (finish_reason={finish})"
+    return None
+
+
+def _collab_reply_text(result: Any) -> str:
+    """協働先の LLMResult から本文を取り出す。拒否と、出力の上限で切れた応答は例外にする。
+
+    WHY: 協働先の Agent は _run_agent が空・打ち切り・拒否を見て、失敗ならフォールバックの単一ノードへ回る。
+         フォールバックとツールなしの単一ノードの応答は、終わった理由を見ないまま本文だけを返していた。
+         構造化 JSON の打ち切りは _collab_response_problem が断片として弾くが、プレーンな文の打ち切りは、
+         途中で切れた文を協働先の声で話してしまう。
+
+    Raises:
+        RuntimeError: 拒否、または出力の上限で切れた応答 (_ask_character_impl の失敗の道へ流れる)
+    """
+    problem = _finish_problem(result)
+    if problem is not None:
+        raise RuntimeError(f"協働先の{problem}")
+    return result.text
 
 
 def _reset_session_state(session_id: str) -> None:
@@ -337,7 +384,6 @@ def _register_tools(mcp):
         - "mimi": ミミ・オクタヴィア（美学・価値観）
         - "chisame": 波心ちさめ（データ・論理）
         - "sakura": 八重笠さくら（感情・心理安全）
-        - "ruka": 坂東ルカ（論点整理・全体調整）
         - "octamaid": オクタメイド（補助・進行）
 
         自分自身の slug は指定しないこと。1 応答で最大 2 回まで。
@@ -353,9 +399,11 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
     協働先は ReAct Agent として実行されるが、ツールセットから ask_character のみ除外
     (再帰防止)。retrieve_memory / web_search は利用可能。
 
-    協働先から応答を得られなかったとき (例外、空の応答、_COLLAB_JOIN_TIMEOUT_SEC 秒の時間切れ) は、
-    協働先の TTS も吹き出しも出さず、caller には「<協働先の表示名>から応答を得られませんでした」とだけ返す
-    (旧実装は「エラー: ...」を協働先の声で読み上げていた)。
+    協働先から応答を得られなかったとき (例外、空の応答、読み上げられない形の応答、拒否、出力の上限での打ち切り、
+    _COLLAB_JOIN_TIMEOUT_SEC 秒の時間切れ) は、協働先の TTS も吹き出しも出さず、caller には
+    「<協働先の表示名>から応答を得られませんでした」とだけ返す (旧実装は「エラー: ...」を協働先の声で読み上げていた)。
+    協働先は定型句も話さない (話すと、caller が実在しない発話に反応してしまう)。
+    失敗は劣化の種類 collab_error に数え (V2 の /status の帯)、応答が得られたら回復を記録する。
     """
     # 遅延 import で循環参照を回避
     from ..characters import get_character, load_system_prompt
@@ -374,6 +422,13 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
     except KeyError:
         logger.warning("未知のキャラクター slug: %s", character_slug)
         return f"エラー: キャラクター '{character_slug}' は存在しません。"
+
+    # 声で話さないキャラ (speaks=False。例: 配信者本人の ruka) には質問しない。
+    # WHY: 協働先の答えは、そのキャラの声で視聴者へ読み上げる。声の無いキャラに答えさせると、合成に
+    #      失敗するか、無い声のまま黙っているのに caller だけが「答えがあった」と受け取ってしまう。
+    if not target_char.speaks:
+        logger.warning("声で話さないキャラ (%s) への ask_character は受け付けません。", character_slug)
+        return f"エラー: {target_char.display_name}は声で話さない設定なので、質問できません。別のキャラクターを指定してください。"
 
     # 呼び出し元キャラの display_name を取得 (質問コンテキスト用)
     try:
@@ -563,12 +618,18 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
                     output_dir=tts_output_dir,
                     on_chunk_ready=_wrapped_intro_chunk_ready,
                 )
+                degradation.record_ok("tts_error")
 
                 # 順序保証 (= 「導入セリフ → 本応答」の合成完了順) は VOICEPEAK FIFO
                 # worker (= tts.py:_voicepeak_worker_fn) の直列合成 + playback queue の
                 # FIFO 投入順 + ask_character.py 冒頭の wait_bg_tts_complete で実現する。
             except Exception as exc:
+                # この行の文言は preflight が協働の TTS の失敗の判定に使う (test_preflight で固定)。
                 logger.warning("導入セリフ TTS 失敗: %s", exc)
+                # 劣化の帯 (V2 の /status) に数える。導入の一言が鳴らないだけなので、caller への戻り値は変えない。
+                degradation.record_failure(
+                    "tts_error", model=caller_char.tts_provider, status=degradation.http_status_of(exc),
+                )
 
     # 4a-5. 協働先 LLM の完了を待つ (導入再生中に並行実行されていたので大部分は完了済み)
     collab_thread.join(timeout=_COLLAB_JOIN_TIMEOUT_SEC)
@@ -576,10 +637,8 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
         failure = f"{_COLLAB_JOIN_TIMEOUT_SEC:g} 秒で終わりませんでした"
     elif collab_error[0] is not None:
         failure = f"{type(collab_error[0]).__name__}: {collab_error[0]}"
-    elif _is_blank_collab_response(collab_result[0]):
-        failure = "応答が空でした"
     else:
-        failure = None
+        failure = _collab_response_problem(collab_result[0])
     if failure is not None:
         # 協働先の声も吹き出しも状態の更新も出さず、caller には応答がなかったことだけを返す。
         # WHY: 旧実装は失敗の文 (「エラー: ...」) を協働先の声で読み上げていた (2026-11-01 の実 API の点検で再現:
@@ -588,10 +647,19 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
         #      戻り値を読む人がいないので、後から終わっても声にはならない。
         #      ログの文言は preflight が協働の失敗の判定に使う (test_preflight で固定)。
         logger.error("ask_character 協働先 Agent 失敗: %s", f"[target={character_slug}] {failure}")
+        # 劣化の帯 (V2 の /status) に数える。例外の本文は渡さない (C2 の正史に残るため)。status は例外の HTTP status
+        # だけ (時間切れや空の応答には無い)。協働先の _run_agent は帯に数えないので、二重にならない。
+        degradation.record_failure(
+            "collab_error", model=model, status=degradation.http_status_of(collab_error[0]),
+        )
         # 導入セリフで相手の名前を出した事実は残るので、次の呼び出しの「直前の相手」は更新する。
         _record_target(session_id, target_char.display_name)
         return f"{target_char.display_name}から応答を得られませんでした"
+    degradation.record_ok("collab_error")
     response_text = collab_result[0]
+
+    # 協働先の声が最初から作れず、視聴者に届かなかったら True (下の 5-c で決める)。caller への戻り値を変える。
+    voice_failed = False
 
     # 5. 協働先の応答を TTS 合成 + 再生キュー投入
     if on_tts_chunk and use_real_tts:
@@ -635,7 +703,7 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
         # 受け止めの一言を経て自然に応答へ繋がる。bridge は事前生成キャッシュから取るため、
         # LLM/TTS のレイテンシも上乗せしない。
         try:
-            from ..filler import select_filler_path
+            from ..filler import copy_for_playback, select_filler_path
             bridge_path, _ = select_filler_path(target_char.slug, "bridge")
             if bridge_path:
                 # Phase 0.5-D-2-α: bridge filler 投入前に cancel_flag check。
@@ -650,6 +718,12 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
                         target_char.slug, session_id,
                     )
                 else:
+                    # キャッシュの WAV は写してから渡す。そのまま渡すと、再生の後始末で
+                    # キャッシュから消える (2026-11 に chisame と octamaid の bridge が消えていた。
+                    # WHY は filler.copy_for_playback を参照)。写せなければ下の except でつなぎを省く。
+                    playback_copy = copy_for_playback(
+                        bridge_path, tts_output_dir, f"bridge_{target_char.slug}",
+                    )
                     # chunk_text を空文字にする理由:
                     #   playback worker (run_loop.py:_run_playback_worker) は task["text"] を
                     #   bubble.update step="speaking" の表示テキストにそのまま流す。
@@ -658,7 +732,7 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
                     #   側で「空文字なら speaking publish をスキップ」して直前の thinking
                     #   テロップを維持させる。
                     on_tts_chunk(
-                        bridge_path.as_uri(),
+                        playback_copy.resolve().as_uri(),
                         "",
                         False,  # is_last=False — 本応答が続く
                         target_char.slug,
@@ -694,6 +768,11 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
         #     に切替
         bg_tts_done = threading.Event()
         first_chunk_seen = [False]
+        # 声の最初の一切れが再生キューに入ったか、合成が終わった (成功・失敗・打ち切りのどれでも) ときに立てる。
+        # caller へ返す前に、これを _TARGET_FIRST_CHUNK_WAIT_SEC まで待つ (定数の WHY を参照)。
+        voice_started_or_ended = threading.Event()
+        chunks_queued = [0]
+        synth_error: list[BaseException | None] = [None]
         # contextvars はバックグラウンドスレッドの context isolation で値が
         # 引き継がれない可能性があるため、ここで値を取得してクロージャ経由で
         # _bg_tts_synthesize に渡す。
@@ -784,6 +863,10 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
                             target_char.slug, exc,
                         )
             on_tts_chunk(url, chunk_text, is_last, character)
+            # 声が再生キューに入った。ここから先の合成の失敗は「途中で切れた」なので、caller への戻り値は変えない
+            # (視聴者は協働先の声を聞き始めている)。
+            chunks_queued[0] += 1
+            voice_started_or_ended.set()
 
         def _bg_tts_synthesize() -> None:
             # Phase 0.5-D-d-6 (= 中間実走 8 回目 take 1-2 hang 調査用ログ追加):
@@ -822,11 +905,17 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
                     output_dir=tts_output_dir,
                     on_chunk_ready=_wrapped_on_chunk_ready,
                 )
+                degradation.record_ok("tts_error")
             except Exception as exc:
                 synthesize_failed = True
+                synth_error[0] = exc
                 logger.warning(
                     "ask_character 協働応答 TTS 合成失敗 (%s): %s",
                     character_slug, exc,
+                )
+                # 劣化の帯 (V2 の /status) に数える。例外の本文は渡さない (status は HTTP の値だけ)。
+                degradation.record_failure(
+                    "tts_error", model=target_char.tts_provider, status=degradation.http_status_of(exc),
                 )
             finally:
                 # Phase 0.5-B-β-3 commit 2: 正常系の READY 反映は playback worker
@@ -859,6 +948,7 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
                     _bg_tts_latency_ms,
                     synthesize_failed, cancelled, threading.active_count(),
                 )
+                voice_started_or_ended.set()
                 bg_tts_done.set()
 
         _register_bg_tts_event(session_id, bg_tts_done)
@@ -867,6 +957,19 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
             "ask_character 協働応答 TTS 合成をバックグラウンド開始: target=%s session=%s",
             character_slug, session_id or "(none)",
         )
+
+        # 5-d. 声の最初の一切れが再生キューに入るか、合成が終わるまで待ってから caller へ返す
+        # (上限 _TARGET_FIRST_CHUNK_WAIT_SEC。WHY は定数を参照)。
+        if not voice_started_or_ended.wait(timeout=_TARGET_FIRST_CHUNK_WAIT_SEC):
+            logger.warning(
+                "協働先の声の最初の一切れが %.0f 秒でできませんでした。今までどおり返します [target=%s]",
+                _TARGET_FIRST_CHUNK_WAIT_SEC, character_slug,
+            )
+        elif synth_error[0] is not None and chunks_queued[0] == 0:
+            voice_failed = True
+            logger.warning(
+                "協働先の声が視聴者に届いていません。caller にそう伝えます [target=%s]", character_slug,
+            )
 
     # Phase 0.5-D-d-6: ask_character return 直前の active_threads を記録。
     # take 1-2 で「return 後 mimi Agent が走らない」現象の原因切り分け用 (= thread
@@ -883,6 +986,10 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
     # response_text は生の構造化 JSON のことがあるため、クリーンな発話文に整形して渡す
     # (= caller の暴走生成を防ぐ。_format_collab_result_for_caller の docstring 参照)。
     caller_name = caller_char.display_name if caller_char else "あなた"
+    if voice_failed:
+        return _format_collab_voice_failed_for_caller(
+            target_char.display_name, caller_name, response_text,
+        )
     return _format_collab_result_for_caller(
         target_char.display_name, caller_name, response_text,
     )
@@ -934,6 +1041,44 @@ def _format_collab_result_for_caller(
     )
 
 
+def _format_collab_voice_failed_for_caller(
+    target_display: str,
+    caller_name: str,
+    response_text: str,
+) -> str:
+    """協働先の声が作れず、視聴者に届かなかったときに、caller(Agent) へ返すツール結果を組み立てる。
+
+    WHY: いつもの戻り値 (_format_collab_result_for_caller) は「この応答はすでに協働先の声で視聴者に
+    再生されています」と伝え、協働先の発言に直接呼応させる。声が出ていないのにそう伝えると、caller は
+    視聴者が聞いていない発言を受けて話してしまう (「さくらの言う◯◯」など)。そこで中身は渡したうえで、
+    話した前提にしないこと、要るなら自分の言葉で短く紹介することを伝え、会話を途切れさせない。
+    声や仕組みの不調には触れさせない (配信でエラーを読み上げない、という方針と同じ)。
+
+    Args:
+        target_display: 協働先キャラの表示名 (例 "八重笠さくら")
+        caller_name:    呼出元キャラの表示名 (例 "ミミ・オクタヴィア")
+        response_text:  協働先 Agent の生出力 (構造化 JSON or プレーン文)
+
+    Returns:
+        caller の Agent に渡すツール結果文字列 (協働先の考え + 振る舞い指示)。
+    """
+    from ..tts import _parse_voicepeak_json
+
+    say_text, _, _, _ = _parse_voicepeak_json(response_text)
+    clean = say_text or response_text  # 抽出が空振りしたら元テキストにフォールバック
+    return (
+        f"【{target_display}の考え（声は視聴者に届いていません）】\n"
+        f"{clean}\n\n"
+        f"【重要な指示】\n"
+        f"- 上記は{target_display}の考えですが、声にできず、視聴者には聞こえていません。\n"
+        f"- {target_display}が話した前提で返さないでください"
+        f"（「{target_display}の言う◯◯」「今の{target_display}の話」のような呼応はしない）。\n"
+        f"- 必要なら、上の内容を{caller_name}として自分の言葉で短く紹介してから"
+        f"（例: 「{target_display}は◯◯と考えているそうです」）、自分の視点・感想を続けてください。\n"
+        f"- 声や機械の不調には触れないでください。"
+    )
+
+
 def _run_collaboration_agent(
     *,
     question: str,
@@ -948,6 +1093,12 @@ def _run_collaboration_agent(
 
     ask_character を除外したツールセット (retrieve_memory + web_search) を持つ。
     BubbleToolCallbackHandler も接続し、ツール呼び出し時の bubble 表示を維持。
+
+    応答の終わり方も見る (_collab_reply_text): 拒否と、出力の上限で切れた応答は、どの経路 (Agent、そのフォールバック、
+    ツールなし、langgraph なし) でも例外にする。読み上げられない本文の判定は、呼び出し側の _collab_response_problem。
+
+    Raises:
+        RuntimeError: 拒否、または出力の上限で切れた応答。ほかの例外は Agent と LLM の呼び出しのもの
     """
     from ..graph import (
         _load_mcp_tools,
@@ -967,7 +1118,7 @@ def _run_collaboration_agent(
             system_prompt=combined_prompt,
             caller_slug=character_slug,
         )
-        return result.text
+        return _collab_reply_text(result)
 
     # ツールセットから ask_character を除外 (再帰防止)
     # ログ強化 L-3: ask_character のターゲット (= target、応答する側) を渡してログ識別
@@ -982,7 +1133,7 @@ def _run_collaboration_agent(
             system_prompt=combined_prompt,
             caller_slug=character_slug,
         )
-        return result.text
+        return _collab_reply_text(result)
 
     # retrieve_memory 用の contextvars をセット (協働先も記憶検索できるように)
     from .retrieve_memory import set_retrieval_context
@@ -1016,7 +1167,30 @@ def _run_collaboration_agent(
         common=common,
         system_prompt=combined_prompt,
     )
-    return result.text
+    return _collab_reply_text(result)
+
+
+def _intro_problem(result: Any, intro: str) -> str | None:
+    """導入セリフが、caller の声にできない理由を返す。声にできるなら None を返す。
+
+    導入セリフは caller の声でそのまま読み上げられる。次のものは使わない:
+      - 拒否、出力の上限で切れた応答 (終わった理由で見る。プレーンな文の打ち切りは、本文だけでは分からない)
+      - 空、切れた JSON、response のない JSON、list の repr、エラー文 (本文で見る。本応答の読み上げの判定と同じ)
+
+    Args:
+        result: call_llm の LLMResult
+        intro:  result.text を strip したもの
+
+    Returns:
+        声にできない理由の説明 (ログに出す。本文は含めない)。声にできるなら None
+    """
+    from ..graph import _spoken_text, _unspeakable_reason
+
+    problem = _finish_problem(result)
+    if problem is not None:
+        return problem
+    reason = _unspeakable_reason(_spoken_text(intro))
+    return None if reason is None else f"読み上げられる本文がありません: {reason}"
 
 
 def _generate_intro(
@@ -1051,7 +1225,8 @@ def _generate_intro(
         previous_target_display:  直前に呼び出した target の display_name (なければ空文字)
 
     Returns:
-        生成された JSON テキスト (emotion 付き)。失敗時は空文字。
+        生成された JSON テキスト (emotion 付き)。声にできない応答 (切れた JSON、エラー文、拒否など) と
+        LLM の失敗のときは固定文 (data/bubble_messages.json の ask_character)。それも読めなければ空文字。
     """
     from ..llm import call_llm
     from ..characters import load_system_prompt
@@ -1120,16 +1295,24 @@ def _generate_intro(
             caller_slug=caller_char.slug,
         )
         intro = result.text.strip()
-        if intro:
+        problem = _intro_problem(result, intro)
+        if problem is None:
             logger.info("導入セリフ生成完了: [%s] %s", caller_char.slug, intro[:80])
             return intro
+        # 声にできない導入セリフは使わず、固定文へ落とす。理由だけを残し、本文はログに載せない。
+        # ログの文言は preflight が読む (test_preflight で固定)。
+        logger.warning("導入セリフ LLM 生成失敗: %s", problem)
     except Exception as exc:
         logger.warning("導入セリフ LLM 生成失敗: %s", exc)
 
-    # フォールバック: 固定テキスト
-    from ..pipeline import _load_bubble_messages
-    fallback = _load_bubble_messages().get(caller_char.slug, {}).get("ask_character", "")
-    return fallback
+    # フォールバック: 固定テキスト。読み込みに失敗しても、導入セリフなしで協働は続ける。
+    try:
+        from ..pipeline import _load_bubble_messages
+        fallback = _load_bubble_messages().get(caller_char.slug, {}).get("ask_character", "")
+    except Exception as exc:  # noqa: BLE001 - 壊れた bubble_messages.json などで、協働の道具を落とさない
+        logger.warning("導入セリフの固定文を読めません: %s", type(exc).__name__)
+        return ""
+    return fallback if isinstance(fallback, str) else ""
 
 
 # 直接呼び出し用のエイリアス

@@ -2,9 +2,10 @@
 router と filler の raw SDK 呼び出しの契約テスト
 
 ``_call_router_llm``（発話の宛先の判定）と ``_call_filler_llm``（待ち時間の独り言）は、LangChain を通さず
-各社の SDK を直接呼ぶ。どちらも例外をすべて None に変えるので、SDK の更新で壊れても配信は止まらず、
-判定がパターンマッチへ、フィラーが定型文へ黙って落ちる。ここでは本物の SDK を偽の LLM サーバへ向けて、
-次の 2 種類を確かめる。
+各社の SDK を直接呼ぶ。どちらも失敗をすべて None に変えるので、SDK の更新で壊れても配信は止まらず、
+判定がパターンマッチへ、フィラーが定型文へ落ちる。その代わり、本文の無い応答は理由（stop_reason /
+finish_reason）をログに出し、2 回続くと V2 の帯（router_none / filler_none）に出す。ここでは本物の SDK を
+偽の LLM サーバへ向けて、次の 2 種類を確かめる。
 
 - 挙動のテスト: 今の正常な結果が出る。SDK の更新で壊れたら赤くなる
 - 方針のテスト: 送ってはいけないものを送らない、壊れた応答で黙らない。直すまで xfail(strict) にする。
@@ -22,6 +23,7 @@ from typing import Any, Callable
 
 import pytest
 
+from lab_lounge import degradation
 from lab_lounge.filler import _call_filler_llm
 from lab_lounge.router import _call_router_llm
 
@@ -118,12 +120,8 @@ def test_anthropic_http_400_returns_none_with_log(fake_llm, caplog):
 # ─── 方針のテスト ─────────────────────────────────────────────────
 
 
-@pytest.mark.xfail(
-    raises=AssertionError,
-    reason="CL-04: content[0] だけを読むので、先頭が thinking だと本文を取れない。type が text のブロックを探して読む",
-)
 def test_anthropic_thinking_first_reads_the_text_block(fake_llm):
-    """先頭が thinking でも、本文のブロックを読んで返す。"""
+    """先頭が thinking でも、本文のブロックを読んで返す（CL-04）。"""
     fake_llm.scene("anthropic", "thinking_first", text="  Mimi\n")
 
     results = _call_both(_PROVIDERS["anthropic"]["model"])
@@ -132,23 +130,32 @@ def test_anthropic_thinking_first_reads_the_text_block(fake_llm):
     assert results["filler"] == "Mimi", f"filler: {results['filler']!r}"
 
 
-@pytest.mark.xfail(
-    raises=AssertionError,
-    reason="CL-04: 本文の無い応答を AttributeError で None に変え、stop_reason を捨てる。None を返し、ログに stop_reason=max_tokens の形で出す",
-)
 def test_anthropic_thinking_only_max_tokens_logs_stop_reason(fake_llm, caplog):
-    """thinking だけで出力の上限に達したら、None を返し、stop_reason（max_tokens）をログに出す。"""
+    """thinking だけで出力の上限に達したら、None を返し、stop_reason（max_tokens）をログに出す（CL-04）。"""
     fake_llm.scene("anthropic", "thinking_only_max_tokens")
 
     _assert_silent_none_is_explained(_call_both(_PROVIDERS["anthropic"]["model"]), caplog, "stop_reason=max_tokens")
 
 
-@pytest.mark.xfail(
-    raises=AssertionError,
-    reason="CL-06: content が空の拒否を IndexError で None に変え、refusal を捨てる。None を返し、ログに stop_reason=refusal の形で出す",
-)
+def test_anthropic_partial_text_with_max_tokens_is_a_success(fake_llm, caplog):
+    """本文の途中で上限に達しても、本文があれば成功（失敗にしてはいけない負例）。
+
+    WHY: router は max_tokens=20 で答えの先頭の語を読み、後段が先頭の語で判定する（tests/test_router.py の
+         「理由付きの答え」の形）。上限で切れたことを失敗にすると、正常の判定がパターンマッチへ黙って落ちる。
+    """
+    fake_llm.scene("anthropic", "partial_max_tokens", text=" None\n\n**理由**: 発話が問題提起の段階で、具")
+
+    results = _call_both(_PROVIDERS["anthropic"]["model"])
+
+    assert results["router"] == "none\n\n**理由**: 発話が問題提起の段階で、具"
+    assert results["filler"] == "None\n\n**理由**: 発話が問題提起の段階で、具"
+    for which in _LOGGERS:
+        assert not any("stop_reason=" in line for line in _warnings_of(caplog, which)), which
+    assert not {"router_none", "filler_none"} & set(degradation.snapshot()), "成功を失敗として数えている"
+
+
 def test_anthropic_refusal_logs_stop_reason(fake_llm, caplog):
-    """拒否（content が空）なら、None を返し、stop_reason（refusal）をログに出す。"""
+    """拒否（content が空）なら、None を返し、stop_reason（refusal）をログに出す（CL-06）。"""
     fake_llm.scene("anthropic", "refusal")
 
     _assert_silent_none_is_explained(_call_both(_PROVIDERS["anthropic"]["model"]), caplog, "stop_reason=refusal")
@@ -168,23 +175,61 @@ def test_anthropic_does_not_send_temperature(fake_llm):
         assert "temperature" not in req.body, f"{which}: temperature={req.body['temperature']!r}"
 
 
-@pytest.mark.xfail(
-    raises=AssertionError,
-    reason="OAI-05: 本文が空で length の応答を、router は空文字で返し、filler は黙って None にする。None を返し、ログに finish_reason=length の形で出す",
-)
 def test_openai_empty_length_logs_finish_reason(fake_llm, caplog):
-    """推論で上限を使い切って本文が空なら、None を返し、finish_reason（length）をログに出す。"""
+    """推論で上限を使い切って本文が空なら、None を返し、finish_reason（length）をログに出す（OAI-05）。"""
     fake_llm.scene("openai", "empty_length")
 
     _assert_silent_none_is_explained(_call_both(_PROVIDERS["openai"]["model"]), caplog, "finish_reason=length")
 
 
-@pytest.mark.xfail(
-    raises=AssertionError,
-    reason="GEM-01, GEM-13: resp.text が None の応答を AttributeError で None に変え、finishReason を捨てる。None を返し、ログに finish_reason=MAX_TOKENS の形で出す",
-)
+def test_openai_refusal_logs_the_refusal(fake_llm, caplog):
+    """拒否（content が null、message.refusal に拒否の文）なら、None を返し、refusal=true をログに出す。
+
+    WHY refusal=true を足す: Chat Completions の拒否は finish_reason が stop のままなので、理由だけでは
+    「本文の無い普通の応答」と見分けられない。拒否の文面そのものはログに出さない。
+    """
+    fake_llm.scene("openai", "refusal")
+
+    results = _call_both(_PROVIDERS["openai"]["model"])
+
+    _assert_silent_none_is_explained(results, caplog, "refusal=true")
+    _assert_silent_none_is_explained(results, caplog, "finish_reason=stop")
+
+
 def test_google_max_tokens_without_text_logs_finish_reason(fake_llm, caplog):
-    """上限に達して本文が無ければ、None を返し、finishReason（MAX_TOKENS）をログに出す。"""
+    """上限に達して本文が無ければ、None を返し、finishReason（MAX_TOKENS）をログに出す（GEM-01, GEM-13）。"""
     fake_llm.scene("google", "max_tokens_no_text")
 
     _assert_silent_none_is_explained(_call_both(_PROVIDERS["google"]["model"]), caplog, "finish_reason=MAX_TOKENS")
+
+
+def test_google_safety_logs_finish_reason(fake_llm, caplog):
+    """安全上の理由で止められて本文が無ければ、None を返し、finishReason（SAFETY）をログに出す。"""
+    fake_llm.scene("google", "safety")
+
+    _assert_silent_none_is_explained(_call_both(_PROVIDERS["google"]["model"]), caplog, "finish_reason=SAFETY")
+
+
+@pytest.mark.parametrize("provider", list(_PROVIDERS))
+def test_two_failures_in_a_row_reach_the_band_and_recover(fake_llm, provider):
+    """router と filler の失敗は、2 回続くと system.degraded（router_none / filler_none）として送られ、成功で回復する。
+
+    WHY 2 回: 1 回だけの失敗は普段も起きうる（呼び出し元はパターンマッチや定型のフィラーへ落ちるので、声は止まらない）。
+    WHY status を見る: 帯で「課金切れ（4xx）か、混雑（429 / 529）か」を見分けるため。例外の本文は送らない。
+    """
+    sent: list[dict] = []
+    degradation.configure(lambda _event_type, payload: sent.append(payload))
+    model = _PROVIDERS[provider]["model"]
+    fake_llm.scene(provider, "http_error", status=400, message="fake bad request")
+
+    _call_both(model)
+    assert sent == [], "1 回目で送っている"
+    _call_both(model)
+
+    assert sorted(sent, key=lambda p: p["kind"]) == [
+        {"kind": "filler_none", "count": 2, "model": model, "status": 400},
+        {"kind": "router_none", "count": 2, "model": model, "status": 400},
+    ]
+    fake_llm.scene(provider, "ok", text="mimi")
+    _call_both(model)
+    assert sorted((p["kind"], p["count"]) for p in sent[2:]) == [("filler_none", 0), ("router_none", 0)]

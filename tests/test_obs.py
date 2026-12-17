@@ -168,6 +168,124 @@ class TestInitObs:
         assert call_kwargs["port"] == 4455
 
 
+class TestInitObsMalformedUrl:
+    """URL の形が崩れていても起動を止めない。OBS は立ち絵のための任意の連携なので、無効にして続ける。
+
+    WHY: _parse_ws_url は port が数字でないなどで ValueError になる。以前は try の外にあり、
+         run_loop の起動が止まっていた（配信の主機能が動くのに、立ち絵の設定の誤字 1 つで始められない）。
+    """
+
+    @pytest.mark.parametrize("url", [
+        "ws://127.0.0.1:abc",    # port が数字でない
+        "ws://127.0.0.1:99999",  # port が範囲外
+        "ws://[::1",             # IPv6 の括弧が閉じていない（urlparse の時点で ValueError）
+        "ws://host:-1",
+    ])
+    def test_startup_is_not_stopped(self, monkeypatch, url):
+        monkeypatch.setenv("L2_OBS_WS_URL", url)
+        mock_obsws = MagicMock()
+
+        with patch.dict(sys.modules, {"obsws_python": mock_obsws}):
+            obs_mod.init_obs()  # 例外にならない
+
+        mock_obsws.ReqClient.assert_not_called()
+        assert obs_mod._client is None
+        assert obs_mod._connected is False
+        assert obs_mod._init_attempted is True
+
+    def test_log_does_not_leak_host_port_or_the_value(self, monkeypatch, caplog):
+        """ValueError の文面には port の文字列が入る。型の名前だけをログへ出す。"""
+        monkeypatch.setenv("L2_OBS_WS_URL", "ws://192.0.2.101:abc")
+        monkeypatch.setenv("L2_OBS_WS_PASSWORD", "secretpass123")
+
+        with patch.dict(sys.modules, {"obsws_python": MagicMock()}):
+            with caplog.at_level("INFO", logger="lab_lounge.obs"):
+                obs_mod.init_obs()
+
+        all_messages = " ".join(r.getMessage() for r in caplog.records)
+        assert "192.0.2.101" not in all_messages
+        assert "abc" not in all_messages
+        assert "secretpass123" not in all_messages
+        assert "L2_OBS_WS_URL" in all_messages and "ValueError" in all_messages
+        assert any(r.levelname == "WARNING" for r in caplog.records)
+
+
+class TestInitObsDegradation:
+    """init_obs の結果を obs_disconnected として数える（V2 の /status の帯「OBS 未接続」）。
+
+    設定したのに繋がっていない状態だけを数える。URL を設定していない（OBS を使わない）のは、選んだ状態なので数えない。
+    """
+
+    @staticmethod
+    def _sent() -> list[dict]:
+        """degradation の送信先を、payload を集めるだけの関数にして返す。"""
+        from lab_lounge import degradation
+
+        sent: list[dict] = []
+        degradation.configure(lambda event_type, payload: sent.append(payload))
+        return sent
+
+    @staticmethod
+    def _down() -> dict:
+        return {"kind": "obs_disconnected", "count": 1, "model": None, "status": None}
+
+    def test_malformed_url_is_counted(self, monkeypatch):
+        sent = self._sent()
+        monkeypatch.setenv("L2_OBS_WS_URL", "ws://127.0.0.1:abc")
+        with patch.dict(sys.modules, {"obsws_python": MagicMock()}):
+            obs_mod.init_obs()
+        assert sent == [self._down()]
+
+    def test_connection_failure_is_counted(self, monkeypatch):
+        sent = self._sent()
+        monkeypatch.setenv("L2_OBS_WS_URL", "ws://localhost:4455")
+        mock_obsws = MagicMock()
+        mock_obsws.ReqClient.side_effect = ConnectionRefusedError("refused")
+        with patch.dict(sys.modules, {"obsws_python": mock_obsws}):
+            obs_mod.init_obs()
+        assert sent == [self._down()]
+
+    def test_missing_package_is_counted(self, monkeypatch):
+        """URL を設定しているのに obsws-python がなければ、立ち絵は動かない。"""
+        sent = self._sent()
+        monkeypatch.setenv("L2_OBS_WS_URL", "ws://localhost:4455")
+        with patch.dict(sys.modules, {"obsws_python": None}):  # None を入れると、その import は ImportError になる
+            obs_mod.init_obs()
+        assert sent == [self._down()]
+
+    def test_unset_url_is_not_counted(self, monkeypatch):
+        """OBS を使わない構成（ダミー起動、OBS のない開発機）で、赤い帯を出さない。"""
+        from lab_lounge import degradation
+
+        sent = self._sent()
+        monkeypatch.delenv("L2_OBS_WS_URL", raising=False)
+        obs_mod.init_obs()
+        assert sent == [] and degradation.snapshot() == {}
+
+    def test_success_sends_nothing(self, monkeypatch):
+        from lab_lounge import degradation
+
+        sent = self._sent()
+        monkeypatch.setenv("L2_OBS_WS_URL", "ws://localhost:4455")
+        mock_obsws = MagicMock()
+        with patch.dict(sys.modules, {"obsws_python": mock_obsws}):
+            obs_mod.init_obs()
+        assert sent == [] and degradation.snapshot() == {}
+
+    def test_reconnecting_sends_the_recovery(self, monkeypatch):
+        """disconnect_obs の後の再接続が通れば、count 0（回復）を送って帯を消す。"""
+        sent = self._sent()
+        monkeypatch.setenv("L2_OBS_WS_URL", "ws://localhost:4455")
+        failing = MagicMock()
+        failing.ReqClient.side_effect = ConnectionRefusedError("refused")
+        with patch.dict(sys.modules, {"obsws_python": failing}):
+            obs_mod.init_obs()
+        obs_mod.disconnect_obs()
+        with patch.dict(sys.modules, {"obsws_python": MagicMock()}):
+            obs_mod.init_obs()
+        assert sent == [self._down(), {"kind": "obs_disconnected", "count": 0, "model": None, "status": None}]
+
+
 # ─── set_pose ────────────────────────────────────────────────────
 
 

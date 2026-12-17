@@ -42,6 +42,16 @@ class TestGetCharacter:
         config = get_character("ruka")
         assert config.wake_word is None
 
+    def test_ruka_does_not_speak_and_uses_irodori(self):
+        """ruka は配信者本人のキャラ。声はまだ無いので話す経路を閉じ、声の設定はほかのキャラと同じ irodori にそろえる。"""
+        config = get_character("ruka")
+        assert config.speaks is False
+        assert (config.tts_provider, config.tts_voice) == ("irodori_vd", "ruka")
+
+    def test_every_other_character_speaks(self):
+        """speaks=False は ruka だけ (ほかのキャラは、協働の相手や preflight の対象から外れてはいけない)。"""
+        assert [c.slug for c in get_all_characters() if not c.speaks] == ["ruka"]
+
     def test_character_has_tts_config(self):
         config = get_character("octamaid")
         assert config.tts_provider == "voicevox"

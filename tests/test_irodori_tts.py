@@ -599,6 +599,21 @@ class TestNormalizeDecimals:
     def test_multiple_decimals_in_text(self):
         assert tts_mod._normalize_decimals("5.5と3.1") == "5てんごと3てんいち"
 
+    @pytest.mark.parametrize("text", [
+        "３.１４",             # 全角の数字。以前は \d が当たり、カナ表の KeyError でそのターンの合成が落ちた
+        "円周率は３．１４です",  # 全角のピリオドは小数点として扱わない
+        "3.１４",              # 小数部だけが全角
+        "３.14",               # 整数部だけが全角。ASCII の数字どうしだけを対象にするので変えない
+        "٣.١٤",                # アラビア・インドの数字。\d は Unicode の数字にも当たる
+    ])
+    def test_non_ascii_digits_pass_through_without_raising(self, text):
+        """ASCII の数字どうしだけを小数として読む。ほかの数字は変換せず、そのまま通す（例外にしない）。"""
+        assert tts_mod._normalize_decimals(text) == text
+
+    def test_non_ascii_digits_next_to_a_real_decimal_do_not_stop_it(self):
+        """同じ文に全角の数字があっても、ASCII の小数は読み替える。"""
+        assert tts_mod._normalize_decimals("３.１４と2.5") == "３.１４と2てんご"
+
 
 class TestGenerateSecondsPayload:
     def test_posts_seconds_when_given(self, tmp_path, monkeypatch):
