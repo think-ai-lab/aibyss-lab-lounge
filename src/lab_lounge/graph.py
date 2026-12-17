@@ -125,8 +125,13 @@ def _get_llm_for_agent(provider: str, model: str):
         from langchain_google_genai import ChatGoogleGenerativeAI
         # google genai は max_retries=0 を「デフォルト(5 回)」と解釈するため、
         # 0 を避けて最低 1 を渡す (明示的に有限回へ抑える)。
+        # WHY temperature を書く: langchain-google-genai 4.2.1 は、指定が無いと Gemini 3 に 1.0 を埋めて送っていた。
+        # 4.3 から埋めなくなったので、ライブラリの版で送る中身が変わらないように、ここで決める。
+        # Gemini 4 系へ替えるときは、llm._call_google の同じ値と一緒に外す (4 系はこの値を使わず、
+        # Google は今後 400 にすると案内している)。
         kwargs: dict[str, Any] = {
             "model": model, "timeout": timeout, "max_retries": max(1, max_retries),
+            "temperature": 1.0,
         }
         if max_out is not None:
             kwargs["max_output_tokens"] = max_out

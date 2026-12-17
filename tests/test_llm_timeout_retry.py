@@ -173,9 +173,10 @@ class TestGetLLMForAgentKwargs:
         with patch("langchain_google_genai.ChatGoogleGenerativeAI") as MockChat:
             _get_llm_for_agent("google", "gemini-x")
         # google は param 名が max_output_tokens (max_tokens ではない)。
+        # temperature は 1.0 を明示する (ライブラリの版で送る中身を変えないため)。
         # reasoning_effort は渡さない (OpenAI 専用パラメータ)。
         MockChat.assert_called_once_with(
-            model="gemini-x", timeout=60.0, max_retries=2, max_output_tokens=4096,
+            model="gemini-x", timeout=60.0, max_retries=2, temperature=1.0, max_output_tokens=4096,
         )
         assert "reasoning_effort" not in MockChat.call_args.kwargs
 
