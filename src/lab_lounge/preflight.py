@@ -1037,17 +1037,20 @@ def _check_keys(report: Report, providers: set[str], file_names: set[str]) -> No
         targets.add("tavily")
     for provider in sorted(targets):
         names = _PROVIDER_KEYS.get(provider, ())
-        # 本番の LangChain は最初に定義された名前だけを読む。空の GOOGLE_API_KEY は GEMINI_API_KEY を隠し、
-        # Agent の構築が ValidationError で落ちる（raw の genai は空を飛ばすので、filler だけは動く）。
         first = next((name for name in names if name in os.environ), None)
         present = [first] if first and os.environ[first] else []
         if not present:
-            status = "FAIL" if real_llm else "WARN"
-            if any(os.environ.get(name) for name in names):
-                # キーはあるので、足すのではなく空の行を消す必要がある。
-                report.add(f"key/{provider}", status, f"unset ({first} が空で、残りの名前は読まれません。この行を消してください)")
+            # 先の名前が空で、後ろの名前にキーがある形（空の GOOGLE_API_KEY と GEMINI_API_KEY）。langchain-google-genai も
+            # google-genai も空の名前を飛ばして読むので、本番は動く。止めずに、空の行を消すよう知らせる。
+            # 空白だけの値は、送ると空のキーになるので、ここではキーと数えない。
+            fallback = next((name for name in names if os.environ.get(name, "").strip()), None)
+            if fallback is None:
+                report.add(f"key/{provider}", "FAIL" if real_llm else "WARN", f"unset ({' / '.join(names)})")
             else:
-                report.add(f"key/{provider}", status, f"unset ({' / '.join(names)})")
+                detail = f"set（{first} が空なので、{fallback} を使います。空の行は消してください"
+                if file_names and fallback not in file_names:
+                    detail += f"。{fallback} は env ファイルになく、親プロセスから継承"
+                report.add(f"key/{provider}", "WARN", detail + "）")
         elif file_names and not any(name in file_names for name in present):
             report.add(f"key/{provider}", "WARN", "set（env ファイルになく、親プロセスから継承）")
         else:

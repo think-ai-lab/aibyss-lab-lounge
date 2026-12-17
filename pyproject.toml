@@ -24,7 +24,9 @@ llm = [
     "python-dotenv>=1.0",
 ]
 llm-google = [
-    "langchain-google-genai>=2.0",
+    # 4.6 は、空の GOOGLE_API_KEY を飛ばして GEMINI_API_KEY を読む（4.2 は読まずに止まる）。
+    # preflight の key/google の判定が、この読み方を前提にしている。
+    "langchain-google-genai>=4.6",
     "python-dotenv>=1.0",
 ]
 llm-anthropic = [
@@ -84,6 +86,18 @@ obsws = [
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/lab_lounge"]
+
+[tool.uv]
+# uv lock が版を選ぶときの上限。間接に入る部品にも効く。上げるときは、横の理由を片付けてから外す。
+constraint-dependencies = [
+    # anthropic 1.x では、SDK から temperature の引数が無くなる。router と filler は temperature を送っている。
+    "anthropic<1",
+    # 協働先が使う create_react_agent は、langgraph 2.0 で消える予定。協働先を create_agent へ乗り換えたら外す。
+    "langgraph<2",
+    # openai 2.52 から、Retry-After に従う上限が 60 秒から 120 秒になる。429 のときに、つなぎの言葉、導入セリフ、
+    # router、書き起こしが最大 2 分黙りうる。openai 3 へは、L2 の側でこれに備えてから上げる。
+    "openai<2.52",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

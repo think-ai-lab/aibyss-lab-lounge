@@ -16,6 +16,7 @@
       "x-stainless-lang",
       "x-stainless-os",
       "x-stainless-package-version",
+      "x-stainless-raw-response",
       "x-stainless-read-timeout",
       "x-stainless-retry-count",
       "x-stainless-runtime",
