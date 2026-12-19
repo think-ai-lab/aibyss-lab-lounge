@@ -1118,6 +1118,69 @@ class TestRunLoopBgContinuousWiring:
         assert manager is not None
         assert isinstance(manager, CharacterStatusManager)
 
+    def test_startup_logs_persona_hashes_once(self, monkeypatch, caplog):
+        """起動時に、声で話すキャラ全員の人格のハッシュを、実行ログへ 1 行だけ出す。
+
+        WHY: 食べ比べや聴き比べの記録に、どの版の設定文で話したかを残すため。
+        出すのはハッシュだけで、本文は出さない (本文が出ないことは test_persona_hash.py で固定)。
+        """
+        import logging
+
+        from lab_lounge import characters
+        from lab_lounge.run_loop import run_loop
+
+        self._setup_spies(monkeypatch)
+        caplog.set_level(logging.INFO, logger="lab_lounge.run_loop")
+
+        run_loop(
+            max_turns=0,
+            wake_backend="bg-continuous",
+            wake_timeout=0.1,
+        )
+
+        messages = [r.getMessage() for r in caplog.records if r.name == "lab_lounge.run_loop"]
+        lines = [m for m in messages if m.startswith("人格のハッシュ")]
+        assert len(lines) == 1, f"起動時の人格のハッシュの行が 1 行でない: {lines}"
+        # 登録の「声で話す」キャラ全員が、ハッシュ付きで出る (登録の中身には依存しない)
+        for config in characters.get_all_characters():
+            if config.speaks:
+                assert f"{config.slug} persona=" in lines[0], config.slug
+        # セッション開始の行より後に出る (起動の記録が続けて読めるように)
+        start = next(i for i, m in enumerate(messages) if m.startswith("run_loop セッション開始"))
+        assert messages.index(lines[0]) > start
+
+    def test_startup_goes_on_even_when_persona_hashing_fails(self, monkeypatch, caplog):
+        """人格のハッシュの計算が全員ぶん失敗しても、起動は止まらない。
+
+        WHY: 記録のための補助で、配信の起動を止めてはいけない。失敗した人は unavailable と書かれ、
+        例外の文言 (設定文の中身が入りうる) は出ない。
+        """
+        import logging
+
+        from lab_lounge import persona_hash
+        from lab_lounge.run_loop import run_loop
+
+        listener_start_kwargs, _ = self._setup_spies(monkeypatch)
+
+        def broken(_slug):
+            raise RuntimeError("SENTINEL-do-not-print")
+
+        monkeypatch.setattr(persona_hash, "persona_hashes", broken)
+        caplog.set_level(logging.INFO, logger="lab_lounge.run_loop")
+
+        run_loop(
+            max_turns=0,
+            wake_backend="bg-continuous",
+            wake_timeout=0.1,
+        )
+
+        # 起動は、listener の開始まで進んだ
+        assert "on_wake_detected" in listener_start_kwargs
+        lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("人格のハッシュ")]
+        assert len(lines) == 1
+        assert "unavailable(RuntimeError)" in lines[0]
+        assert "SENTINEL-do-not-print" not in lines[0]
+
 
 # ─── Phase 0.5-A フェーズ 7 (BG LLM + handraise 再生統合) ──────────
 

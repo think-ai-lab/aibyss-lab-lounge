@@ -712,6 +712,7 @@ aibyss-lab-lounge/
     audio_io.py           # 録音・再生・VAD
     router.py             # キャラクター・ルーティング
     characters.py         # キャラクターレジストリ
+    persona_hash.py       # 人格（設定文と Skills）のハッシュ。run_loop の起動時に、どの版で話すかを実行ログへ 1 行出す（probe も使う）
     wake_word.py          # Porcupine / speech / continuous バックエンド
     dispatcher.py         # 挙手・承認の状態機械
     character_status.py   # CharacterStatusManager（7 状態）
