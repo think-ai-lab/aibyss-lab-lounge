@@ -1016,7 +1016,7 @@ def _format_collab_result_for_caller(
     target_call_name: str,
     caller_name: str,
     response_text: str,
-    ruka_call_name: str = "ルカ",
+    ruka_call_name: str,
 ) -> str:
     """ask_character の協働応答を caller(Agent) へ返すツール結果文字列を組み立てる。
 
@@ -1033,7 +1033,8 @@ def _format_collab_result_for_caller(
         target_call_name: 協働先キャラの、caller (話し手) からの呼び方 (例 "ちさめ"。characters.get_call_name で引く)
         caller_name:      呼出元キャラの表示名 (例 "ミミ・オクタヴィア")。「〜として述べてください」の自称で使う
         response_text:    協働先 Agent の生出力 (構造化 JSON or プレーン文)
-        ruka_call_name:   caller からの配信者ルカの呼び方 (例 "ルカ"、さくらなら "ルカさん")
+        ruka_call_name:   caller からの配信者ルカの呼び方 (例 "ルカ"、さくらなら "ルカさん"。characters.get_call_name で引く)。
+                          既定値は持たない: 省略できると、さくらさんにも「ルカ」と書いた文が黙って出てしまうため
 
     Returns:
         caller の Agent に渡すツール結果文字列 (クリーンな発話文 + 振る舞い指示)。

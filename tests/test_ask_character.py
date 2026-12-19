@@ -6,6 +6,7 @@ Phase 3: AITuber 掛け合い
 
 import contextlib
 import logging
+import re
 import threading
 import time
 from pathlib import Path
@@ -1835,6 +1836,23 @@ def _skip_unless_registered(*slugs: str) -> None:
             pytest.skip(f"{slug} は登録にない (アルカを登録しない branch など)")
 
 
+def _speaking_pairs(*, with_unknown_caller: bool) -> list[tuple[str, str]]:
+    """登録にある、声で話すキャラの (話し手, 協働先) の組を返す。with_unknown_caller なら、話し手が分からない組 ("") も入れる。
+
+    WHY: 組は登録から作る。アルカを登録しない branch では、アルカの組が自然に消える (飛ばす印は要らない)。
+    """
+    from lab_lounge.characters import CHARACTER_REGISTRY
+
+    speakers = [slug for slug, cfg in CHARACTER_REGISTRY.items() if cfg.speaks]
+    callers = [*speakers, ""] if with_unknown_caller else speakers
+    return [(caller, target) for caller in callers for target in speakers if target != caller]
+
+
+def _ruka_forms(text: str) -> list[str]:
+    """文中に書かれた、配信者ルカの呼び方 (ルカ / ルカさん / ルカ様) を、出てきた順に返す。「アルカ」の一部は数えない。"""
+    return re.findall(r"(?<!ア)ルカ(?:さん|様)?", text)
+
+
 class TestGenerateIntroCallNames:
     """導入セリフの指示に入れる名前は、話し手の呼び方の表 (2026-12 に決めた表) から取る。
 
@@ -1953,6 +1971,20 @@ class TestGenerateIntroCallNames:
         assert "先ほど" not in prompt
         assert "続けてちさめにも視点を聞きたい" in prompt
 
+    @pytest.mark.parametrize("ask_index", [1, 2], ids=["1st", "2nd"])
+    @pytest.mark.parametrize("caller,target", _speaking_pairs(with_unknown_caller=False), ids=lambda slug: slug)
+    def test_every_ruka_in_the_prompt_is_the_speakers_call_name(self, caller, target, ask_index):
+        """指示文に書かれた「ルカ」は、すべて、話し手から見たルカの呼び方 (表の値) になっている。全組・1 人目と 2 人目で見る。
+
+        WHY: 文面を個別に確かめるテストは、確かめた文面の分しか守らない。指示文に「ルカ」を直に書き足すと、
+             さくらさんだけ「ルカさん」と呼ぶべきところに「ルカ」が残り、有料の流しまで気づけない。
+        """
+        others = [t for _, t in _speaking_pairs(with_unknown_caller=False) if t not in (caller, target)]
+        previous = others[0] if ask_index == 2 and others else ""
+        forms = _ruka_forms(self._prompt(caller, target, ask_index=ask_index, previous=previous))
+        assert forms, "指示文に「ルカ」が 1 つもない (確かめが空振りしている)"
+        assert set(forms) == {get_call_name(caller, "ruka")}, forms
+
 
 class TestGenerateIntroGuard:
     """導入セリフが caller の声にできない形なら、使わずに固定文へ落とす。
@@ -2043,11 +2075,14 @@ class TestCollaborationTextsUseCallNames:
     """
 
     @staticmethod
-    def _run(caller: str, target: str, *, intro: str = "導入セリフ") -> tuple[str, str]:
-        """_ask_character_impl を 1 回流し、(協働先へ渡した質問, 話し手へ返した文) を返す。協働先の LLM と導入セリフは偽物。"""
+    def _run(caller: str, target: str, *, intro: str = "導入セリフ", tag: str = "names") -> tuple[str, str]:
+        """_ask_character_impl を 1 回流し、(協働先へ渡した質問, 話し手へ返した文) を返す。協働先の LLM と導入セリフは偽物。
+
+        tag は session_id の一部。別のテストと同じ session_id を使い回さないための印。
+        """
         set_ask_character_context(
             caller_slug=caller,
-            common={"stream_id": "s1", "session_id": f"ss-names-{caller}-{target}", "trace_id": "t1"},
+            common={"stream_id": "s1", "session_id": f"ss-{tag}-{caller}-{target}", "trace_id": "t1"},
         )
         with patch(_COLLAB, return_value="テスト応答") as agent, \
                 patch("lab_lounge.mcp_servers.ask_character._generate_intro", return_value=intro):
@@ -2155,6 +2190,29 @@ class TestCollaborationTextsUseCallNames:
                 patch("lab_lounge.mcp_servers.ask_character._generate_intro", return_value="導入セリフ"):
             result = _ask_character_impl(target, "質問です")
         assert result == expected
+
+    @pytest.mark.parametrize(
+        "caller,target", _speaking_pairs(with_unknown_caller=True), ids=lambda slug: slug or "unknown",
+    )
+    def test_every_ruka_in_the_texts_is_the_receivers_call_name(self, caller, target):
+        """文に書かれた「ルカ」は、すべて、その文を受け取るキャラから見たルカの呼び方 (表の値) になっている。全組で見る。
+
+        - 協働先へ渡す文 (「ルカさんからの元の質問」など): 協働先から見たルカの呼び方
+        - 話し手へ返す文 (「（ルカさんからの応答ではありません）」など): 話し手から見たルカの呼び方
+          (話し手が分からないときは、表を持たないので、ルカの通り名)
+
+        WHY: 文面を個別に確かめるテストは、確かめた文面の分しか守らない。文に「ルカ」を直に書き足すと、
+             さくらさんへ渡す文や、さくらさんへ返す文に「ルカ」が残り、有料の流しまで気づけない。
+        """
+        question, result = self._run(caller, target, tag="sweep")
+
+        to_partner = _ruka_forms(question)
+        assert to_partner, "協働先へ渡す文に「ルカ」が 1 つもない (確かめが空振りしている)"
+        assert set(to_partner) == {get_call_name(target, "ruka")}, to_partner
+
+        to_caller = _ruka_forms(result)
+        assert to_caller, "話し手へ返す文に「ルカ」が 1 つもない (確かめが空振りしている)"
+        assert set(to_caller) == {get_call_name(caller or None, "ruka")}, to_caller
 
     def test_voice_failed_text_uses_the_callers_call_name(self):
         """声が視聴者に届かなかった文も、呼び方の表の名前で書く (さくらさんは、さくらさんの考え)。"""

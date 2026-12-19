@@ -3,6 +3,7 @@ test_characters.py — CharacterConfig レジストリのテスト
 """
 
 import dataclasses
+import re
 
 import pytest
 
@@ -178,6 +179,15 @@ def _missing_call_name_pairs(registry: dict) -> list[tuple[str, str]]:
     return missing
 
 
+def _count_call_name(prompt: str, name: str) -> int:
+    """設定文に、呼び方 name が書かれている回数を返す。別の名前の一部になっているものは数えない。
+
+    WHY: 「ルカさん」は「アルカさん」の中にも入っている。前の字が「ア」のものは、アルカさんの一部なので数えない
+         (数えると、「ルカさん」が設定文になくても、「アルカさん」だけで突き合わせが通ってしまう)。
+    """
+    return len(re.findall(rf"(?<!ア){re.escape(name)}", prompt))
+
+
 def _without_aruka(registry: dict, *, drop_rows: bool) -> dict:
     """アルカを登録しない branch を模した registry を返す。drop_rows なら、各キャラの表のアルカの行も外す。"""
     out = {}
@@ -234,6 +244,7 @@ class TestCallNames:
         WHY: 設定文は呼び方を決める本体で、表は、コードが組む指示 (導入セリフなど) に同じ呼び方を入れるための
              写し。片方だけ直すと、指示が設定文の決まりと食い違う (アルカがさくらを「さくら」と呼んだ原因)。
              敬称のない呼び方 (「さくら」など) は、ほかの語の一部に当たって見分けられないので、敬称のあるものだけ見る。
+             「ルカさん」は「アルカさん」の中にも入っているので、前の字が「ア」のものは数えない (_count_call_name)。
         """
         config = CHARACTER_REGISTRY[speaker]
         if not _real_prompt_exists(config.system_prompt_file):
@@ -241,7 +252,16 @@ class TestCallNames:
         prompt = (_PROMPTS_DIR / config.system_prompt_file).read_text(encoding="utf-8")
         for target, name in config.call_names.items():
             if "さん" in name or "様" in name:
-                assert name in prompt, f"{speaker} の表の「{name}」({target}) が、{config.system_prompt_file} に無い"
+                assert _count_call_name(prompt, name) >= 1, (
+                    f"{speaker} の表の「{name}」({target}) が、{config.system_prompt_file} に書かれていない"
+                    "（別の名前の一部は数えない）"
+                )
+
+    def test_a_name_inside_another_name_is_not_counted(self):
+        """「アルカさん」の中の「ルカさん」は数えない。設定文に「ルカさん」がなければ、突き合わせは落ちる。"""
+        assert _count_call_name("アルカさんに頼む。「アルカさん」と呼ぶ。", "ルカさん") == 0
+        assert _count_call_name("ルカさんとアルカさん、それにルカさん。", "ルカさん") == 2
+        assert _count_call_name("「アルカさん」と呼ぶ。", "アルカさん") == 1
 
     def test_unlisted_pair_falls_back_to_the_nickname(self, monkeypatch):
         mimi = CHARACTER_REGISTRY["mimi"]
