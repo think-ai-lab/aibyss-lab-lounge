@@ -5,6 +5,7 @@ characters.py — AITuber キャラクターレジストリ
   - AITuber キャラクター定義を一元管理する
   - キャラクター slug による検索、デフォルトキャラクターの解決
   - システムプロンプトファイルの読み込み
+  - 話し手ごとの、ほかのキャラ (と配信者のルカ) の呼び方の表 (call_names) と、それを引く get_call_name()
 
 【キャラクター一覧】
   mimi     — ミミ・オクタヴィア (AI 解説担当)
@@ -45,9 +46,9 @@ class CharacterConfig:
     filler_model: str = ""       # 空文字 = 環境変数 L2_LLM_FILLER_MODEL のデフォルトを使用
     porcupine_model: str | None = None
     aliases: list[str] = field(default_factory=list)
-    # 呼びかけ用の親しみのある通り名 (例: 「ちさめ」「さくら」)。空文字なら
-    # display_name を使う。ask_character の導入セリフ生成時に target に直接
-    # 語りかける際、フルネーム ("波心ちさめ") よりも自然になるため使用する。
+    # 呼びかけ用の通り名 (例: 「ちさめ」「さくら」。敬称はつけない)。空文字なら display_name を使う。
+    # 話し手ごとの決まった呼び方 (「さくらさん」など) は call_names が持つ。この値は、その表にない組で
+    # 相手を呼ぶときの落ち先 (get_call_name を参照)。協働の指示などは、この値を直接使わない。
     nickname: str = ""
     # VOICEPEAK ナレーター固有の emotion キー名。
     # フィラー LLM プロンプトに含めて JSON 出力を誘導する。
@@ -63,6 +64,18 @@ class CharacterConfig:
     # WHY: 声の設定 (tts_provider / tts_voice) は必須の項目なので、「声がまだ無い」ことを値では表せない。
     #      話す経路をこの 1 か所で閉じ、無い声で合成を試みて失敗する道を作らない。
     speaks: bool = True
+    # このキャラ (話し手) が、ほかのキャラと配信者のルカを呼ぶときの、決まった呼び方の表。
+    # 相手の slug → 呼び方 (例: さくらさんの表では aruka → "アルカさん"、chisame → "ちさめ")。配信者のルカは "ruka"。
+    # 引くときは get_call_name() を使う。表にない組は、相手の nickname (空なら display_name) に落ちる。
+    # 出どころ: 2026-12 に決めた呼び方の表。設定文 (system_*.txt) の呼び方の行と同じ内容に保つ。
+    #   呼び方を変えるときは、設定文の呼び方の行と一緒に直す (敬称つきの呼び方の食い違いは、
+    #   tests/test_characters.py が見つける)。
+    # WHY 設定文とは別に、コードにも持つ: 協働の指示 (導入セリフ、協働先へ渡す文、話し手へ返す文) はコードが組み立て、
+    #   相手の名前も入れる。以前は相手を通り名 (nickname) で呼ぶよう LLM に指示していて、その指示が設定文の決まりより
+    #   強く効き、アルカの導入セリフが、さくらを「さくらさん」でなく「さくら」と呼んだ。名前を入れる所は、すべてこの表から取る。
+    # アルカを登録しない branch (公開の main など) では、各キャラの "aruka" の行も一緒に外す
+    #   (登録にない相手の行は、残っていても使われないだけで、害はない)。
+    call_names: dict[str, str] = field(default_factory=dict)
 
 
 # ─── キャラクター定義 ────────────────────────────────────────────────
@@ -89,6 +102,13 @@ CHARACTER_REGISTRY: dict[str, CharacterConfig] = {
         # irodori pose-only 化に伴い emotion 軸オフ（pose + speed で表現）。VOICEPEAK に
         # 戻す場合は ("happy","fun","angry","sad","sulky") を復元 + プロンプトの emotion 復元。
         voicepeak_emotion_keys=(),
+        call_names={
+            "ruka": "ルカ",
+            "chisame": "ちさめ",
+            "sakura": "さくら",
+            "aruka": "アルカ",  # アルカを登録しない branch では、この行を外す
+            "octamaid": "オクタメイド",
+        },
     ),
     "chisame": CharacterConfig(
         slug="chisame",
@@ -108,6 +128,13 @@ CHARACTER_REGISTRY: dict[str, CharacterConfig] = {
         # irodori pose-only 化に伴い emotion 軸オフ。VOICEPEAK に戻す場合は
         # ("bosoboso","doyaru","honwaka","angry","teary") を復元 + プロンプトの emotion 復元。
         voicepeak_emotion_keys=(),
+        call_names={
+            "ruka": "ルカ",
+            "mimi": "ミミ",
+            "sakura": "さくら",
+            "aruka": "アルカ",  # アルカを登録しない branch では、この行を外す
+            "octamaid": "オクタメイド",
+        },
     ),
     "sakura": CharacterConfig(
         slug="sakura",
@@ -128,6 +155,13 @@ CHARACTER_REGISTRY: dict[str, CharacterConfig] = {
         # irodori pose-only 化に伴い emotion 軸オフ。VOICEPEAK に戻す場合は
         # ("happy","sad","angry","whisper","cool") を復元 + プロンプトの emotion 復元。
         voicepeak_emotion_keys=(),
+        call_names={
+            "ruka": "ルカさん",
+            "mimi": "ミミさん",
+            "chisame": "ちさめ",
+            "aruka": "アルカさん",  # アルカを登録しない branch では、この行を外す
+            "octamaid": "オクタメイドさん",
+        },
     ),
     "octamaid": CharacterConfig(
         slug="octamaid",
@@ -139,6 +173,13 @@ CHARACTER_REGISTRY: dict[str, CharacterConfig] = {
         system_prompt_file="system_octamaid.txt",
         porcupine_model="octamaid_ja_windows_v4_0_0.ppn",
         aliases=["オクタメイド(仮)"],
+        call_names={
+            "ruka": "ルカ",
+            "mimi": "ミミ様",
+            "chisame": "ちさめさん",
+            "sakura": "さくらさん",
+            "aruka": "アルカ",  # アルカを登録しない branch では、この行を外す
+        },
     ),
     "ruka": CharacterConfig(
         slug="ruka",
@@ -176,6 +217,13 @@ CHARACTER_REGISTRY: dict[str, CharacterConfig] = {
         # アルカは emotion パラメータを持たない（LLM 出力は {speed, pose, response}）。
         # 感情は pose + speed + 文体で表現。空タプル = フィラーは emotion JSON を生成しない。
         voicepeak_emotion_keys=(),
+        call_names={
+            "ruka": "ルカ",
+            "mimi": "ミミ様",
+            "chisame": "ちさめさん",
+            "sakura": "さくらさん",
+            "octamaid": "オクタメイド",
+        },
     ),
 }
 
@@ -217,6 +265,37 @@ def get_default_character() -> CharacterConfig:
 def get_all_characters() -> list[CharacterConfig]:
     """全キャラクターをリストで返す。"""
     return list(CHARACTER_REGISTRY.values())
+
+
+def get_call_name(speaker_slug: str | None, target_slug: str) -> str:
+    """話し手 (speaker) が相手 (target) を呼ぶときの、決まった呼び方を返す。
+
+    LLM への指示に相手の名前を入れる所 (協働の導入セリフ、協働先へ渡す文、話し手へ返す文) は、
+    表示名や通り名を直接使わず、この関数で引く。表は CharacterConfig.call_names (2026-12 に決めた表)。
+    呼び方を変えるときは、設定文 (system_*.txt) の呼び方の行と一緒に直す。
+
+    例:
+        get_call_name("sakura", "aruka")  # → "アルカさん"
+        get_call_name("mimi", "sakura")   # → "さくら"
+        get_call_name("sakura", "ruka")   # → "ルカさん" (配信者のルカの slug は "ruka")
+
+    Args:
+        speaker_slug: 呼ぶ側 (話し手) の slug。None や登録にない slug は、表を持たない話し手として扱う
+        target_slug:  呼ばれる側の slug。配信者のルカは "ruka"
+
+    Returns:
+        話し手の表にある呼び方。表にない組 (表を持たない話し手を含む) は、相手の nickname、空なら display_name
+
+    Raises:
+        KeyError: 表にない組で、target_slug も登録にないとき
+    """
+    speaker = CHARACTER_REGISTRY.get(speaker_slug) if speaker_slug else None
+    if speaker is not None:
+        name = speaker.call_names.get(target_slug)
+        if name:
+            return name
+    target = get_character(target_slug)  # 未知の slug はここで KeyError
+    return target.nickname or target.display_name
 
 
 def load_system_prompt(config: CharacterConfig) -> str:

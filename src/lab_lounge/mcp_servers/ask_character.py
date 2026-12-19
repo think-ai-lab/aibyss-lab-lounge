@@ -86,7 +86,7 @@ _status_manager_var: contextvars.ContextVar[Any] = contextvars.ContextVar(
 # で session 開始時にリセットする。
 _ask_state_lock = threading.Lock()
 _ask_counts: dict[str, int] = {}        # session_id → 同一ターン内の呼出し回数
-_previous_targets: dict[str, str] = {}  # session_id → 直前 target の display_name
+_previous_targets: dict[str, str] = {}  # session_id → 直前 target の slug
 # 同一 session 内の協働応答 TTS バックグラウンドスレッドの完了 event リスト。
 # graph.py の _tts_node (caller の最終応答 TTS 投入前) と run_loop.py の playback
 # queue close 前で wait_bg_tts_complete() で待つ。これにより:
@@ -196,7 +196,7 @@ def _reset_session_state(session_id: str) -> None:
 
 
 def _next_ask_state(session_id: str) -> tuple[int, str]:
-    """カウントをインクリメントし、(新しい ask_index, インクリメント前の直前 target) を返す。
+    """カウントをインクリメントし、(新しい ask_index, インクリメント前の直前 target の slug) を返す。
 
     session_id が空の場合は (1, "") を返し、状態は保持しない。
     """
@@ -209,12 +209,16 @@ def _next_ask_state(session_id: str) -> tuple[int, str]:
     return (idx, prev)
 
 
-def _record_target(session_id: str, target_display: str) -> None:
-    """ask_character 完了後に直前 target の display_name を記録する。"""
+def _record_target(session_id: str, target_slug: str) -> None:
+    """ask_character 完了後に直前 target の slug を記録する。
+
+    WHY slug: 2 人目以降の導入セリフに入れる「先ほど…に同じ問いを振りました」の相手の名前を、話し手の
+    呼び方の表 (characters.get_call_name) から引くため。display_name を覚えると、表を引けない。
+    """
     if not session_id:
         return
     with _ask_state_lock:
-        _previous_targets[session_id] = target_display
+        _previous_targets[session_id] = target_slug
 
 
 def _register_bg_tts_event(session_id: str, event: threading.Event) -> None:
@@ -401,12 +405,13 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
 
     協働先から応答を得られなかったとき (例外、空の応答、読み上げられない形の応答、拒否、出力の上限での打ち切り、
     _COLLAB_JOIN_TIMEOUT_SEC 秒の時間切れ) は、協働先の TTS も吹き出しも出さず、caller には
-    「<協働先の表示名>から応答を得られませんでした」とだけ返す (旧実装は「エラー: ...」を協働先の声で読み上げていた)。
+    「<協働先の呼び方>から応答を得られませんでした」とだけ返す (旧実装は「エラー: ...」を協働先の声で読み上げていた)。
+    協働先の呼び方は、caller の呼び方の表から引く (characters.get_call_name。例: アルカからちさめさんは「ちさめさん」)。
     協働先は定型句も話さない (話すと、caller が実在しない発話に反応してしまう)。
     失敗は劣化の種類 collab_error に数え (V2 の /status の帯)、応答が得られたら回復を記録する。
     """
     # 遅延 import で循環参照を回避
-    from ..characters import get_character, load_system_prompt
+    from ..characters import get_call_name, get_character, load_system_prompt
     from ..skill_loader import build_skills_prompt
 
     caller_slug = _caller_slug_var.get()
@@ -430,17 +435,27 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
         logger.warning("声で話さないキャラ (%s) への ask_character は受け付けません。", character_slug)
         return f"エラー: {target_char.display_name}は声で話さない設定なので、質問できません。別のキャラクターを指定してください。"
 
-    # 呼び出し元キャラの display_name を取得 (質問コンテキスト用)
+    # 呼び出し元キャラ (話し手) を取得する。分からないとき (caller_slug が空、または未登録) は、ルカが聞いた扱い。
     try:
         caller_char = get_character(caller_slug) if caller_slug else None
-        caller_display = caller_char.display_name if caller_char else "ルカ"
     except KeyError:
         caller_char = None
-        caller_display = "ルカ"
+
+    # LLM への指示に入れる名前は、決まった呼び方の表 (characters.get_call_name) から取る。
+    # WHY: 以前は、導入セリフが相手を通り名 (nickname) で呼ぶよう指示していた。通り名には敬称がなく、その指示が
+    #      設定文の呼び方の決まりより強く効いて、アルカの導入セリフが、さくらを「さくらさん」でなく「さくら」と呼んだ。
+    #      表示名で書くと、フルネームで呼ばせてしまう。呼び方は「だれが、だれを」で決まるので、見る側を取り違えない:
+    #        - 協働先へ渡す文: 協働先から見た、話し手 (分からないときはルカ) とルカの呼び方
+    #        - 話し手へ返す文: 話し手から見た、協働先とルカの呼び方
+    speaker_slug = caller_char.slug if caller_char else None  # 話し手が分からないときは None (表を持たない扱い)
+    caller_called_by_target = get_call_name(character_slug, speaker_slug or "ruka")
+    ruka_called_by_target = get_call_name(character_slug, "ruka")
+    target_called_by_caller = get_call_name(speaker_slug, character_slug)
+    ruka_called_by_caller = get_call_name(speaker_slug, "ruka")
 
     # ターン内 ask_character 呼出し回数をカウントアップ + 直前の target を読み出す。
     # 2 回目以降は _generate_intro が「ルカへの受け止めコメント」を省くプロンプトに
-    # 切り替えるため、ask_index と previous_target_display を後段に渡す。
+    # 切り替えるため、ask_index と previous_target_slug を後段に渡す。
     # session_id をキーにした module-level dict を使う (contextvars だと
     # LangGraph の ToolNode 子 context で値が伝搬しないため)。
     common_dict = _common_var.get() or {}
@@ -465,18 +480,18 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
     with _ask_state_lock:
         cancel_flag = _bg_cancel_flags.get(session_id)
 
-    ask_index, previous_target_display = _next_ask_state(session_id)
+    ask_index, previous_target_slug = _next_ask_state(session_id)
 
     logger.info(
         "ask_character 実行: caller=%s target=%s ask_index=%d previous=%s question=%r",
-        caller_slug, character_slug, ask_index, previous_target_display or "(none)",
+        caller_slug, character_slug, ask_index, previous_target_slug or "(none)",
         question[:80],
     )
 
     # 質問に「誰からの質問か」コンテキストを追加
-    # (協働先の system_prompt がルカ前提のため、実際の発話元を明示する)
+    # (協働先の system_prompt がルカ前提のため、実際の発話元を明示する。名前は協働先から見た呼び方)
     contextualized_question = (
-        f"{caller_display}からの質問です。{caller_display}に対して回答してください。\n"
+        f"{caller_called_by_target}からの質問です。{caller_called_by_target}に対して回答してください。\n"
         f"質問: {question}"
     )
 
@@ -523,17 +538,17 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
             target_char=target_char,
             user_question=question,
             ask_index=ask_index,
-            previous_target_display=previous_target_display,
+            previous_target_slug=previous_target_slug,
         )
 
     # 4a-2. 協働先への質問コンテキストにルカの原文 + 導入セリフを含める
-    #        (ちさめは会話の全体像を把握した上で応答できる)
+    #        (ちさめは会話の全体像を把握した上で応答できる。名前は協働先から見た呼び方)
     if intro_response_text:
         contextualized_question = (
-            f"ルカからの元の質問: 「{question}」\n\n"
-            f"これを受けて{caller_display}があなたにこう語りかけました:\n"
+            f"{ruka_called_by_target}からの元の質問: 「{question}」\n\n"
+            f"これを受けて{caller_called_by_target}があなたにこう語りかけました:\n"
             f"「{intro_response_text}」\n\n"
-            f"{caller_display}に対して回答してください。"
+            f"{caller_called_by_target}に対して回答してください。"
         )
     # else: 既存の contextualized_question をそのまま使用
 
@@ -653,8 +668,8 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
             "collab_error", model=model, status=degradation.http_status_of(collab_error[0]),
         )
         # 導入セリフで相手の名前を出した事実は残るので、次の呼び出しの「直前の相手」は更新する。
-        _record_target(session_id, target_char.display_name)
-        return f"{target_char.display_name}から応答を得られませんでした"
+        _record_target(session_id, target_char.slug)
+        return f"{target_called_by_caller}から応答を得られませんでした"
     degradation.record_ok("collab_error")
     response_text = collab_result[0]
 
@@ -980,25 +995,28 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
     )
 
     # 直前 target を更新 (次回 ask_character 呼出し時の導入セリフ生成で参照される)
-    _record_target(session_id, target_char.display_name)
+    _record_target(session_id, target_char.slug)
 
     # Agent への戻り値: 応答元と再生済みであることを明確に伝える。
     # response_text は生の構造化 JSON のことがあるため、クリーンな発話文に整形して渡す
     # (= caller の暴走生成を防ぐ。_format_collab_result_for_caller の docstring 参照)。
+    # 文中の相手とルカの名前は、caller から見た呼び方 (表から引いた target_called_by_caller / ruka_called_by_caller)。
+    # caller 自身の名前 (caller_name) は「〜として述べてください」の自称で、呼び方の表の対象ではない。
     caller_name = caller_char.display_name if caller_char else "あなた"
     if voice_failed:
         return _format_collab_voice_failed_for_caller(
-            target_char.display_name, caller_name, response_text,
+            target_called_by_caller, caller_name, response_text,
         )
     return _format_collab_result_for_caller(
-        target_char.display_name, caller_name, response_text,
+        target_called_by_caller, caller_name, response_text, ruka_called_by_caller,
     )
 
 
 def _format_collab_result_for_caller(
-    target_display: str,
+    target_call_name: str,
     caller_name: str,
     response_text: str,
+    ruka_call_name: str = "ルカ",
 ) -> str:
     """ask_character の協働応答を caller(Agent) へ返すツール結果文字列を組み立てる。
 
@@ -1012,9 +1030,10 @@ def _format_collab_result_for_caller(
     し、非 JSON・エラー文字列はそのまま返るため後方互換 (octamaid SAY 形式・プレーン文も安全)。
 
     Args:
-        target_display: 協働先キャラの表示名 (例 "波心ちさめ")
-        caller_name:    呼出元キャラの表示名 (例 "ミミ・オクタヴィア")
-        response_text:  協働先 Agent の生出力 (構造化 JSON or プレーン文)
+        target_call_name: 協働先キャラの、caller (話し手) からの呼び方 (例 "ちさめ"。characters.get_call_name で引く)
+        caller_name:      呼出元キャラの表示名 (例 "ミミ・オクタヴィア")。「〜として述べてください」の自称で使う
+        response_text:    協働先 Agent の生出力 (構造化 JSON or プレーン文)
+        ruka_call_name:   caller からの配信者ルカの呼び方 (例 "ルカ"、さくらなら "ルカさん")
 
     Returns:
         caller の Agent に渡すツール結果文字列 (クリーンな発話文 + 振る舞い指示)。
@@ -1024,25 +1043,25 @@ def _format_collab_result_for_caller(
     say_text, _, _, _ = _parse_voicepeak_json(response_text)
     clean = say_text or response_text  # 抽出が空振りしたら元テキストにフォールバック
     return (
-        f"【{target_display}からの応答】\n"
+        f"【{target_call_name}からの応答】\n"
         f"{clean}\n\n"
         f"【重要な指示】\n"
-        f"- 上記は{target_display}が話した内容です（ルカからの応答ではありません）。\n"
-        f"- この応答はすでに{target_display}の声で視聴者に直接再生されています。\n"
+        f"- 上記は{target_call_name}が話した内容です（{ruka_call_name}からの応答ではありません）。\n"
+        f"- この応答はすでに{target_call_name}の声で視聴者に直接再生されています。\n"
         f"- 逐語的な要約や繰り返しは不要です。「聞いてまいりました」「こう言っていました」"
         f"「○○さんによると」のような第三者報告調も不要です。\n"
-        f"- まず{target_display}の発言に直接リアクション（同意・補足・関連付け・異論など）を返してください。\n"
+        f"- まず{target_call_name}の発言に直接リアクション（同意・補足・関連付け・異論など）を返してください。\n"
         f"  例: 「そうですわね、構造としてはまさにその通り」"
-        f"「{target_display}の言う『◯◯』、まさに核心ですわね」のような直接的な呼応。\n"
+        f"「{target_call_name}の言う『◯◯』、まさに核心ですわね」のような直接的な呼応。\n"
         f"- そのリアクションを起点に、{caller_name}として自分の視点・感想・次の展開を述べてください。\n"
         f"- 振った相手の発言を無視して独白的に締めることは避けてください"
         f"（視聴者には『振った意味がない』と映ります）。\n"
-        f"- {target_display}がすでに話し終えた前提で、自然に会話を続けてください。"
+        f"- {target_call_name}がすでに話し終えた前提で、自然に会話を続けてください。"
     )
 
 
 def _format_collab_voice_failed_for_caller(
-    target_display: str,
+    target_call_name: str,
     caller_name: str,
     response_text: str,
 ) -> str:
@@ -1055,9 +1074,9 @@ def _format_collab_voice_failed_for_caller(
     声や仕組みの不調には触れさせない (配信でエラーを読み上げない、という方針と同じ)。
 
     Args:
-        target_display: 協働先キャラの表示名 (例 "八重笠さくら")
-        caller_name:    呼出元キャラの表示名 (例 "ミミ・オクタヴィア")
-        response_text:  協働先 Agent の生出力 (構造化 JSON or プレーン文)
+        target_call_name: 協働先キャラの、caller (話し手) からの呼び方 (例 "さくら"。characters.get_call_name で引く)
+        caller_name:      呼出元キャラの表示名 (例 "ミミ・オクタヴィア")。「〜として述べてください」の自称で使う
+        response_text:    協働先 Agent の生出力 (構造化 JSON or プレーン文)
 
     Returns:
         caller の Agent に渡すツール結果文字列 (協働先の考え + 振る舞い指示)。
@@ -1067,14 +1086,14 @@ def _format_collab_voice_failed_for_caller(
     say_text, _, _, _ = _parse_voicepeak_json(response_text)
     clean = say_text or response_text  # 抽出が空振りしたら元テキストにフォールバック
     return (
-        f"【{target_display}の考え（声は視聴者に届いていません）】\n"
+        f"【{target_call_name}の考え（声は視聴者に届いていません）】\n"
         f"{clean}\n\n"
         f"【重要な指示】\n"
-        f"- 上記は{target_display}の考えですが、声にできず、視聴者には聞こえていません。\n"
-        f"- {target_display}が話した前提で返さないでください"
-        f"（「{target_display}の言う◯◯」「今の{target_display}の話」のような呼応はしない）。\n"
+        f"- 上記は{target_call_name}の考えですが、声にできず、視聴者には聞こえていません。\n"
+        f"- {target_call_name}が話した前提で返さないでください"
+        f"（「{target_call_name}の言う◯◯」「今の{target_call_name}の話」のような呼応はしない）。\n"
         f"- 必要なら、上の内容を{caller_name}として自分の言葉で短く紹介してから"
-        f"（例: 「{target_display}は◯◯と考えているそうです」）、自分の視点・感想を続けてください。\n"
+        f"（例: 「{target_call_name}は◯◯と考えているそうです」）、自分の視点・感想を続けてください。\n"
         f"- 声や機械の不調には触れないでください。"
     )
 
@@ -1198,7 +1217,7 @@ def _generate_intro(
     target_char,
     user_question: str,
     ask_index: int = 1,
-    previous_target_display: str = "",
+    previous_target_slug: str = "",
 ) -> str:
     """
     導入セリフを軽量 LLM で動的生成する。
@@ -1212,24 +1231,28 @@ def _generate_intro(
 
       ask_index >= 2 (2 人目以降):
         ルカへのコメントは省略 (1 人目への振りで既に発話済みのため繰り返しを避ける)。
-        直前 target (previous_target_display) との対比 / 補完を意識しつつ、
+        直前 target (previous_target_slug) との対比 / 補完を意識しつつ、
         現 target に直接語りかける 1〜2 文。
+
+    プロンプトに入れる相手とルカの名前は、呼び出し元キャラの呼び方の表から引く
+    (characters.get_call_name。例: アルカはさくらを「さくらさん」と呼ぶ)。
+    表示名や通り名を直接入れると、設定文で決めた呼び方 (敬称の有無) と食い違う。
 
     emotion/speed/pose 付き JSON で返すため、TTS で感情が反映される。
 
     Args:
-        caller_char:              呼び出し元キャラ
-        target_char:              協働先キャラ
-        user_question:            ルカからの元の質問
-        ask_index:                同一ターン内の ask_character 呼出し回数 (1 始まり)
-        previous_target_display:  直前に呼び出した target の display_name (なければ空文字)
+        caller_char:           呼び出し元キャラ
+        target_char:           協働先キャラ
+        user_question:         ルカからの元の質問
+        ask_index:             同一ターン内の ask_character 呼出し回数 (1 始まり)
+        previous_target_slug:  直前に呼び出した target の slug (なければ空文字)
 
     Returns:
         生成された JSON テキスト (emotion 付き)。声にできない応答 (切れた JSON、エラー文、拒否など) と
         LLM の失敗のときは固定文 (data/bubble_messages.json の ask_character)。それも読めなければ空文字。
     """
     from ..llm import call_llm
-    from ..characters import load_system_prompt
+    from ..characters import get_call_name, load_system_prompt
 
     # フィラー用の軽量モデルを使用
     filler_model = getattr(caller_char, "filler_model", "") or "gpt-5.4-mini"
@@ -1241,21 +1264,28 @@ def _generate_intro(
     except FileNotFoundError:
         caller_system_prompt = None
 
-    # 直接呼びかけ用の通り名 (nickname) を優先。空なら display_name を使う。
-    # フルネーム ("波心ちさめ" / "八重笠さくら") は固いため、 nickname ("ちさめ" /
-    # "さくら") で語りかけることで自然な掛け合いになる。
-    target_call_name = target_char.nickname or target_char.display_name
-    previous_call_name = previous_target_display  # 既に display_name が入っている
+    # 名前は、呼び出し元キャラ (話し手) の呼び方の表から引く (characters.get_call_name)。
+    # WHY: 以前は相手の通り名 (nickname) で「親しみのある呼び方で語りかけ」と指示していた。通り名には敬称が
+    #      なく、この指示が設定文の呼び方の決まりより強く効いて、アルカが、さくらを「さくらさん」でなく「さくら」と呼んだ。
+    #      フルネーム ("波心ちさめ" / "八重笠さくら") は固いので、決まった呼び方で呼ばせ、フルネームは禁じる。
+    target_call_name = get_call_name(caller_char.slug, target_char.slug)
+    ruka_call_name = get_call_name(caller_char.slug, "ruka")
+    try:
+        previous_call_name = get_call_name(caller_char.slug, previous_target_slug) if previous_target_slug else ""
+    except KeyError:
+        # 直前の相手が引けない (登録にない slug) ときは、「先ほど〜に振りました」の一文を省く。
+        # 導入セリフは補助なので、名前が引けないだけで協働を落とさない。
+        previous_call_name = ""
 
     if ask_index <= 1:
         # 1 人目への振り: ルカへの受け止めコメント + target への問いかけ
         intro_prompt = (
-            f"ルカから「{user_question}」と聞かれました。"
+            f"{ruka_call_name}から「{user_question}」と聞かれました。"
             f"これに対して:\n"
-            f"1. まずルカの質問を受け止めるコメントを一言\n"
+            f"1. まず{ruka_call_name}の質問を受け止めるコメントを一言\n"
             f"2. 続けて、{target_call_name}に直接語りかけて同じ内容を聞く\n"
             f"を、あなたの口調で自然に繋げて 1〜3 文で返答してください。\n"
-            f"{target_call_name}には親しみのある呼び方 ({target_call_name}) で語りかけ、"
+            f"{target_call_name}には、決まった呼び方「{target_call_name}」で呼びかけ、"
             f"フルネーム ({target_char.display_name}) は使わないでください。\n"
             f"通常の応答と同じ JSON フォーマット (emotion/speed/pose/response) で返してください。"
         )
@@ -1270,15 +1300,15 @@ def _generate_intro(
             else ""
         )
         intro_prompt = (
-            f"ルカからの元の質問「{user_question}」について、"
+            f"{ruka_call_name}からの元の質問「{user_question}」について、"
             f"続けて{target_call_name}にも視点を聞きたい場面です。\n"
             f"{prev_phrase}\n"
             f"指示:\n"
-            f"- ルカへの受け止めコメントは入れない (1 人目で既に済んでいるため繰り返さない)\n"
-            f"- 「ふふ、ルカ」「その問いは…」のようなルカ呼びかけや感想で始めない\n"
+            f"- {ruka_call_name}への受け止めコメントは入れない (1 人目で既に済んでいるため繰り返さない)\n"
+            f"- 「ふふ、{ruka_call_name}」「その問いは…」のような{ruka_call_name}呼びかけや感想で始めない\n"
             f"- 「では」「次に」「続いて」などの繋ぎ語、または{target_call_name}の名前から始める\n"
             f"- {target_call_name}に直接語りかけて同じ内容を聞く (1〜2 文)\n"
-            f"- 親しみのある呼び方 ({target_call_name}) で語りかけ、"
+            f"- 決まった呼び方「{target_call_name}」で呼びかけ、"
             f"フルネーム ({target_char.display_name}) は使わない\n"
             f"あなたの口調で自然に書いてください。\n"
             f"通常の応答と同じ JSON フォーマット (emotion/speed/pose/response) で返してください。"

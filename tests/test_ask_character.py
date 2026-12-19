@@ -14,7 +14,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from lab_lounge.characters import get_character
+from lab_lounge.characters import get_call_name, get_character
 from lab_lounge.mcp_servers.ask_character import (
     _ask_character_impl,
     reset_ask_character_context,
@@ -113,7 +113,7 @@ class TestSetAskCharacterContext:
         # 前ターン状態を残しておく
         with _ask_state_lock:
             _ask_counts["sess-x"] = 3
-            _previous_targets["sess-x"] = "波心ちさめ"
+            _previous_targets["sess-x"] = "chisame"
 
         # 同 session_id で新ターン開始
         set_ask_character_context(
@@ -323,7 +323,8 @@ class TestCollaborationFailure:
 
     @staticmethod
     def _no_response() -> str:
-        return f"{get_character('chisame').display_name}から応答を得られませんでした"
+        # caller は mimi。協働先 chisame の名前は、mimi の呼び方の表から引く (フルネームではない)。
+        return f"{get_call_name('mimi', 'chisame')}から応答を得られませんでした"
 
     def test_error_is_not_spoken(self, stage):
         error = RuntimeError("Error code: 404 - model gemini-3.1-pro-preview not found")
@@ -463,7 +464,8 @@ class TestCollaborationFailure:
         with patch(_COLLAB, side_effect=RuntimeError("boom")):
             _ask_character_impl("chisame", "質問")
         with _ask_state_lock:
-            assert _previous_targets[self._COMMON["session_id"]] == get_character("chisame").display_name
+            # 覚えるのは slug (次の導入セリフで、話し手の呼び方の表から名前を引くため)
+            assert _previous_targets[self._COMMON["session_id"]] == "chisame"
 
     def test_answer_is_still_spoken(self, stage):
         """対照: 応答があれば今までどおり協働先が話す (上のテストが何も見ていないのではないことの確かめ)。"""
@@ -556,6 +558,9 @@ class TestCollaborationVoiceFailure:
         assert "すでに" not in result            # 「もう再生された」とは言わない
         assert "ダイオウイカですね" in result      # 中身は渡す (caller が自分の言葉で紹介できるように)
         assert "{" not in result                 # 生の JSON は渡さない
+        # 相手の名前は caller (mimi) の呼び方の表から引く (フルネームではない)
+        assert f"【{get_call_name('mimi', 'chisame')}の考え（声は視聴者に届いていません）】" in result
+        assert "波心ちさめ" not in result
         assert self._voice_chunks(stage, "chisame") == []
         record = degradation.snapshot()["tts_error"]
         assert record["count"] == 1
@@ -831,7 +836,7 @@ class TestCollaborationReplyChecks:
                 patch("langgraph.prebuilt.create_react_agent", return_value=MagicMock()), \
                 patch("lab_lounge.graph._run_agent", return_value=self._result("途中で切れた応", finish)):
             result = _ask_character_impl("chisame", "質問")
-        assert result == f"{get_character('chisame').display_name}から応答を得られませんでした"
+        assert result == f"{get_call_name('mimi', 'chisame')}から応答を得られませんでした"
         assert [c.kwargs.get("speaker") for c in synthesize.call_args_list] == ["mimi"]
         assert [c for c in chunks.call_args_list if c.args[3] == "chisame"] == []
 
@@ -1700,7 +1705,7 @@ class TestAskCharacterImplCountAndPrevious:
                 assert _ask_counts["ss1"] == 2
 
     def test_previous_target_updated_after_call(self):
-        """1 回目呼出し後、_previous_targets[session_id] が target の display_name で更新される。"""
+        """1 回目呼出し後、_previous_targets[session_id] が target の slug で更新される。"""
         from lab_lounge.mcp_servers.ask_character import _previous_targets, _ask_state_lock
 
         set_ask_character_context(
@@ -1714,9 +1719,9 @@ class TestAskCharacterImplCountAndPrevious:
         ):
             _ask_character_impl("chisame", "質問1")
 
-        # ちさめの display_name が previous として保持される
+        # ちさめの slug が previous として保持される
         with _ask_state_lock:
-            assert _previous_targets["ss1"] == "波心ちさめ"
+            assert _previous_targets["ss1"] == "chisame"
 
     def test_generate_intro_called_with_ask_index(self):
         """_generate_intro に ask_index=1 / 2 が伝わる (連続呼出しで)。"""
@@ -1739,10 +1744,10 @@ class TestAskCharacterImplCountAndPrevious:
         first_kwargs = mock_intro.call_args_list[0].kwargs
         second_kwargs = mock_intro.call_args_list[1].kwargs
         assert first_kwargs["ask_index"] == 1
-        assert first_kwargs["previous_target_display"] == ""
+        assert first_kwargs["previous_target_slug"] == ""
         assert second_kwargs["ask_index"] == 2
-        # 2 回目では 1 回目の target display_name (波心ちさめ) が previous として伝わる
-        assert second_kwargs["previous_target_display"] == "波心ちさめ"
+        # 2 回目では 1 回目の target の slug (chisame) が previous として伝わる
+        assert second_kwargs["previous_target_slug"] == "chisame"
 
 
 class TestGenerateIntroPromptBranch:
@@ -1773,7 +1778,7 @@ class TestGenerateIntroPromptBranch:
                 target_char=target,
                 user_question="あなたたちはAIですか?",
                 ask_index=1,
-                previous_target_display="",
+                previous_target_slug="",
             )
 
         assert len(captured_prompts) == 1
@@ -1806,7 +1811,7 @@ class TestGenerateIntroPromptBranch:
                 target_char=target,
                 user_question="あなたたちはAIですか?",
                 ask_index=2,
-                previous_target_display="波心ちさめ",
+                previous_target_slug="chisame",
             )
 
         assert len(captured_prompts) == 1
@@ -1815,10 +1820,138 @@ class TestGenerateIntroPromptBranch:
         assert "ルカの質問を受け止めるコメント" not in second_prompt
         # ルカ呼びかけ禁止が明示されている
         assert "ルカ呼びかけ" in second_prompt or "ルカ" in second_prompt
-        # 直前 target が文中に含まれる
-        assert "波心ちさめ" in second_prompt
+        # 直前 target が文中に含まれる (名前は mimi の表から引いた呼び方。フルネームではない)
+        assert "先ほどちさめに同じ問いを振りました" in second_prompt
         # 現 target が文中に含まれる
         assert target.display_name in second_prompt
+
+
+def _skip_unless_registered(*slugs: str) -> None:
+    """登録にないキャラを使う組は飛ばす (アルカを登録しない branch では、アルカの組を確かめられない)。"""
+    from lab_lounge.characters import CHARACTER_REGISTRY
+
+    for slug in slugs:
+        if slug and slug not in CHARACTER_REGISTRY:
+            pytest.skip(f"{slug} は登録にない (アルカを登録しない branch など)")
+
+
+class TestGenerateIntroCallNames:
+    """導入セリフの指示に入れる名前は、話し手の呼び方の表 (2026-12 に決めた表) から取る。
+
+    WHY: 以前は相手の通り名 (nickname) で「親しみのある呼び方で語りかけ」と指示していて、アルカの導入セリフが、
+         さくらを「さくらさん」でなく「さくら」と呼んだ。呼び方は「だれが、だれを」で決まるので、
+         敬称のある組 (アルカ→さくら、さくら→アルカ、オクタメイド→ミミ) と、無い組 (ミミ→さくら) の両方を見る。
+    """
+
+    @staticmethod
+    def _prompt(caller: str, target: str, *, ask_index: int = 1, previous: str = "") -> str:
+        """_generate_intro が LLM へ渡したプロンプトを 1 つ取り出す (LLM は偽物)。"""
+        from lab_lounge.llm import LLMResult
+        from lab_lounge.mcp_servers.ask_character import _generate_intro
+
+        captured: list[str] = []
+
+        def _fake_llm(prompt, *args, **kwargs):
+            captured.append(prompt)
+            return LLMResult(
+                text='{"response": "テスト導入"}', model="m", input_tokens=1, output_tokens=1,
+                latency_ms=1, finish_reason="stop",
+            )
+
+        with patch("lab_lounge.llm.call_llm", side_effect=_fake_llm):
+            _generate_intro(
+                caller_char=get_character(caller), target_char=get_character(target),
+                user_question="深海で一番好きな生き物は？", ask_index=ask_index, previous_target_slug=previous,
+            )
+        (prompt,) = captured
+        return prompt
+
+    @pytest.mark.parametrize("caller,target,wanted,unwanted", [
+        pytest.param(
+            "aruka", "sakura",
+            ["ルカから「", "決まった呼び方「さくらさん」", "さくらさんに直接語りかけて同じ内容を聞く"],
+            ["決まった呼び方「さくら」"],
+            id="aruka-sakura(さくらさん)",
+        ),
+        pytest.param(
+            "sakura", "aruka",
+            ["ルカさんから「", "まずルカさんの質問を受け止めるコメント", "決まった呼び方「アルカさん」",
+             "アルカさんに直接語りかけて同じ内容を聞く"],
+            ["ルカから「", "決まった呼び方「アルカ」"],
+            id="sakura-aruka(アルカさんとルカさん)",
+        ),
+        pytest.param(
+            "octamaid", "mimi",
+            ["ルカから「", "決まった呼び方「ミミ様」", "ミミ様に直接語りかけて同じ内容を聞く"],
+            ["決まった呼び方「ミミ」"],
+            id="octamaid-mimi(ミミ様)",
+        ),
+        pytest.param(
+            "aruka", "chisame", ["決まった呼び方「ちさめさん」"], ["決まった呼び方「ちさめ」"], id="aruka-chisame(ちさめさん)",
+        ),
+        pytest.param(
+            "mimi", "sakura",
+            ["ルカから「", "決まった呼び方「さくら」", "さくらに直接語りかけて同じ内容を聞く"],
+            ["さくらさん"],
+            id="mimi-sakura(これまでと同じ「さくら」)",
+        ),
+        pytest.param(
+            "sakura", "chisame", ["決まった呼び方「ちさめ」"], ["ちさめさん"], id="sakura-chisame(ちさめ)",
+        ),
+    ])
+    def test_first_target_prompt_uses_the_speakers_call_names(self, caller, target, wanted, unwanted):
+        _skip_unless_registered(caller, target)
+        prompt = self._prompt(caller, target)
+        for text in wanted:
+            assert text in prompt, text
+        for text in unwanted:
+            assert text not in prompt, text
+        # 通り名で「親しみのある呼び方」と指示する書き方は、もう使わない
+        assert "親しみのある呼び方" not in prompt
+        # フルネームを使わない指示は残る
+        assert f"フルネーム ({get_character(target).display_name}) は使わ" in prompt
+
+    @pytest.mark.parametrize("caller,target,previous,wanted,unwanted", [
+        pytest.param(
+            "aruka", "mimi", "chisame",
+            ["先ほどちさめさんに同じ問いを振りました", "続けてミミ様にも視点を聞きたい", "決まった呼び方「ミミ様」", "「ふふ、ルカ」"],
+            [],
+            id="aruka-mimi(前はちさめさん)",
+        ),
+        pytest.param(
+            "sakura", "aruka", "mimi",
+            ["先ほどミミさんに同じ問いを振りました", "ルカさんからの元の質問", "「ふふ、ルカさん」", "続けてアルカさんにも視点を聞きたい"],
+            ["ミミ様"],
+            id="sakura-aruka(前はミミさん)",
+        ),
+        pytest.param(
+            "mimi", "sakura", "chisame",
+            ["先ほどちさめに同じ問いを振りました", "続けてさくらにも視点を聞きたい"],
+            ["ちさめさん", "さくらさん"],
+            id="mimi-sakura(これまでと同じ)",
+        ),
+        pytest.param(
+            "octamaid", "chisame", "sakura",
+            ["先ほどさくらさんに同じ問いを振りました", "続けてちさめさんにも視点を聞きたい"],
+            [],
+            id="octamaid-chisame(前はさくらさん)",
+        ),
+    ])
+    def test_second_target_prompt_uses_the_speakers_call_names(self, caller, target, previous, wanted, unwanted):
+        _skip_unless_registered(caller, target, previous)
+        prompt = self._prompt(caller, target, ask_index=2, previous=previous)
+        for text in wanted:
+            assert text in prompt, text
+        for text in unwanted:
+            assert text not in prompt, text
+        assert "親しみのある呼び方" not in prompt
+        assert f"フルネーム ({get_character(target).display_name}) は使わ" in prompt
+
+    def test_unknown_previous_target_only_drops_the_previous_sentence(self):
+        """直前の相手が引けなくても (登録にない slug)、導入セリフは作れる。「先ほど〜に振りました」だけが消える。"""
+        prompt = self._prompt("mimi", "chisame", ask_index=2, previous="nosuch")
+        assert "先ほど" not in prompt
+        assert "続けてちさめにも視点を聞きたい" in prompt
 
 
 class TestGenerateIntroGuard:
@@ -1899,6 +2032,139 @@ class TestGenerateIntroGuard:
                 caller_char=get_character("mimi"), target_char=get_character("chisame"), user_question="質問",
             )
         assert intro == self._FIXED
+
+
+class TestCollaborationTextsUseCallNames:
+    """協働先へ渡す文と、話し手 (caller) へ返す文に入れる名前も、呼び方の表から取る。
+
+    名前を入れる向きは 2 つあり、見る側を取り違えない。
+      - 協働先へ渡す文: 協働先から見た、話し手 (分からないときはルカ) とルカの呼び方
+      - 話し手へ返す文: 話し手から見た、協働先とルカの呼び方
+    """
+
+    @staticmethod
+    def _run(caller: str, target: str, *, intro: str = "導入セリフ") -> tuple[str, str]:
+        """_ask_character_impl を 1 回流し、(協働先へ渡した質問, 話し手へ返した文) を返す。協働先の LLM と導入セリフは偽物。"""
+        set_ask_character_context(
+            caller_slug=caller,
+            common={"stream_id": "s1", "session_id": f"ss-names-{caller}-{target}", "trace_id": "t1"},
+        )
+        with patch(_COLLAB, return_value="テスト応答") as agent, \
+                patch("lab_lounge.mcp_servers.ask_character._generate_intro", return_value=intro):
+            result = _ask_character_impl(target, "質問です")
+        return agent.call_args.kwargs["question"], result
+
+    @pytest.mark.parametrize("caller,target,wanted", [
+        pytest.param(
+            "aruka", "sakura",
+            ["ルカさんからの元の質問: 「質問です」", "これを受けてアルカさんがあなたにこう語りかけました:", "アルカさんに対して回答してください。"],
+            id="aruka→sakura (さくらは、アルカをアルカさん、ルカをルカさんと呼ぶ)",
+        ),
+        pytest.param(
+            "sakura", "aruka",
+            ["ルカからの元の質問: 「質問です」", "これを受けてさくらさんがあなたにこう語りかけました:", "さくらさんに対して回答してください。"],
+            id="sakura→aruka (アルカは、さくらをさくらさんと呼ぶ)",
+        ),
+        pytest.param(
+            "mimi", "octamaid",
+            ["ルカからの元の質問: 「質問です」", "これを受けてミミ様があなたにこう語りかけました:", "ミミ様に対して回答してください。"],
+            id="mimi→octamaid (オクタメイドは、ミミをミミ様と呼ぶ)",
+        ),
+        pytest.param(
+            "mimi", "sakura",
+            ["ルカさんからの元の質問: 「質問です」", "これを受けてミミさんがあなたにこう語りかけました:", "ミミさんに対して回答してください。"],
+            id="mimi→sakura (さくらは、ミミをミミさんと呼ぶ)",
+        ),
+        pytest.param(
+            "mimi", "chisame",
+            ["ルカからの元の質問: 「質問です」", "これを受けてミミがあなたにこう語りかけました:", "ミミに対して回答してください。"],
+            id="mimi→chisame (ちさめは、ミミを呼び捨て)",
+        ),
+    ])
+    def test_question_handed_to_the_partner_uses_the_partners_call_names(self, caller, target, wanted):
+        _skip_unless_registered(caller, target)
+        question, _ = self._run(caller, target)
+        for text in wanted:
+            assert text in question, text
+        # 話し手のフルネームは渡さない (アルカのように、呼び方の中にフルネームが入る場合を除く)
+        full_name = get_character(caller).display_name
+        if full_name not in get_call_name(target, caller):
+            assert full_name not in question
+
+    @pytest.mark.parametrize("caller,target,expected", [
+        pytest.param("mimi", "sakura", "ミミさんからの質問です。ミミさんに対して回答してください。\n質問: 質問です", id="mimi→sakura"),
+        pytest.param("aruka", "sakura", "アルカさんからの質問です。アルカさんに対して回答してください。\n質問: 質問です", id="aruka→sakura"),
+        pytest.param("sakura", "mimi", "さくらからの質問です。さくらに対して回答してください。\n質問: 質問です", id="sakura→mimi"),
+        pytest.param("", "sakura", "ルカさんからの質問です。ルカさんに対して回答してください。\n質問: 質問です", id="話し手が分からない→sakura"),
+        pytest.param("", "mimi", "ルカからの質問です。ルカに対して回答してください。\n質問: 質問です", id="話し手が分からない→mimi"),
+    ])
+    def test_plain_question_to_the_partner_uses_the_partners_call_names(self, caller, target, expected):
+        """導入セリフが無い (話し手が分からない、または導入セリフが空) ときの、質問の頭の一文。"""
+        _skip_unless_registered(caller, target)
+        question, _ = self._run(caller, target, intro="")
+        assert question == expected
+
+    @pytest.mark.parametrize("caller,target,wanted,unwanted", [
+        pytest.param(
+            "aruka", "sakura",
+            ["【さくらさんからの応答】", "さくらさんが話した内容です（ルカからの応答ではありません）",
+             "さくらさんの声で視聴者に直接再生されています", "さくらさんの言う『◯◯』"],
+            ["八重笠さくら", "【さくらからの応答】"],
+            id="aruka→sakura (アルカは、さくらをさくらさん、ルカをルカと呼ぶ)",
+        ),
+        pytest.param(
+            "sakura", "aruka",
+            ["【アルカさんからの応答】", "アルカさんが話した内容です（ルカさんからの応答ではありません）"],
+            ["【アルカからの応答】", "ルカからの応答ではありません"],
+            id="sakura→aruka (さくらは、アルカをアルカさん、ルカをルカさんと呼ぶ)",
+        ),
+        pytest.param(
+            "octamaid", "mimi", ["【ミミ様からの応答】", "ミミ様の言う『◯◯』"], ["ミミ・オクタヴィア"],
+            id="octamaid→mimi",
+        ),
+        pytest.param(
+            "mimi", "sakura", ["【さくらからの応答】", "（ルカからの応答ではありません）"], ["さくらさん"],
+            id="mimi→sakura (敬称なしのまま)",
+        ),
+        pytest.param(
+            "", "sakura", ["【さくらからの応答】", "（ルカからの応答ではありません）"], [],
+            id="話し手が分からない (相手の通り名に落ちる)",
+        ),
+    ])
+    def test_result_returned_to_the_caller_uses_the_callers_call_names(self, caller, target, wanted, unwanted):
+        _skip_unless_registered(caller, target)
+        _, result = self._run(caller, target)
+        for text in wanted:
+            assert text in result, text
+        for text in unwanted:
+            assert text not in result, text
+
+    @pytest.mark.parametrize("caller,target,expected", [
+        pytest.param("aruka", "sakura", "さくらさんから応答を得られませんでした", id="aruka→sakura"),
+        pytest.param("sakura", "aruka", "アルカさんから応答を得られませんでした", id="sakura→aruka"),
+        pytest.param("octamaid", "mimi", "ミミ様から応答を得られませんでした", id="octamaid→mimi"),
+        pytest.param("mimi", "chisame", "ちさめから応答を得られませんでした", id="mimi→chisame"),
+    ])
+    def test_no_response_text_uses_the_callers_call_name(self, caller, target, expected):
+        _skip_unless_registered(caller, target)
+        set_ask_character_context(
+            caller_slug=caller,
+            common={"stream_id": "s1", "session_id": f"ss-names-fail-{caller}-{target}", "trace_id": "t1"},
+        )
+        with patch(_COLLAB, side_effect=RuntimeError("boom")), \
+                patch("lab_lounge.mcp_servers.ask_character._generate_intro", return_value="導入セリフ"):
+            result = _ask_character_impl(target, "質問です")
+        assert result == expected
+
+    def test_voice_failed_text_uses_the_callers_call_name(self):
+        """声が視聴者に届かなかった文も、呼び方の表の名前で書く (さくらさんは、さくらさんの考え)。"""
+        from lab_lounge.mcp_servers.ask_character import _format_collab_voice_failed_for_caller
+
+        text = _format_collab_voice_failed_for_caller("さくらさん", "アルカ", '{"response": "ダイオウイカですね"}')
+        assert "【さくらさんの考え（声は視聴者に届いていません）】" in text
+        assert "さくらさんが話した前提で返さないでください" in text
+        assert "「さくらさんは◯◯と考えているそうです」" in text
+        assert "ダイオウイカですね" in text
 
 
 class TestMCPServer:

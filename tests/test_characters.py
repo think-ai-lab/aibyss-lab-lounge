@@ -2,12 +2,15 @@
 test_characters.py — CharacterConfig レジストリのテスト
 """
 
+import dataclasses
+
 import pytest
 
 from lab_lounge.characters import (
     CHARACTER_REGISTRY,
     _PROMPTS_DIR,
     get_all_characters,
+    get_call_name,
     get_character,
     get_default_character,
     load_system_prompt,
@@ -144,3 +147,130 @@ class TestLoadSystemPrompt:
             text = p.read_text(encoding="utf-8")
             assert '"response"' in text and '"speed"' in text and '"pose"' in text
             assert "ask_character" in text  # 委譲バイアスの実演
+
+
+# ─── 呼び方の表 (call_names / get_call_name) ────────────────────────────────
+
+# 2026-12 に決めた、話し手ごとの呼び方の表 (話し手 → 相手の slug → 呼び方)。配信者のルカの slug は "ruka"。
+# 設定文 (system_*.txt) の呼び方の行と同じ内容に保つ。変えるときは、設定文と一緒に直す。
+_DECIDED_CALL_NAMES = {
+    "mimi": {"ruka": "ルカ", "chisame": "ちさめ", "sakura": "さくら", "aruka": "アルカ", "octamaid": "オクタメイド"},
+    "chisame": {"ruka": "ルカ", "mimi": "ミミ", "sakura": "さくら", "aruka": "アルカ", "octamaid": "オクタメイド"},
+    "sakura": {
+        "ruka": "ルカさん", "mimi": "ミミさん", "chisame": "ちさめ", "aruka": "アルカさん", "octamaid": "オクタメイドさん",
+    },
+    "aruka": {"ruka": "ルカ", "mimi": "ミミ様", "chisame": "ちさめさん", "sakura": "さくらさん", "octamaid": "オクタメイド"},
+    "octamaid": {"ruka": "ルカ", "mimi": "ミミ様", "chisame": "ちさめさん", "sakura": "さくらさん", "aruka": "アルカ"},
+}
+
+
+def _missing_call_name_pairs(registry: dict) -> list[tuple[str, str]]:
+    """話すキャラ全員の表から、足りない (話し手, 相手) の組を返す。
+
+    相手は、自分以外の話すキャラと、配信者のルカ ("ruka")。registry から組み立てるので、アルカを登録しない
+    branch (公開の main など) でも、そのまま使える。
+    """
+    speakers = [c for c in registry.values() if c.speaks]
+    missing = []
+    for speaker in speakers:
+        wanted = {c.slug for c in speakers if c.slug != speaker.slug} | {"ruka"}
+        missing.extend((speaker.slug, slug) for slug in sorted(wanted) if not speaker.call_names.get(slug))
+    return missing
+
+
+def _without_aruka(registry: dict, *, drop_rows: bool) -> dict:
+    """アルカを登録しない branch を模した registry を返す。drop_rows なら、各キャラの表のアルカの行も外す。"""
+    out = {}
+    for slug, char in registry.items():
+        if slug == "aruka":
+            continue
+        names = {k: v for k, v in char.call_names.items() if not (drop_rows and k == "aruka")}
+        out[slug] = dataclasses.replace(char, call_names=names)
+    return out
+
+
+class TestCallNames:
+    def test_table_is_complete_for_the_registered_characters(self):
+        """話すキャラ全員が、ほかの話すキャラ全員とルカの呼び方を持つ (足りないと、協働の指示に名前を入れられない)。"""
+        assert _missing_call_name_pairs(CHARACTER_REGISTRY) == []
+
+    @pytest.mark.parametrize("drop_rows", [False, True], ids=["行は残す", "行も外す"])
+    def test_table_is_complete_without_aruka(self, drop_rows):
+        """アルカを登録しない branch (公開の main) を模しても、足りない組は出ない。"""
+        registry = _without_aruka(CHARACTER_REGISTRY, drop_rows=drop_rows)
+        assert "aruka" not in registry
+        assert _missing_call_name_pairs(registry) == []
+
+    def test_missing_pair_is_detected(self):
+        """上の網が空振りしていないことの確かめ: 表から 1 行抜くと、その組が見つかる。"""
+        mimi = CHARACTER_REGISTRY["mimi"]
+        broken = dict(CHARACTER_REGISTRY)
+        broken["mimi"] = dataclasses.replace(
+            mimi, call_names={k: v for k, v in mimi.call_names.items() if k != "ruka"},
+        )
+        assert ("mimi", "ruka") in _missing_call_name_pairs(broken)
+
+    @pytest.mark.parametrize("speaker,target,expected", [
+        pytest.param(speaker, target, name, id=f"{speaker}→{target}")
+        for speaker, row in _DECIDED_CALL_NAMES.items()
+        for target, name in row.items()
+        if speaker in CHARACTER_REGISTRY and (target == "ruka" or target in CHARACTER_REGISTRY)
+    ])
+    def test_values_match_the_decided_table(self, speaker, target, expected):
+        assert get_call_name(speaker, target) == expected
+
+    def test_registry_tables_hold_nothing_but_the_decided_table(self):
+        """登録にあるキャラの表は、決めた表と同じ (登録にない相手の行は、あってもなくてもよい)。ルカは話さないので表がない。"""
+        known = set(CHARACTER_REGISTRY) | {"ruka"}
+        for slug, char in CHARACTER_REGISTRY.items():
+            actual = {k: v for k, v in char.call_names.items() if k in known}
+            expected = {k: v for k, v in _DECIDED_CALL_NAMES.get(slug, {}).items() if k in known}
+            assert actual == expected, slug
+
+    @pytest.mark.parametrize("speaker", [s for s, c in CHARACTER_REGISTRY.items() if c.speaks])
+    def test_honorific_call_names_appear_in_the_speakers_prompt(self, speaker):
+        """敬称のある呼び方 (さん / 様) は、その話し手の設定文にも書いてある。
+
+        WHY: 設定文は呼び方を決める本体で、表は、コードが組む指示 (導入セリフなど) に同じ呼び方を入れるための
+             写し。片方だけ直すと、指示が設定文の決まりと食い違う (アルカがさくらを「さくら」と呼んだ原因)。
+             敬称のない呼び方 (「さくら」など) は、ほかの語の一部に当たって見分けられないので、敬称のあるものだけ見る。
+        """
+        config = CHARACTER_REGISTRY[speaker]
+        if not _real_prompt_exists(config.system_prompt_file):
+            pytest.skip("実キャラ prompt が無い環境 (キャラ資産を削除した fork 等)")
+        prompt = (_PROMPTS_DIR / config.system_prompt_file).read_text(encoding="utf-8")
+        for target, name in config.call_names.items():
+            if "さん" in name or "様" in name:
+                assert name in prompt, f"{speaker} の表の「{name}」({target}) が、{config.system_prompt_file} に無い"
+
+    def test_unlisted_pair_falls_back_to_the_nickname(self, monkeypatch):
+        mimi = CHARACTER_REGISTRY["mimi"]
+        monkeypatch.setitem(CHARACTER_REGISTRY, "mimi", dataclasses.replace(mimi, call_names={}))
+        assert get_call_name("mimi", "sakura") == get_character("sakura").nickname
+
+    def test_nickname_less_target_falls_back_to_the_display_name(self, monkeypatch):
+        mimi = CHARACTER_REGISTRY["mimi"]
+        sakura = CHARACTER_REGISTRY["sakura"]
+        monkeypatch.setitem(CHARACTER_REGISTRY, "mimi", dataclasses.replace(mimi, call_names={}))
+        monkeypatch.setitem(CHARACTER_REGISTRY, "sakura", dataclasses.replace(sakura, nickname=""))
+        assert get_call_name("mimi", "sakura") == sakura.display_name
+
+    @pytest.mark.parametrize("speaker", [None, "", "nosuch"], ids=["None", "空", "未登録"])
+    def test_speaker_without_a_table_gets_the_nickname(self, speaker):
+        """話し手が分からない (None、空、未登録) ときは、表がない話し手と同じに、相手の通り名で呼ぶ。"""
+        assert get_call_name(speaker, "sakura") == "さくら"
+        assert get_call_name(speaker, "ruka") == "ルカ"
+
+    def test_unknown_target_raises(self):
+        with pytest.raises(KeyError, match="未知のキャラクター"):
+            get_call_name("mimi", "nosuch")
+
+    def test_config_without_a_table_is_valid(self):
+        """表を持たない CharacterConfig (fork の自作キャラなど) も作れ、空の表になる。"""
+        from lab_lounge.characters import CharacterConfig
+
+        cfg = CharacterConfig(
+            slug="x", display_name="X", wake_word=None, tts_provider="voicevox", tts_voice="0",
+            system_prompt_file="x.txt",
+        )
+        assert cfg.call_names == {}
