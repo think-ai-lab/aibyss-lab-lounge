@@ -1238,6 +1238,8 @@ def _generate_intro(
     プロンプトに入れる相手とルカの名前は、呼び出し元キャラの呼び方の表から引く
     (characters.get_call_name。例: アルカはさくらを「さくらさん」と呼ぶ)。
     表示名や通り名を直接入れると、設定文で決めた呼び方 (敬称の有無) と食い違う。
+    「フルネームは使わない」の一文は、相手の表示名が呼び方の中に含まれないときだけ入れる
+    (アルカ・オクタメイドは、表示名がそのまま呼び方の字なので、入れると指示が矛盾する)。
 
     emotion/speed/pose 付き JSON で返すため、TTS で感情が反映される。
 
@@ -1278,6 +1280,25 @@ def _generate_intro(
         # 導入セリフは補助なので、名前が引けないだけで協働を落とさない。
         previous_call_name = ""
 
+    # 「決まった呼び方で呼びかけ」の指示。表示名が呼び方の中に含まれる相手 (アルカ・オクタメイド) には、
+    # 「フルネームは使わない」の節を付けない。
+    # WHY: 表示名と通り名が同じ字のキャラでは、「決まった呼び方「オクタメイド」で呼びかけ、フルネーム (オクタメイド) は
+    #      使わない」のように、呼ばせる名前と禁じる名前が同じ字になり、指示が矛盾する (「アルカさん」と呼ばせるときも、
+    #      禁じる「アルカ」が呼び方の中に入っている)。条件は、キャラの名前 (slug) でなく、字の包含で書く。
+    #      後から登録するキャラも、同じ字の組なら同じように扱われる。
+    if target_char.display_name in target_call_name:
+        first_call_rule = f"{target_call_name}には、決まった呼び方「{target_call_name}」で呼びかけてください。\n"
+        later_call_rule = f"- 決まった呼び方「{target_call_name}」で呼びかける\n"
+    else:
+        first_call_rule = (
+            f"{target_call_name}には、決まった呼び方「{target_call_name}」で呼びかけ、"
+            f"フルネーム ({target_char.display_name}) は使わないでください。\n"
+        )
+        later_call_rule = (
+            f"- 決まった呼び方「{target_call_name}」で呼びかけ、"
+            f"フルネーム ({target_char.display_name}) は使わない\n"
+        )
+
     if ask_index <= 1:
         # 1 人目への振り: ルカへの受け止めコメント + target への問いかけ
         intro_prompt = (
@@ -1286,8 +1307,7 @@ def _generate_intro(
             f"1. まず{ruka_call_name}の質問を受け止めるコメントを一言\n"
             f"2. 続けて、{target_call_name}に直接語りかけて同じ内容を聞く\n"
             f"を、あなたの口調で自然に繋げて 1〜3 文で返答してください。\n"
-            f"{target_call_name}には、決まった呼び方「{target_call_name}」で呼びかけ、"
-            f"フルネーム ({target_char.display_name}) は使わないでください。\n"
+            f"{first_call_rule}"
             f"通常の応答と同じ JSON フォーマット (emotion/speed/pose/response) で返してください。"
         )
     else:
@@ -1309,8 +1329,7 @@ def _generate_intro(
             f"- 「ふふ、{ruka_call_name}」「その問いは…」のような{ruka_call_name}呼びかけや感想で始めない\n"
             f"- 「では」「次に」「続いて」などの繋ぎ語、または{target_call_name}の名前から始める\n"
             f"- {target_call_name}に直接語りかけて同じ内容を聞く (1〜2 文)\n"
-            f"- 決まった呼び方「{target_call_name}」で呼びかけ、"
-            f"フルネーム ({target_char.display_name}) は使わない\n"
+            f"{later_call_rule}"
             f"あなたの口調で自然に書いてください。\n"
             f"通常の応答と同じ JSON フォーマット (emotion/speed/pose/response) で返してください。"
         )

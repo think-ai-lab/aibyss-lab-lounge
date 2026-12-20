@@ -1926,8 +1926,7 @@ class TestGenerateIntroCallNames:
             assert text not in prompt, text
         # 通り名で「親しみのある呼び方」と指示する書き方は、もう使わない
         assert "親しみのある呼び方" not in prompt
-        # フルネームを使わない指示は残る
-        assert f"フルネーム ({get_character(target).display_name}) は使わ" in prompt
+        # (フルネームを使わない一文があるか・ないかは、test_full_name_* で見る)
 
     @pytest.mark.parametrize("caller,target,previous,wanted,unwanted", [
         pytest.param(
@@ -1963,13 +1962,20 @@ class TestGenerateIntroCallNames:
         for text in unwanted:
             assert text not in prompt, text
         assert "親しみのある呼び方" not in prompt
-        assert f"フルネーム ({get_character(target).display_name}) は使わ" in prompt
 
     def test_unknown_previous_target_only_drops_the_previous_sentence(self):
         """直前の相手が引けなくても (登録にない slug)、導入セリフは作れる。「先ほど〜に振りました」だけが消える。"""
         prompt = self._prompt("mimi", "chisame", ask_index=2, previous="nosuch")
         assert "先ほど" not in prompt
         assert "続けてちさめにも視点を聞きたい" in prompt
+
+    @staticmethod
+    def _previous_for(caller: str, target: str, ask_index: int) -> str:
+        """2 人目の指示文に渡す「直前の相手」の slug。話し手と協働先のどちらでもない、登録にあるキャラ (1 人目は空)。"""
+        if ask_index <= 1:
+            return ""
+        others = [t for _, t in _speaking_pairs(with_unknown_caller=False) if t not in (caller, target)]
+        return others[0] if others else ""
 
     @pytest.mark.parametrize("ask_index", [1, 2], ids=["1st", "2nd"])
     @pytest.mark.parametrize("caller,target", _speaking_pairs(with_unknown_caller=False), ids=lambda slug: slug)
@@ -1979,11 +1985,70 @@ class TestGenerateIntroCallNames:
         WHY: 文面を個別に確かめるテストは、確かめた文面の分しか守らない。指示文に「ルカ」を直に書き足すと、
              さくらさんだけ「ルカさん」と呼ぶべきところに「ルカ」が残り、有料の流しまで気づけない。
         """
-        others = [t for _, t in _speaking_pairs(with_unknown_caller=False) if t not in (caller, target)]
-        previous = others[0] if ask_index == 2 and others else ""
+        previous = self._previous_for(caller, target, ask_index)
         forms = _ruka_forms(self._prompt(caller, target, ask_index=ask_index, previous=previous))
         assert forms, "指示文に「ルカ」が 1 つもない (確かめが空振りしている)"
         assert set(forms) == {get_call_name(caller, "ruka")}, forms
+
+    @pytest.mark.parametrize("ask_index", [1, 2], ids=["1st", "2nd"])
+    @pytest.mark.parametrize("caller,target,call_name", [
+        pytest.param("sakura", "aruka", "アルカさん", id="sakura→aruka(アルカさん)"),
+        pytest.param("mimi", "aruka", "アルカ", id="mimi→aruka(アルカ)"),
+        pytest.param("mimi", "octamaid", "オクタメイド", id="mimi→octamaid(オクタメイド)"),
+        pytest.param("sakura", "octamaid", "オクタメイドさん", id="sakura→octamaid(オクタメイドさん)"),
+    ])
+    def test_full_name_sentence_is_left_out_when_the_call_name_contains_it(self, caller, target, call_name, ask_index):
+        """相手の表示名が呼び方の中に含まれる (アルカ・オクタメイド) ときは、「フルネームは使わない」の一文を入れない。
+
+        WHY: 表示名と通り名が同じ字なので、入れると、「決まった呼び方「オクタメイド」で呼びかけ、フルネーム
+             (オクタメイド) は使わない」のように、呼ばせる名前と禁じる名前が同じ字になり、指示が矛盾する。
+        """
+        _skip_unless_registered(caller, target)
+        prompt = self._prompt(caller, target, ask_index=ask_index, previous=self._previous_for(caller, target, ask_index))
+        assert "フルネーム" not in prompt
+        # 呼び方の指示だけが残る (1 人目は文末、2 人目以降は箇条書きの 1 行)
+        rule = (
+            f"{call_name}には、決まった呼び方「{call_name}」で呼びかけてください。\n"
+            if ask_index == 1
+            else f"- 決まった呼び方「{call_name}」で呼びかける\n"
+        )
+        assert rule in prompt
+
+    @pytest.mark.parametrize("ask_index", [1, 2], ids=["1st", "2nd"])
+    @pytest.mark.parametrize("caller,target,full_name,call_name", [
+        pytest.param("octamaid", "mimi", "ミミ・オクタヴィア", "ミミ様", id="octamaid→mimi(ミミ様)"),
+        pytest.param("aruka", "chisame", "波心ちさめ", "ちさめさん", id="aruka→chisame(ちさめさん)"),
+        pytest.param("aruka", "sakura", "八重笠さくら", "さくらさん", id="aruka→sakura(さくらさん)"),
+        pytest.param("mimi", "sakura", "八重笠さくら", "さくら", id="mimi→sakura(さくら)"),
+    ])
+    def test_full_name_sentence_stays_when_the_call_name_does_not_contain_it(
+        self, caller, target, full_name, call_name, ask_index,
+    ):
+        """表示名が呼び方の中に含まれない (ミミ様・ちさめさん・さくらさん) ときは、今までどおり表示名つきの一文がある。"""
+        _skip_unless_registered(caller, target)
+        prompt = self._prompt(caller, target, ask_index=ask_index, previous=self._previous_for(caller, target, ask_index))
+        rule = (
+            f"{call_name}には、決まった呼び方「{call_name}」で呼びかけ、フルネーム ({full_name}) は使わないでください。\n"
+            if ask_index == 1
+            else f"- 決まった呼び方「{call_name}」で呼びかけ、フルネーム ({full_name}) は使わない\n"
+        )
+        assert rule in prompt
+
+    @pytest.mark.parametrize("ask_index", [1, 2], ids=["1st", "2nd"])
+    @pytest.mark.parametrize("caller,target", _speaking_pairs(with_unknown_caller=False), ids=lambda slug: slug)
+    def test_full_name_sentence_never_forbids_a_part_of_the_call_name(self, caller, target, ask_index):
+        """全組: 「フルネーム (X) は使わない」の X は、呼び方の中に入らない。X が呼び方に入らない組には、その一文がある。
+
+        WHY: 条件はキャラの名前 (slug) でなく、字の包含で書いてある。後から登録するキャラ (表示名と通り名が同じ字など)
+             でも、矛盾した指示にならず、禁じる一文も落ちないことを、登録にある全組で確かめる。
+        """
+        prompt = self._prompt(caller, target, ask_index=ask_index, previous=self._previous_for(caller, target, ask_index))
+        full_name = get_character(target).display_name
+        call_name = get_call_name(caller, target)
+        has_sentence = f"フルネーム ({full_name}) は使わ" in prompt
+        assert has_sentence == (full_name not in call_name), (full_name, call_name)
+        if not has_sentence:
+            assert "フルネーム" not in prompt
 
 
 class TestGenerateIntroGuard:
