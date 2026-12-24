@@ -55,6 +55,15 @@ def _utterances(tmp_path, texts=None):
     return _write_jsonl(tmp_path / "agent_utterances.jsonl", rows)
 
 
+def _registered_panelists():
+    """相手の表のうち、登録されているキャラの行。
+
+    WHY: アルカを登録しない branch（公開の main など）でも、表に残った行のせいで落ちないようにする。
+    """
+    registered = {c.slug for c in characters.get_all_characters()}
+    return [(slug, partner) for slug, partner in probe.OTHER_PANELIST.items() if slug in registered]
+
+
 class TestPercentile:
     def test_nearest_rank(self):
         values = [float(v) for v in range(1, 11)]
@@ -115,15 +124,23 @@ class TestInputs:
         assert "2, 3 行目" in str(caught.value) and _SENTINEL not in str(caught.value)
 
     def test_expand_uses_wake_words_and_fixed_partner(self):
-        for slug, partner in probe.OTHER_PANELIST.items():
+        for slug, partner in _registered_panelists():
             text = probe.expand_utterance("{name}、{other}はどう思う？", slug)
             mine = characters.get_character(slug).wake_word
             theirs = characters.get_character(partner).wake_word
             assert text == f"{mine}、{theirs}はどう思う？"
 
     def test_other_panelist_is_always_someone_else_who_has_a_wake_word(self):
-        for slug, partner in probe.OTHER_PANELIST.items():
+        for slug, partner in _registered_panelists():
             assert partner != slug and characters.get_character(partner).wake_word
+
+    def test_every_speaking_character_has_a_fixed_partner(self):
+        """声で話すキャラが全員、相手の表にある。
+
+        WHY: 上の 2 つは表にある分しか見ないので、キャラを足して表へ足し忘れると、測るときに初めて KeyError になる。
+        """
+        speaking = {c.slug for c in characters.get_all_characters() if c.speaks}
+        assert speaking <= set(probe.OTHER_PANELIST)
 
     def test_cycle_is_deterministic(self):
         assert probe.cycle(["a", "b", "c"], 7) == ["a", "b", "c", "a", "b", "c", "a"]

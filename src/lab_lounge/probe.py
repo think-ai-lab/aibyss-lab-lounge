@@ -93,7 +93,8 @@ DEFAULT_N = 30
 FILLER_CHARACTERS = ("mimi", "chisame", "sakura", "octamaid")
 
 # {other}（別のパネリストの呼びかけ）の相手。キャラごとに固定にして、回をまたいで同じ入力にする。
-OTHER_PANELIST = {"mimi": "chisame", "chisame": "sakura", "sakura": "mimi", "octamaid": "chisame"}
+# 声で話すキャラは全員ここに要る（無いと expand_utterance が KeyError になる。テストで見張っている）。
+OTHER_PANELIST = {"mimi": "chisame", "chisame": "sakura", "sakura": "mimi", "octamaid": "chisame", "aruka": "mimi"}
 
 UTTERANCE_CATEGORIES = ("greeting", "explain", "deep", "search", "collab")
 
