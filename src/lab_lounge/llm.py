@@ -8,6 +8,7 @@ llm.py — LLM アダプタ
   - graph.py（ツール無効時の単一ノードと、Agent が失敗した後のフォールバック）と、
     ask_character（導入セリフ）から呼ばれる。直接呼ぶことも想定する
   - 応答の読み方（extract_text、reason_text）をまとめて持つ
+  - Anthropic のモデルごとの送信の設定の表（get_model_settings）を持つ。Agent、つなぎ、ルーターも同じ表を読む
 
 【応答の読み方】
   - 本文: extract_text で、content の text のブロックだけをつなぐ（thinking などは読まない。None は空文字）
@@ -109,6 +110,84 @@ def get_llm_max_output_tokens() -> int | None:
     except ValueError:
         return None
     return value if value > 0 else None
+
+
+# ─── モデルごとの送信の設定 ───────────────────────────────────────
+
+@dataclass(frozen=True)
+class ModelSettings:
+    """Anthropic のモデル 1 つへ送る設定。表（_MODEL_SETTINGS）の 1 行。
+
+    何も書かない ModelSettings() は「表にないモデル」を表し、送る中身を何も変えない。
+
+    Attributes:
+        effort:                   考える量（output_config.effort）。None なら送らない
+        thinking_type:            考えない設定（thinking の type）。None なら thinking を送らない
+        send_temperature:         temperature を送ってよいか。False のモデルは、送ると 400 になる
+        native_structured_output: Agent の応答の型を、API の構造化出力（langchain の ProviderStrategy）で渡すか。
+                                  False なら create_agent に任せる（Anthropic では、型を道具として渡し、
+                                  道具を必ず使わせる形になる）
+    """
+
+    effort: str | None = None
+    thinking_type: str | None = None
+    send_temperature: bool = True
+    native_structured_output: bool = False
+
+    def request_options(self) -> dict[str, Any]:
+        """要求に足す引数を返す。ChatAnthropic にも、SDK の messages.create にも、そのまま渡せる。
+
+        WHY LangChain の reasoning_effort を使わない: 使うと、書いていない
+        thinking={"type": "adaptive", "display": "summarized"} まで LangChain が足す。
+
+        Returns:
+            output_config と thinking のうち、送るものだけの辞書（呼ぶたびに新しく作る）。表にないモデルは空
+        """
+        options: dict[str, Any] = {}
+        if self.effort is not None:
+            options["output_config"] = {"effort": self.effort}
+        if self.thinking_type is not None:
+            options["thinking"] = {"type": self.thinking_type}
+        return options
+
+
+# モデルごとの設定の表。鍵は API に渡すモデル名で、完全に一致したときだけ使う（この 3 つに日付つきの名前はない）。
+# どの行も、2026-12-24 に実 API で受け付けられた形。
+#
+# WHY モデルごとに書く: 考えない設定の形と、道具を必ず使わせる指定（tool_choice の any）を受け付けるかが、
+#     同じ世代でも違い、合わない形は 400 で拒まれる。拒まれると、つなぎの言葉も Agent も落ちる。
+#       - Sonnet 5.5: between_tools だけを受け付ける（disabled は 400）。道具の強制は 400
+#       - Haiku 5.5:  disabled だけを受け付ける（between_tools は 400）。道具の強制は通る
+#       - Sonnet 5.6: 考えるのを切れない（どちらも 400）。道具の強制は 400
+#     temperature は 3 つとも、既定以外の値を 400 で拒む。
+# WHY effort は low: キャラの会話は設定文と Skills が答えを導くので、深く考えさせるより早く返すほうがよい。
+# WHY Haiku 5.5 は考えない: 導入セリフが 0.9〜1.1 秒で返る（考えるままだと 2.7〜2.9 秒）。
+# WHY Haiku 5.5 だけ型の渡し方が違う: 道具の強制を受け付けるので、変える必要がない。API の構造化出力に替えると、
+#     頼んだ記憶の検索をせずに短く答えて終わった（1 回の観察）。
+_MODEL_SETTINGS: dict[str, ModelSettings] = {
+    "claude-sonnet-5-5": ModelSettings(
+        effort="low", thinking_type="between_tools", send_temperature=False, native_structured_output=True,
+    ),
+    "claude-haiku-5-5": ModelSettings(effort="low", thinking_type="disabled", send_temperature=False),
+    "claude-sonnet-5-6": ModelSettings(effort="low", send_temperature=False, native_structured_output=True),
+}
+
+_NO_MODEL_SETTINGS = ModelSettings()
+
+
+def get_model_settings(model: str) -> ModelSettings:
+    """モデル名から、送信の設定を引く。Anthropic へ送る 5 つの所が、同じ表を読むための口。
+
+    読む所: llm._call_anthropic、graph._get_llm_for_agent（協働先の Agent も使う）、graph._build_agent_graph、
+    filler._call_filler_llm、router._call_router_llm。
+
+    Args:
+        model: API に渡すモデル名（例: "claude-haiku-5-5"）
+
+    Returns:
+        表の行。表にないモデルは、何も足さない設定（ModelSettings()）
+    """
+    return _MODEL_SETTINGS.get(model, _NO_MODEL_SETTINGS)
 
 
 # ─── 戻り値型 ─────────────────────────────────────────────────────
@@ -449,6 +528,9 @@ def _call_anthropic(
     ChatAnthropic (langchain-anthropic) を使って LLM を呼び出す。
 
     ANTHROPIC_API_KEY 環境変数が必要。
+
+    設定の表（get_model_settings）にあるモデルには、考える量と考えない設定を足す。呼び出し元が同じ項目
+    （output_config / thinking）を渡したら、そちらを優先する。
     """
     try:
         from langchain_core.messages import HumanMessage, SystemMessage
@@ -468,6 +550,9 @@ def _call_anthropic(
     _max_out = get_llm_max_output_tokens()
     if _max_out is not None:
         kwargs.setdefault("max_tokens", _max_out)
+    # モデルごとの設定。表にないモデルでは何も足さない。
+    for name, value in get_model_settings(model).request_options().items():
+        kwargs.setdefault(name, value)
     llm = ChatAnthropic(model=model, **kwargs)
 
     parts: list[str] = []

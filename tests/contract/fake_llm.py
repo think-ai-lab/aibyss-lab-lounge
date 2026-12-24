@@ -24,7 +24,8 @@ WHY 偽の HTTP サーバか（ほかの手では SDK の中身を通らない�
     - ``scene(provider, name, **params)``: そのプロバイダへの既定の応答を、名前で選ぶ。選べる名前は
       ``SCENES[provider]`` の鍵。何も選ばなければ "ok"
     - "ok" は Agent の構造化に合わせて答える。要求の tools に応答の型（MimiResponse など）があればそれを呼び、
-      Gemini の構造化出力（responseJsonSchema）なら JSON の本文を返す。どちらでもなければ本文だけ（"text" と同じ）
+      API の構造化出力（Gemini の responseJsonSchema、Anthropic の output_config.format）なら JSON の本文を返す。
+      どちらでもなければ本文だけ（"text" と同じ）
     - ``script(model, [reply, ...])``: そのモデルへの応答を、呼ばれた順に並べる。使い切ったら scene に戻る。
       reply は scene の名前（文字列）、``(名前, {params})`` の組、または ``Reply`` そのもの。
       道具を呼ばせるときは ``("tool_call", {"name": "ask_character_tool", "args": {...}})``
@@ -299,7 +300,8 @@ def _http_error(provider: str) -> Callable[..., Reply]:
 #
 # Agent（langchain の create_agent）は、応答の型（MimiResponse など）を 2 通りで強制する。
 #   - ToolStrategy: 型を「道具」として tools に足し、tool_choice で必ずどれかを呼ばせる（OpenAI、Anthropic）
-#   - ProviderStrategy: 型の JSON Schema を API の構造化出力に渡す（Gemini の responseJsonSchema）
+#   - ProviderStrategy: 型の JSON Schema を API の構造化出力に渡す（Gemini の responseJsonSchema、
+#     道具の強制を受け付けない Anthropic のモデルの output_config.format）
 # 既定の "ok" は、要求にどちらかがあれば、その JSON Schema から妥当な値を作って返す。無ければ本文だけを返す。
 # WHY: テストが台本を書かなくても、Agent が 1 往復で構造化の応答に着く。
 
@@ -307,17 +309,27 @@ def _http_error(provider: str) -> Callable[..., Reply]:
 _STRUCTURED_TOOL = re.compile(r"^[A-Z][A-Za-z0-9]*Response$")
 
 
-def example_from_schema(schema: dict[str, Any], *, text: str) -> Any:
+def example_from_schema(schema: dict[str, Any], *, text: str, required_only: bool = False) -> Any:
     """JSON Schema から、妥当な値を 1 つ作る。
 
     既定値があればそれを使い、無ければ型から作る。文字列は text にする（"response" を確かめられるように）。
     $ref と anyOf は扱わない（今の応答の型には出てこない）。
+
+    Args:
+        required_only: 真なら、object の必須でない項目を省く。Anthropic の output_config.format に使う。
+                       SDK は既定値や範囲（default、minimum）を説明の文へ移して送るので、型だけから作ると
+                       範囲の外の値（speed=0）になる。省けば、受け取る側が既定値で埋める
     """
     if "default" in schema:
         return schema["default"]
     kind = str(schema.get("type", "string")).lower()
     if kind == "object":
-        return {name: example_from_schema(sub, text=text) for name, sub in schema.get("properties", {}).items()}
+        required = schema.get("required", [])
+        return {
+            name: example_from_schema(sub, text=text, required_only=required_only)
+            for name, sub in schema.get("properties", {}).items()
+            if not required_only or name in required
+        }
     if kind == "integer":
         return int(schema.get("minimum", 0))
     if kind == "number":
@@ -357,6 +369,12 @@ def google_response_schema(req: RecordedRequest) -> dict[str, Any] | None:
     if config.get("responseMimeType") != "application/json":
         return None
     return config.get("responseJsonSchema") or config.get("responseSchema") or {}
+
+
+def anthropic_response_schema(req: RecordedRequest) -> dict[str, Any] | None:
+    """Anthropic の要求が構造化出力（ProviderStrategy、output_config.format）なら、その JSON Schema を返す。"""
+    form = (req.body.get("output_config") or {}).get("format") or {}
+    return form.get("schema") if form.get("type") == "json_schema" else None
 
 
 # 道具の呼び出しの ID。会話の中で重ならないように、プロセスで 1 つずつ増やす。
@@ -415,12 +433,50 @@ def _scene_ok(provider: str) -> Callable[..., Reply]:
         name = structured_tool_name(req)
         if name is not None:
             return _tool_call(provider, req, name, example_from_schema(tool_schemas(req)[name], text=text))
-        schema = google_response_schema(req) if provider == "google" else None
+        read_schema = {"google": google_response_schema, "anthropic": anthropic_response_schema}.get(provider)
+        schema = read_schema(req) if read_schema is not None else None
         if schema is not None:
-            return text_reply(req, text=json.dumps(example_from_schema(schema, text=text), ensure_ascii=False))
+            value = example_from_schema(schema, text=text, required_only=provider == "anthropic")
+            return text_reply(req, text=json.dumps(value, ensure_ascii=False))
         return text_reply(req, text=text)
 
     return scene
+
+
+def _anthropic_after_thinking(scene: Callable[..., Reply]) -> Callable[..., Reply]:
+    """場面の応答の先頭に、考えた跡（thinking のブロック）を足した場面を作る。
+
+    thinking の既定が空文字なのは、新しい世代のモデルが、既定では考えの文を伏せて署名だけを返すため。
+    """
+
+    def wrapped(req: RecordedRequest, *, thinking: str = "", signature: str = "fake-signature", **params: Any) -> Reply:
+        reply = scene(req, **params)
+        reply.body["content"].insert(0, {"type": "thinking", "thinking": thinking, "signature": signature})
+        return reply
+
+    return wrapped
+
+
+def _anthropic_schema_enforcement_failed(
+    req: RecordedRequest, *, text: str = "", tool: tuple[str, dict[str, Any]] | None = None,
+) -> Reply:
+    """型に合わないまま終わった応答を返す（HTTP 200、stop_reason が schema_enforcement_failed）。
+
+    実 API では出ていない。公式の説明（content は空のことも、JSON が途中で切れることもある。先に書いた
+    道具の呼び出しは残ることがある）から作った。5.5 より後のモデルだけが返すので、ほかのモデルでは例外にする。
+
+    Args:
+        text: 途中まで書かれた本文。空なら本文のブロックを入れない
+        tool: 残っている道具の呼び出し（名前, 引数）。無ければ None
+    """
+    if not (req.model or "").startswith("claude-sonnet-5-6"):
+        raise ValueError(f"schema_enforcement_failed を返さないモデルです: {req.model}")
+    reply = _anthropic_text(req)
+    calls = _tool_call("anthropic", req, *tool).body["content"] if tool is not None else []
+    reply.body["content"] = ([{"type": "text", "text": text}] if text else []) + calls
+    reply.body["stop_reason"] = "schema_enforcement_failed"
+    reply.body["stop_details"] = None
+    return reply
 
 
 SCENES: dict[str, dict[str, Callable[..., Reply]]] = {
@@ -429,7 +485,10 @@ SCENES: dict[str, dict[str, Callable[..., Reply]]] = {
         "text": _anthropic_text,
         "tool_call": _scene_tool_call("anthropic"),
         "thinking_first": _anthropic_thinking_first,
+        "thinking_ok": _anthropic_after_thinking(_scene_ok("anthropic")),
+        "thinking_tool_call": _anthropic_after_thinking(_scene_tool_call("anthropic")),
         "thinking_only_max_tokens": _anthropic_thinking_only_max_tokens,
+        "schema_enforcement_failed": _anthropic_schema_enforcement_failed,
         "partial_max_tokens": _anthropic_partial_max_tokens,
         "refusal": _anthropic_refusal,
         "http_error": _http_error("anthropic"),
@@ -455,7 +514,9 @@ SCENES: dict[str, dict[str, Callable[..., Reply]]] = {
 
 # ─── 公式の拒否の規則 ─────────────────────────────────────────────
 #
-# 実 API が 400 で拒むと公式ドキュメントに書かれている組み合わせ（2026-11 時点）だけを真似る。
+# 実 API が 400 で拒む組み合わせだけを真似る。出どころは 2 つあり、下の表のコメントで分ける。
+#   - 実 API: 2026-12-24 に 1 回ずつ送って確かめたもの（API の版は 2023-06-01）。400 の文も実物
+#   - 公式:   送って確かめてはいないが、公式ドキュメントに書かれているもの（2026-12 時点）
 # 場面や台本より先に見るので、テストが "ok" を選んでいても 400 になる（実 API と同じ）。
 # WHY: 今のキャラのモデルと SDK では発火しない。モデルや SDK を替えたとき、黙って 400 → None に落ちる
 #     経路を、この網で赤くするための備え。
@@ -463,8 +524,53 @@ SCENES: dict[str, dict[str, Callable[..., Reply]]] = {
 
 # この版以降の anthropic-version では、temperature を受け付けない。
 _ANTHROPIC_NO_TEMPERATURE_SINCE = "2026-10-21"
-# 強制の tool_choice（any / tool）と、thinking の disabled を拒むモデル（名前の先頭で見る）。
-_ANTHROPIC_NO_FORCED_TOOL_CHOICE = ("claude-sonnet-5-5", "claude-opus-5-5")
+
+# 400 の文（実物）。
+_NO_TEMPERATURE = "`temperature` is deprecated for this model."
+_NO_FORCED_TOOL = 'tool_choice: type "tool" and "any" are not supported for this model.'
+_SONNET_55_NO_DISABLED = (
+    'To turn thinking off on this model, send "thinking": {"type": "between_tools"} instead of '
+    '{"type": "disabled"}. The model does not think before responding. The short updates it writes between '
+    "tool calls come back as thinking blocks."
+)
+
+
+def _thinking_must_stay_on(kind: str) -> str:
+    """考えるのを切れないモデルの 400 の文。kind は送った thinking の type。"""
+    return (
+        f'"thinking.type.{kind}" is not supported for this model. Use "thinking.type.adaptive" and to minimize '
+        'thinking, set "output_config.effort" to "low".'
+    )
+
+
+@dataclass(frozen=True)
+class _ModelRules:
+    """モデル 1 つが拒むもの。
+
+    Attributes:
+        thinking:    拒む thinking の type → 400 の文
+        forced_tool: 強制の tool_choice（any / tool）を拒むか
+    """
+
+    thinking: dict[str, str]
+    forced_tool: bool
+
+
+# モデル名の先頭 → 拒むもの。ここにあるモデルは、どれも既定（1）以外の temperature を拒む。
+_ANTHROPIC_MODEL_RULES: dict[str, _ModelRules] = {
+    # 実 API（tool_choice は any だけを送った。tool は公式）
+    "claude-sonnet-5-5": _ModelRules({"disabled": _SONNET_55_NO_DISABLED}, forced_tool=True),
+    "claude-haiku-5-5": _ModelRules(
+        {"between_tools": '"thinking.type.between_tools" is not supported for this model.'}, forced_tool=False,
+    ),
+    "claude-sonnet-5-6": _ModelRules(
+        {kind: _thinking_must_stay_on(kind) for kind in ("disabled", "between_tools")}, forced_tool=True,
+    ),
+    # 公式（送って確かめていない。文は、同じく考えるのを切れない Sonnet 5.6 のものを使う）
+    "claude-opus-5-5": _ModelRules(
+        {kind: _thinking_must_stay_on(kind) for kind in ("disabled", "between_tools")}, forced_tool=True,
+    ),
+}
 
 
 def official_rejection(req: RecordedRequest) -> Reply | None:
@@ -475,13 +581,19 @@ def official_rejection(req: RecordedRequest) -> Reply | None:
     version = req.headers.get("anthropic-version", "")
     if "temperature" in body and version >= _ANTHROPIC_NO_TEMPERATURE_SINCE:
         return Reply(400, _error_body("anthropic", 400, "temperature: not supported in this API version"))
-    if (req.model or "").startswith(_ANTHROPIC_NO_FORCED_TOOL_CHOICE):
-        tool_choice = body.get("tool_choice") or {}
-        if isinstance(tool_choice, dict) and tool_choice.get("type") in ("any", "tool"):
-            return Reply(400, _error_body("anthropic", 400, "tool_choice: forced tool use is not supported"))
-        thinking = body.get("thinking") or {}
-        if isinstance(thinking, dict) and thinking.get("type") == "disabled":
-            return Reply(400, _error_body("anthropic", 400, "thinking: disabled is not supported"))
+    model = req.model or ""
+    rules = next((r for prefix, r in _ANTHROPIC_MODEL_RULES.items() if model.startswith(prefix)), None)
+    if rules is None:
+        return None
+    # 実 API に送ったのは 0.9 だけ。既定の 1 が通ることは、公式の説明による。
+    if body.get("temperature", 1) != 1:
+        return Reply(400, _error_body("anthropic", 400, _NO_TEMPERATURE))
+    thinking = body.get("thinking") or {}
+    if isinstance(thinking, dict) and thinking.get("type") in rules.thinking:
+        return Reply(400, _error_body("anthropic", 400, rules.thinking[thinking["type"]]))
+    tool_choice = body.get("tool_choice") or {}
+    if rules.forced_tool and isinstance(tool_choice, dict) and tool_choice.get("type") in ("any", "tool"):
+        return Reply(400, _error_body("anthropic", 400, _NO_FORCED_TOOL))
     return None
 
 

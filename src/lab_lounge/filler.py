@@ -55,7 +55,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from . import degradation
-from .llm import get_llm_timeout_config, read_sdk_reply
+from .llm import get_llm_timeout_config, get_model_settings, read_sdk_reply
 
 # Phase 0.5-J: google.genai を module top で eager import することで、複数スレッド間の
 # 並列 import (= filler スレッド + 本命 LLM スレッド経由の langchain-google-genai が
@@ -674,6 +674,9 @@ def _call_filler_llm(
     None を返すときは degradation の filler_none に数える（2 回続くと V2 の帯に出る）。呼び出し元は
     キャッシュの continue へ落とすので、声は止まらない。
 
+    Anthropic のモデルごとの設定（考える量、考えない設定、temperature を送るか）は llm.get_model_settings の
+    表に従う。上限の 150 はどのモデルでも同じ（考える分を含めても、実測で最大 47 tokens）。
+
     Returns:
         前後の空白を除いた本文。失敗（例外、本文なし）は None
     """
@@ -687,12 +690,16 @@ def _call_filler_llm(
         if provider == "anthropic":
             import anthropic
             client = anthropic.Anthropic(timeout=_timeout, max_retries=_max_retries)
+            settings = get_model_settings(model)
+            options = settings.request_options()
+            if settings.send_temperature:
+                options["temperature"] = 0.9
             resp = client.messages.create(
                 model=model,
                 max_tokens=150,
-                temperature=0.9,
                 system=system_prompt,
                 messages=[{"role": "user", "content": user_text}],
+                **options,
             )
 
         elif provider == "google":

@@ -38,6 +38,7 @@ from .llm import (
     extract_text,
     get_llm_max_output_tokens,
     get_llm_timeout_config,
+    get_model_settings,
     reason_text,
 )
 
@@ -114,6 +115,9 @@ def _get_llm_for_agent(provider: str, model: str):
     自動 retry を付与することで、stall は APITimeoutError として送出され、run_agent の
     except がフォールバック (単一ノード) へ流して配信が自力復帰する。値は env で調整可能。
     ただし OpenAI の Agent だけは再試行しない (下の分岐の WHY を参照)。
+
+    Anthropic のモデルごとの設定 (考える量、考えない設定) は llm.get_model_settings の表に従う。協働先の
+    Agent (ask_character) もこの関数でモデルを作るので、同じ設定になる。
     """
     timeout, max_retries = get_llm_timeout_config("agent")
     # 出力トークン上限 (= 暴走生成の安全弁、None なら上限なし)。reasoning 系モデルが
@@ -141,6 +145,8 @@ def _get_llm_for_agent(provider: str, model: str):
         kwargs = {"model": model, "timeout": timeout, "max_retries": max_retries}
         if max_out is not None:
             kwargs["max_tokens"] = max_out
+        # モデルごとの設定。表にないモデルでは何も足さない。
+        kwargs.update(get_model_settings(model).request_options())
         return ChatAnthropic(**kwargs)
     else:
         from langchain_openai import ChatOpenAI
@@ -384,6 +390,11 @@ def _build_agent_graph(
     Markdown コードブロック / 絵文字 / 装飾文字なしの strict JSON が返る
     (実測でレイテンシも -15% 短縮)。
 
+    応答の型の渡し方: ふつうは型をそのまま渡し、create_agent に選ばせる。道具の強制 (tool_choice の any) を
+    受け付けないモデルは、llm.get_model_settings の表に従って ProviderStrategy で包み、API の構造化出力を使う。
+    このとき、型に合わないまま終わった応答 (stop_reason=schema_enforcement_failed) は、道具を動かす前に
+    例外にして、フォールバックへ流す。
+
     Args:
         provider:        LLM プロバイダ (openai/anthropic/google)
         model:           モデル名
@@ -447,6 +458,29 @@ def _build_agent_graph(
     }
     if response_schema is not None:
         kwargs["response_format"] = response_schema
+        if get_model_settings(model).native_structured_output:
+            from langchain.agents.middleware import wrap_model_call
+            from langchain.agents.structured_output import ProviderStrategy
+
+            @wrap_model_call
+            def discard_schema_failure(request, handler):
+                """型に合わないまま終わった応答を、道具を動かす前に例外にする。
+
+                WHY: この応答には、道具の呼び出しが残っていることがある。create_agent は呼び出しがあれば
+                     そのまま道具を動かすが、公式の説明は「応答を捨てる。中の呼び出しも動かさない」。
+                     例外は _run_agent が受け、単一ノードのフォールバックが送り直しになる。
+                WHY ここで見る: コールバック (BubbleToolCallbackHandler) の例外は LangChain が握るので、止められない。
+                """
+                response = handler(request)
+                for message in response.result:
+                    if _message_finish(message) == "schema_enforcement_failed":
+                        raise _AgentNoReply(
+                            "応答が型に合わないまま終わりました (finish_reason=schema_enforcement_failed)"
+                        )
+                return response
+
+            kwargs["response_format"] = ProviderStrategy(response_schema)
+            kwargs["middleware"] = [discard_schema_failure]
 
     agent = create_agent(**kwargs)
     # ログ強化 L-2: キャラ識別子を先頭に出して、ターン毎にどのキャラの Agent か判別容易に
