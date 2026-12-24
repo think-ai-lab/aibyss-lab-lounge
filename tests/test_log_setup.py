@@ -209,8 +209,8 @@ class TestSensitiveLoggerSuppression:
 class TestHttpLibraryLoggerNamesExist:
     """抑制の名前が、実在する logger の名前であること (綴りの違いで、抑制が黙って空振りしない)。
 
-    WHY: httpx2 / httpcore2 は、openai 3.x / anthropic 2.x の更新で入る。今の lock には無いので、
-         入っている環境 (next-lock-check の新しい lock) でだけ流れる。入っていなければ skip。
+    WHY: httpx2 / httpcore2 は、google-genai 3 と langsmith が連れてくる間接の部品。L2 が直接は
+         頼んでいないので、入っていない環境では skip する。
     """
 
     @pytest.mark.parametrize(("package", "logger_name"), [("httpx2", "httpx2"), ("httpcore2", "httpcore2")])

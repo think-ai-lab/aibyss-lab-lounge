@@ -704,6 +704,9 @@ def _call_filler_llm(
             client = _GOOGLE_GENAI.Client(
                 http_options=_GOOGLE_GENAI_TYPES.HttpOptions(
                     timeout=int(_timeout * 1000),
+                    # WHY 書く: google-genai 3 は、既定の口が v1beta から v1 に変わった。SDK の版で送り先が
+                    # 変わらないようにする (preview のモデルは v1 に無いことがある)。
+                    api_version="v1beta",
                 ),
             )
             resp = client.models.generate_content(

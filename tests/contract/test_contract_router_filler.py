@@ -105,6 +105,21 @@ def test_normal_reply_is_returned(fake_llm, provider):
     assert [max_out(r.body) for r in sent] == [20, 150], "router, filler の順の出力の上限"
 
 
+def test_google_filler_is_sent_to_v1beta(fake_llm):
+    """filler の Gemini への要求は、v1beta の口へ送る。
+
+    WHY: google-genai 3 は既定の口が v1 なので、api_version の指定が外れると送り先が黙って変わる。偽のサーバは
+         どちらの口にも答えるので、上の正常のテストは通ったままになる。router の口は golden（router_google）が
+         見ているが、filler には golden が無いので、ここで見る。
+    """
+    model = _PROVIDERS["google"]["model"]
+    fake_llm.scene("google", "ok", text="うーん")
+
+    assert _call_filler_llm(model, "独り言を 1 文で。", "ミミちゃん、こんにちは") == "うーん"
+
+    assert [r.path for r in fake_llm.requests_for("google")] == [f"/v1beta/models/{model}:generateContent"]
+
+
 def test_anthropic_http_400_returns_none_with_log(fake_llm, caplog):
     """400 の応答で、両方とも例外を外へ出さず None を返し、失敗をログに残す。"""
     fake_llm.scene("anthropic", "http_error", status=400, message="fake bad request")

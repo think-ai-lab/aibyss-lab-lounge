@@ -78,6 +78,7 @@ from pathlib import Path
 from typing import Any
 
 from . import decision_log, replay, replay_set, router, spend
+from .persona_hash import persona_hashes  # 本番の run_loop も使う（もとは、この道具の中にあった）
 from .spend import EXIT_FAILED, EXIT_OK, EXIT_USAGE, emit, run_tool
 
 EXIT_REFUSED = 2
@@ -879,21 +880,6 @@ def resolve_stream_context(snapshot: Path, *, refresh: bool,
     if not text:
         return None, {"origin": "none", "chars": 0, "sha": None}
     return text, {"origin": origin, "chars": len(text), "sha": hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]}
-
-
-def persona_hashes(slug: str) -> dict[str, str | None]:
-    """人格ファイルと Skills のハッシュ（再現のため。中身は残さない）。"""
-    from .characters import get_character, load_system_prompt
-    from .skill_loader import build_skills_prompt
-
-    def sha(value: str) -> str:
-        return hashlib.sha256(value.encode("utf-8")).hexdigest()[:16]
-
-    try:
-        persona = sha(load_system_prompt(get_character(slug)))
-    except FileNotFoundError:
-        persona = None
-    return {"persona_sha": persona, "skills_sha": sha(build_skills_prompt(slug))}
 
 
 def response_text(result: dict[str, Any]) -> str:

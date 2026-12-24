@@ -125,8 +125,13 @@ def _get_llm_for_agent(provider: str, model: str):
         from langchain_google_genai import ChatGoogleGenerativeAI
         # google genai は max_retries=0 を「デフォルト(5 回)」と解釈するため、
         # 0 を避けて最低 1 を渡す (明示的に有限回へ抑える)。
+        # WHY temperature を書く: langchain-google-genai 4.2.1 は、指定が無いと Gemini 3 に 1.0 を埋めて送っていた。
+        # 4.3 から埋めなくなったので、ライブラリの版で送る中身が変わらないように、ここで決める。
+        # Gemini 4 系へ替えるときは、llm._call_google の同じ値と一緒に外す (4 系はこの値を使わず、Google は今後
+        # 400 にすると案内している。4.6 は、4 系への要求からはこの値を自分で除いて UserWarning を出す)。
         kwargs: dict[str, Any] = {
             "model": model, "timeout": timeout, "max_retries": max(1, max_retries),
+            "temperature": 1.0,
         }
         if max_out is not None:
             kwargs["max_output_tokens"] = max_out
@@ -161,6 +166,34 @@ def _get_llm_for_agent(provider: str, model: str):
 def _is_rag_enabled() -> bool:
     """RAG (retrieve_memory ツール) が有効かどうかを返す。"""
     return os.environ.get("L2_ENABLE_RAG", "false").lower() in ("true", "1", "yes")
+
+
+def _ask_character_description(character_slug: str | None) -> str:
+    """協働の道具 (ask_character_tool) の説明文を、話し手に合わせて作る。
+
+    説明の中の「相手の識別子」の一覧は、LLM が「誰に聞けるか」を知る唯一の場所。載っていない
+    キャラは、名前を出して頼んでも聞いてもらえない。
+
+    WHY 登録から作る: 一覧を書き込むと、キャラを登録したときに直し忘れる (アルカが載らないままに
+    なっていた)。また、登録するキャラは環境や branch で違うので、書き込むと、居ない相手を
+    案内してしまうことがある。
+
+    Args:
+        character_slug: この道具を使う話し手の slug。自分には聞けないので一覧から外す。
+                        None (話し手が決まっていない) のときは、声で話すキャラを全員載せる。
+
+    Returns:
+        LLM に渡す道具の説明文。相手は、声で話すキャラ (speaks=True) から話し手を除き、登録の順に並べる。
+    """
+    from .characters import get_all_characters
+
+    targets = "/".join(
+        char.slug for char in get_all_characters() if char.speaks and char.slug != character_slug
+    )
+    return (
+        "他のAITuberキャラクターに質問する。自分の専門外の質問や、別の視点が欲しい場合に使用する。"
+        f"character_slug は相手の識別子 ({targets})。自分自身には質問しないこと。1 応答で最大 2 回まで。"
+    )
 
 
 def _load_mcp_tools(
@@ -221,9 +254,11 @@ def _load_mcp_tools(
             try:
                 from .mcp_servers.ask_character import ask_character
 
-                @lc_tool
+                # WHY description= (docstring ではなく): 説明の中の相手の一覧が、話し手と
+                # キャラの登録で変わるため。外側の character_slug は話し手、内側の引数
+                # character_slug は LLM が選ぶ相手で、別のもの。
+                @lc_tool(description=_ask_character_description(character_slug))
                 def ask_character_tool(character_slug: str, question: str) -> str:
-                    """他のAITuberキャラクターに質問する。自分の専門外の質問や、別の視点が欲しい場合に使用する。character_slug は相手の識別子 (mimi/chisame/sakura/octamaid)。自分自身には質問しないこと。1 応答で最大 2 回まで。"""
                     return ask_character(character_slug, question)
 
                 tools.append(ask_character_tool)

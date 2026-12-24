@@ -718,6 +718,71 @@ class TestLoadMcpToolsDisableTools:
         assert names_none == names_default
 
 
+class TestAskCharacterToolTargets:
+    """ask_character_tool の説明にある「聞ける相手」の一覧が、キャラの登録から作られること。
+
+    WHY: 一覧が説明文に書き込まれていたときは、後から登録したアルカが載らず、「アルカさんにも聞いてみて」と
+    頼んでも別のキャラに聞いていた。
+    """
+
+    @pytest.fixture
+    def register(self, monkeypatch):
+        """キャラの登録を、並びを決めたテスト用のものに差し替える関数を返す。
+
+        WHY 本物の登録を使わない: 登録するキャラは branch によって違う (公開の main にアルカは居ない)。
+        """
+        from lab_lounge.characters import CharacterConfig
+
+        def _register(*slugs: str) -> None:
+            monkeypatch.setattr("lab_lounge.characters.CHARACTER_REGISTRY", {
+                slug: CharacterConfig(
+                    slug=slug, display_name=slug, wake_word=None,
+                    tts_provider="voicevox", tts_voice="0", system_prompt_file=f"system_{slug}.txt",
+                    speaks=slug != "ruka",
+                )
+                for slug in slugs
+            })
+
+        return _register
+
+    @staticmethod
+    def _description(speaker: str | None) -> str:
+        """話し手 speaker の Agent に渡る、協働の道具の説明文を返す。"""
+        from lab_lounge.graph import _load_mcp_tools
+
+        tools = _load_mcp_tools(character_slug=speaker)
+        return next(tool.description for tool in tools if tool.name == "ask_character_tool")
+
+    @pytest.mark.parametrize(("speaker", "targets"), [
+        ("mimi", "chisame/sakura/octamaid/aruka"),
+        ("chisame", "mimi/sakura/octamaid/aruka"),
+        ("sakura", "mimi/chisame/octamaid/aruka"),
+        ("octamaid", "mimi/chisame/sakura/aruka"),
+        ("aruka", "mimi/chisame/sakura/octamaid"),
+        (None, "mimi/chisame/sakura/octamaid/aruka"),
+    ])
+    def test_targets_are_the_speaking_characters_except_the_speaker(self, register, speaker, targets):
+        """アルカは入り、声で話さない ruka と話し手自身は入らない。並びは登録の順。"""
+        register("mimi", "chisame", "sakura", "octamaid", "ruka", "aruka")
+        assert f"相手の識別子 ({targets})" in self._description(speaker)
+
+    def test_unregistered_character_is_not_offered(self, register):
+        """アルカを登録していない環境 (公開の main) では、居ない相手を案内しない。"""
+        register("mimi", "chisame", "sakura", "octamaid", "ruka")
+        description = self._description("mimi")
+        assert "相手の識別子 (chisame/sakura/octamaid)" in description
+        assert "aruka" not in description
+
+    def test_the_rest_of_the_description_is_unchanged(self, register):
+        """一覧のほかの文 (使いどころ、自分には聞かないこと、回数の上限) は、そのまま LLM に届く。"""
+        register("mimi", "chisame", "sakura", "octamaid", "ruka", "aruka")
+        assert self._description("mimi") == (
+            "他のAITuberキャラクターに質問する。自分の専門外の質問や、別の視点が欲しい場合に使用する。"
+            "character_slug は相手の識別子 (chisame/sakura/octamaid/aruka)。"
+            "自分自身には質問しないこと。1 応答で最大 2 回まで。"
+        )
+
+
 # ─── 失敗のときの定型句 (_generation_node / _tts_node) ─────────────────
 
 

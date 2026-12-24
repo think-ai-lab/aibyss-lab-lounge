@@ -95,7 +95,7 @@ REQUIRED_CHARACTERS = ("mimi", "chisame", "sakura", "octamaid")
 # 先頭は、強制 tool_choice と 2 段目の応答で壊れやすい Anthropic を呼び出し側にした組。
 _COLLAB_PAIRS = (("sakura", "chisame"), ("mimi", "sakura"), ("chisame", "mimi"))
 
-# 親プロセスから継承すると LLM の向き先や認証を変えてしまう環境変数。
+# 親プロセスから継承すると LLM の向き先、認証、送る中身を変えてしまう環境変数。
 # WHY: Claude Code などのツールから起動したプロセスは、ツール自身の接続先を環境変数で引き継ぐ。
 #      そのまま流すと、点検は通っても本番とは別の接続先を測ったことになる。
 INHERITED_LLM_VARS = (
@@ -105,6 +105,15 @@ INHERITED_LLM_VARS = (
     "OPENAI_BASE_URL",
     "OPENAI_API_BASE",
     "GOOGLE_GEMINI_BASE_URL",
+    # ここから下は、SDK と LangChain の新しい版が読むもの。上から順に、Anthropic への要求に足すヘッダ、
+    # OpenAI への要求に足すヘッダ、LangChain の送り先を LangSmith の中継にする指定、Gemini の API の版、
+    # Gemini を Interactions API（別の API）で呼ぶ指定、google-genai が通信に使う部品。
+    "ANTHROPIC_CUSTOM_HEADERS",
+    "OPENAI_CUSTOM_HEADERS",
+    "LANGSMITH_GATEWAY",
+    "GOOGLE_GENAI_API_VERSION",
+    "LANGCHAIN_GOOGLE_USE_INTERACTIONS_API",
+    "GOOGLE_GENAI_HTTP_CLIENT",
 )
 
 # LangSmith はこの 4 つのどれでも有効になる（langsmith は *_TRACING_V2 を先に見る）。
@@ -698,7 +707,7 @@ def _is_loopback_url(value: str) -> bool:
 
 
 def clean_llm_env(env_files: Iterable[Path] = (), *, allow_loopback: bool = False) -> list[str]:
-    """継承した LLM の接続先を環境から外す。.env が指定していれば実行を拒否する。
+    """継承した LLM の接続先など（INHERITED_LLM_VARS）を環境から外す。.env が指定していれば実行を拒否する。
 
     preflight の prepare_env から呼ぶ。LLM を呼ぶ道具を増やすときも、冒頭で同じように呼ぶ。
 
@@ -711,7 +720,7 @@ def clean_llm_env(env_files: Iterable[Path] = (), *, allow_loopback: bool = Fals
         環境から外した変数名（値は返さない）
 
     Raises:
-        SystemExit: .env が接続先を上書きしている（終了コード 2）
+        SystemExit: .env が INHERITED_LLM_VARS のどれかを設定している（終了コード 2）
     """
     for path in env_files:
         # 空の値も止める。SDK は base_url="" を既定へ戻さず、呼び出しごとに接続エラーになる。
@@ -1028,18 +1037,24 @@ def _check_keys(report: Report, providers: set[str], file_names: set[str]) -> No
         targets.add("tavily")
     for provider in sorted(targets):
         names = _PROVIDER_KEYS.get(provider, ())
-        # 本番の LangChain は最初に定義された名前だけを読む。空の GOOGLE_API_KEY は GEMINI_API_KEY を隠し、
-        # Agent の構築が ValidationError で落ちる（raw の genai は空を飛ばすので、filler だけは動く）。
         first = next((name for name in names if name in os.environ), None)
-        present = [first] if first and os.environ[first] else []
-        if not present:
-            status = "FAIL" if real_llm else "WARN"
-            if any(os.environ.get(name) for name in names):
-                # キーはあるので、足すのではなく空の行を消す必要がある。
-                report.add(f"key/{provider}", status, f"unset ({first} が空で、残りの名前は読まれません。この行を消してください)")
-            else:
-                report.add(f"key/{provider}", status, f"unset ({' / '.join(names)})")
-        elif file_names and not any(name in file_names for name in present):
+        # 本番が読むのは、値が空でない最初の名前。langchain-google-genai も google-genai も、空の名前は飛ばす。
+        used = next((name for name in names if os.environ.get(name)), None)
+        broken = "FAIL" if real_llm else "WARN"
+        if used is None:
+            report.add(f"key/{provider}", broken, f"unset ({' / '.join(names)})")
+        elif not os.environ[used].strip():
+            # 空白だけの値も「ある」と読まれる。後ろの名前に正しいキーがあっても使われず、呼び出しが落ちる。
+            # 名前が 1 つのキーは、行を消すと unset になるので、入れ直す方も案内する。
+            report.add(f"key/{provider}", broken, f"{used} が空白だけです。正しいキーを入れるか、この行を消してください")
+        elif used != first:
+            # 先の名前が空で、後ろの名前にキーがある形（空の GOOGLE_API_KEY と GEMINI_API_KEY）。
+            # 本番は動くので止めずに、空の行を消すよう知らせる。
+            detail = f"set（{first} が空なので、{used} を使います。空の行は消してください"
+            if file_names and used not in file_names:
+                detail += f"。{used} は env ファイルになく、親プロセスから継承"
+            report.add(f"key/{provider}", "WARN", detail + "）")
+        elif file_names and used not in file_names:
             report.add(f"key/{provider}", "WARN", "set（env ファイルになく、親プロセスから継承）")
         else:
             report.add(f"key/{provider}", "PASS", "set")

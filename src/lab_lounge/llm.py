@@ -396,6 +396,8 @@ def _call_google(
     _timeout, _max_retries = get_llm_timeout_config("agent")
     kwargs.setdefault("timeout", _timeout)
     kwargs.setdefault("max_retries", max(1, _max_retries))
+    # 指定が無ければ 1.0 を送る。理由と、外す時期は graph._get_llm_for_agent の temperature と同じ。
+    kwargs.setdefault("temperature", 1.0)
     # 出力トークン上限。google は param 名が max_output_tokens (openai/anthropic と異なる)。
     _max_out = get_llm_max_output_tokens()
     if _max_out is not None:

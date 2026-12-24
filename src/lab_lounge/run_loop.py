@@ -62,6 +62,7 @@ from .character_status import CharacterStatus, CharacterStatusManager
 from .emitter import _transcribe_audio
 from .events import build_bubble_update, build_character_status_update, build_system_degraded
 from .log_setup import setup_logging
+from .persona_hash import describe_persona_hashes
 from .pipeline import PipelineResult, _get_tts_mode, run_pipeline
 from .stream_context import load_stream_context
 from .wake_word import WakeWordResult
@@ -884,6 +885,13 @@ def run_loop(
         "run_loop セッション開始: stream_id=%s session_id=%s",
         session_stream_id, session_id_root,
     )
+
+    # ─── 人格 (設定文と Skills) の版を、実行ログへ 1 行だけ残す ──────────────
+    # 食べ比べや聴き比べの記録に、「どの版の設定文で話したか」を残すため。出すのはハッシュだけで、本文は出さない。
+    # WHY 起動時の 1 回: 設定文はターンごとにファイルから読み直されるが、配信中に書き換えない運用なので、
+    #     起動時の版を 1 行残せば足りる (ターンごとに出すとログが太る)。計算に失敗しても起動は止めない
+    #     (describe_persona_hashes が、失敗した人だけ unavailable と書く)。
+    logger.info("人格のハッシュ (起動時): %s", describe_persona_hashes())
 
     # ─── 劣化の帯 (system.degraded → V2 の /status) の送り先 ──────────────
     # router / filler / graph / bus などが記録した劣化を、このセッションの識別子で publish する。

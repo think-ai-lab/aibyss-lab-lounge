@@ -20,7 +20,7 @@ import logging
 import re
 
 from lab_lounge import graph
-from lab_lounge.characters import get_character
+from lab_lounge.characters import get_call_name, get_character
 from lab_lounge.mcp_servers import ask_character
 from lab_lounge.mcp_servers.ask_character import set_ask_character_context
 
@@ -80,7 +80,8 @@ def _caller_steps(caplog) -> list[int]:
 def test_round_trip_reaches_target_and_back(agent_env):
     """caller → 導入セリフ → 協働先 → caller の往復が通り、途中の各段が今の形で送られる。"""
     caller = get_character(_CALLER)
-    target = get_character(_TARGET)
+    # 協働の指示に入る相手の名前は、caller の呼び方の表から引く (フルネームでも通り名でもない)
+    target_name = get_call_name(_CALLER, _TARGET)
     _, caller_model = _model_of(_CALLER)
     target_provider, target_model = _model_of(_TARGET)
 
@@ -93,7 +94,7 @@ def test_round_trip_reaches_target_and_back(agent_env):
     ]
     # 導入セリフは caller の filler_model で作られた。contextvars の caller_slug が道具のスレッドまで届いた印。
     (intro,) = agent_env.llm.requests_for("openai", caller.filler_model)
-    assert target.nickname in _last_user_text(intro)
+    assert target_name in _last_user_text(intro)
     # 協働先は自分の provider で呼ばれ、導入セリフを含む質問を受け、道具は ask_character を除いた一覧。
     (collab,) = agent_env.llm.requests_for(target_provider, target_model)
     assert "ミミの導入" in str(collab.body["messages"][-1]["content"])
@@ -102,7 +103,7 @@ def test_round_trip_reaches_target_and_back(agent_env):
     assert collab.body["tool_choice"] == {"type": "auto", "disable_parallel_tool_use": True}
     # caller の 2 回目の要求に、整えた協働先の答えが道具の結果として入る。
     back = agent_env.llm.requests_for("openai", caller_model)[-1]
-    assert f"【{target.display_name}からの応答】\nさくらの答え" in _last_user_text(back)
+    assert f"【{target_name}からの応答】\nさくらの答え" in _last_user_text(back)
 
 
 def test_target_failure_returns_no_reply_without_target_voice(agent_env, monkeypatch):
@@ -111,7 +112,7 @@ def test_target_failure_returns_no_reply_without_target_voice(agent_env, monkeyp
     WHY（AGENT-02 の網）: 以前は失敗の文（「エラー: ...」）を協働先の声で読み上げ、Agent の失敗時の
     フォールバックが provider を渡し忘れて、協働先のモデル名を OpenAI へ送っていた。
     """
-    target = get_character(_TARGET)
+    target_name = get_call_name(_CALLER, _TARGET)
     _, caller_model = _model_of(_CALLER)
     target_provider, target_model = _model_of(_TARGET)
     agent_env.tts_chunks = []
@@ -123,7 +124,7 @@ def test_target_failure_returns_no_reply_without_target_voice(agent_env, monkeyp
     _start_round_trip(agent_env, target_scene="http_error", status=400, message="fake target failure")
 
     back = agent_env.llm.requests_for("openai", caller_model)[-1]
-    assert f"{target.display_name}から応答を得られませんでした" in _last_user_text(back)
+    assert f"{target_name}から応答を得られませんでした" in _last_user_text(back)
     # 声は導入セリフ（caller）だけ。協働先の声は合成しない。
     assert synthesized == [_CALLER]
     assert agent_env.bubbles(_TARGET) == []

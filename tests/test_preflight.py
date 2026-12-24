@@ -1520,8 +1520,10 @@ class TestEnvPreparation:
     @pytest.mark.parametrize("name", [
         "ANTHROPIC_BASE_URL", "ANTHROPIC_API_URL", "ANTHROPIC_AUTH_TOKEN",
         "OPENAI_BASE_URL", "OPENAI_API_BASE", "GOOGLE_GEMINI_BASE_URL",
+        "ANTHROPIC_CUSTOM_HEADERS", "OPENAI_CUSTOM_HEADERS", "LANGSMITH_GATEWAY",
+        "GOOGLE_GENAI_API_VERSION", "LANGCHAIN_GOOGLE_USE_INTERACTIONS_API", "GOOGLE_GENAI_HTTP_CLIENT",
     ])
-    def test_every_inherited_endpoint_is_removed(self, isolated, name):
+    def test_every_inherited_var_is_removed(self, isolated, name):
         os.environ[name] = "x"
         preflight.clean_llm_env()
         assert name not in os.environ
@@ -4236,26 +4238,42 @@ class TestKeyRows:
 
 
 class TestGoogleKeyIsReadLikeProduction:
-    """LangChain は最初に定義された名前だけを読む。空の GOOGLE_API_KEY は GEMINI_API_KEY を隠して Agent の構築で落ちる。"""
+    """langchain-google-genai も google-genai も、空の GOOGLE_API_KEY を飛ばして GEMINI_API_KEY を読む。点検も同じに読む。"""
 
-    def test_blank_google_key_hides_the_gemini_key(self, isolated):
-        os.environ.update({"GOOGLE_API_KEY": "", "GEMINI_API_KEY": "dummy-gemini"})
-        real = preflight.Report()
-        os.environ["L2_USE_REAL_LLM"] = "true"
-        preflight._check_keys(real, {"google"}, set())
-        check = _status(real, "key/google")
-        assert check.status == "FAIL"
-        # キーを足しても直らないので、消す行を名指しする。
-        assert "GOOGLE_API_KEY" in check.detail and "消" in check.detail
-        os.environ["L2_USE_REAL_LLM"] = "false"
-        dummy = preflight.Report()
-        preflight._check_keys(dummy, {"google"}, set())
-        assert _status(dummy, "key/google").status == "WARN"
+    @pytest.mark.parametrize("real_llm", ["true", "false"])
+    def test_blank_google_key_with_a_gemini_key_is_a_warning(self, isolated, real_llm):
+        """本番は動くので止めない。書き損じなので、使われる名前と、消す行を知らせる。キーの値は出さない。"""
+        os.environ.update({"L2_USE_REAL_LLM": real_llm, "GOOGLE_API_KEY": "", "GEMINI_API_KEY": "dummy-gemini"})
+        report = preflight.Report()
+        preflight._check_keys(report, {"google"}, set())
+        check = _status(report, "key/google")
+        assert check.status == "WARN"
+        assert check.detail == "set（GOOGLE_API_KEY が空なので、GEMINI_API_KEY を使います。空の行は消してください）"
+
+    def test_inherited_gemini_key_behind_a_blank_google_key_is_named(self, isolated):
+        """env ファイルにないキーは、Explorer から起動する本番には無い。ほかのキーと同じように、継承だと知らせる。"""
+        os.environ.update({"L2_USE_REAL_LLM": "true", "GOOGLE_API_KEY": "", "GEMINI_API_KEY": "dummy-gemini"})
+        report = preflight.Report()
+        preflight._check_keys(report, {"google"}, {"GOOGLE_API_KEY"})
+        check = _status(report, "key/google")
+        assert check.status == "WARN"
+        assert "空の行は消してください" in check.detail
+        assert "GEMINI_API_KEY は env ファイルになく、親プロセスから継承" in check.detail
+
+    @pytest.mark.parametrize("gemini", ["", "   "])
+    def test_blank_google_key_without_a_usable_gemini_key_fails(self, isolated, gemini):
+        """後ろの名前も空か、空白だけ（送ると空のキーになる）なら、動くとは言えない。"""
+        os.environ.update({"L2_USE_REAL_LLM": "true", "GOOGLE_API_KEY": "", "GEMINI_API_KEY": gemini})
+        report = preflight.Report()
+        preflight._check_keys(report, {"google"}, set())
+        assert _status(report, "key/google").status == "FAIL"
 
     @pytest.mark.parametrize("env", [
         {"GEMINI_API_KEY": "dummy-gemini"},
         {"GOOGLE_API_KEY": "dummy-google"},
         {"GOOGLE_API_KEY": "dummy-google", "GEMINI_API_KEY": ""},
+        # 後ろの名前は読まれないので、そこが空白だけでも本番は動く。
+        {"GOOGLE_API_KEY": "dummy-google", "GEMINI_API_KEY": "   "},
     ])
     def test_keys_production_can_read_pass(self, isolated, env):
         os.environ.update({"L2_USE_REAL_LLM": "true", **env})
@@ -4263,16 +4281,63 @@ class TestGoogleKeyIsReadLikeProduction:
         preflight._check_keys(report, {"google"}, set())
         assert _status(report, "key/google").status == "PASS"
 
-    def test_production_really_stops_on_the_blank_key(self, isolated):
-        """FAIL の根拠。LangChain の読み方が変わったら、このテストが落ちるので判定を見直す。"""
+    def test_production_really_reads_the_gemini_key_past_a_blank_google_key(self, isolated):
+        """WARN の根拠。LangChain の読み方が変わったら、このテストが落ちるので判定を見直す。"""
         pytest.importorskip("langchain_google_genai")
-        from pydantic import ValidationError
-
         from lab_lounge.graph import _get_llm_for_agent
 
         os.environ.update({"GOOGLE_API_KEY": "", "GEMINI_API_KEY": "dummy-gemini"})
-        with pytest.raises(ValidationError):
-            _get_llm_for_agent("google", "gemini-dummy")
+        client = _get_llm_for_agent("google", "gemini-dummy")
+        assert client.google_api_key.get_secret_value() == "dummy-gemini"
+
+
+class TestWhitespaceOnlyKey:
+    """空白だけのキーは「ある」と読まれて送られ、呼び出しが落ちる。set で緑にすると、配信が始まってから気づく。"""
+
+    @pytest.mark.parametrize(("env", "name"), [
+        # 後ろに正しいキーがあっても、先に読まれるのは空白の方。
+        ({"GOOGLE_API_KEY": "   ", "GEMINI_API_KEY": "dummy-gemini"}, "GOOGLE_API_KEY"),
+        ({"GOOGLE_API_KEY": "\t"}, "GOOGLE_API_KEY"),
+        ({"GEMINI_API_KEY": "   "}, "GEMINI_API_KEY"),
+        # 空の名前は飛ばされるので、直す行は後ろの名前。
+        ({"GOOGLE_API_KEY": "", "GEMINI_API_KEY": "   "}, "GEMINI_API_KEY"),
+    ])
+    def test_the_name_production_reads_is_named_and_fails(self, isolated, env, name):
+        os.environ.update({"L2_USE_REAL_LLM": "true", **env})
+        report = preflight.Report()
+        preflight._check_keys(report, {"google"}, set())
+        check = _status(report, "key/google")
+        assert check.status == "FAIL"
+        # 文はこれで全部。キーの値は、どちらの名前のものも出さない。
+        assert check.detail == f"{name} が空白だけです。正しいキーを入れるか、この行を消してください"
+
+    @pytest.mark.parametrize(("provider", "name"), [
+        ("openai", "OPENAI_API_KEY"), ("anthropic", "ANTHROPIC_API_KEY"), ("tavily", "TAVILY_API_KEY"),
+    ])
+    def test_a_key_with_a_single_name_fails(self, isolated, provider, name):
+        # Tavily の行は、ツールが有効なときだけ出る。
+        os.environ.update({"L2_USE_REAL_LLM": "true", "L2_ENABLE_TOOLS": "true", name: "   "})
+        report = preflight.Report()
+        preflight._check_keys(report, {provider}, set())
+        check = _status(report, f"key/{provider}")
+        assert (check.status, check.detail) == ("FAIL", f"{name} が空白だけです。正しいキーを入れるか、この行を消してください")
+
+    def test_dummy_mode_is_a_warning(self, isolated):
+        """ダミー起動は LLM を呼ばないので止めない。"""
+        os.environ.update({"L2_USE_REAL_LLM": "false", "OPENAI_API_KEY": "   "})
+        report = preflight.Report()
+        preflight._check_keys(report, {"openai"}, set())
+        check = _status(report, "key/openai")
+        assert (check.status, check.detail) == ("WARN", "OPENAI_API_KEY が空白だけです。正しいキーを入れるか、この行を消してください")
+
+    def test_production_really_does_not_fall_back_to_the_gemini_key(self, isolated):
+        """FAIL の根拠。LangChain が空白だけの名前を飛ばすようになったら、このテストが落ちるので判定を見直す。"""
+        pytest.importorskip("langchain_google_genai")
+        from lab_lounge.graph import _get_llm_for_agent
+
+        os.environ.update({"GOOGLE_API_KEY": "   ", "GEMINI_API_KEY": "dummy-gemini"})
+        client = _get_llm_for_agent("google", "gemini-dummy")
+        assert client.google_api_key.get_secret_value().strip() == ""
 
 
 class TestFlagRows:
