@@ -207,6 +207,18 @@ PRICES: dict[str, Price] = {
         "anthropic", Rate(3.00, 15.00, 0.30, 3.75, 6.00), _ANTHROPIC_SOURCE, "2026-11-16",
         note="1M の文脈まで同じ単価",
     ),
+    "claude-sonnet-5-5": Price(
+        "anthropic", Rate(2.00, 10.00, 0.10, 2.50, 4.00), _ANTHROPIC_SOURCE, "2026-12-24",
+        note="1M の文脈まで同じ単価",
+    ),
+    "claude-sonnet-5-6": Price(
+        "anthropic", Rate(2.00, 10.00, 0.10, 2.50, 4.00), _ANTHROPIC_SOURCE, "2026-12-24",
+        note="1M の文脈まで同じ単価",
+    ),
+    "claude-haiku-5-5": Price(
+        "anthropic", Rate(0.10, 0.50, 0.01, 0.125, 0.20), _ANTHROPIC_SOURCE, "2026-12-24",
+        long_rate=Rate(0.50, 2.50, 0.05, 0.625, 1.00), long_over_tokens=100_000,
+    ),
     "gpt-5.5": Price(
         "openai", Rate(5.00, 30.00, 0.50), _OPENAI_SOURCE, "2026-11-16",
         long_rate=Rate(10.00, 45.00, 1.00), long_over_tokens=272_000,

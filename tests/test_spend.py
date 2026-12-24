@@ -125,6 +125,31 @@ class TestPrices:
         assert short == pytest.approx(272_000 * 5.00 / 1e6)
         assert long == pytest.approx((200_000 * 10.00 + 72_001 * 1.00) / 1e6)
 
+    @pytest.mark.parametrize("model, long, expected", [
+        ("claude-sonnet-5-5", False, (2.00, 10.00, 0.10, 2.50, 4.00)),
+        ("claude-sonnet-5-6", False, (2.00, 10.00, 0.10, 2.50, 4.00)),
+        ("claude-haiku-5-5", False, (0.10, 0.50, 0.01, 0.125, 0.20)),
+        ("claude-haiku-5-5", True, (0.50, 2.50, 0.05, 0.625, 1.00)),
+    ])
+    def test_new_anthropic_rates_match_the_official_table(self, model, long, expected):
+        """入力、出力、キャッシュを読む、5 分の書き込み、1 時間の書き込みの順。"""
+        price = spend.PRICES[model]
+        rate = price.long_rate if long else price.rate
+        assert (rate.input, rate.output, rate.cache_read, rate.cache_write_5m, rate.cache_write_1h) == expected
+
+    def test_haiku_55_counts_cached_input_toward_the_long_prompt_limit(self):
+        """10 万 tokens ちょうどまでは安い帯。キャッシュから読んだ分も長さに入り、超えると全体が高い帯になる。"""
+        price = spend.PRICES["claude-haiku-5-5"]
+        short = spend.cost_usd(price, spend.Usage(input=10_000, cache_read=90_000))
+        long = spend.cost_usd(price, spend.Usage(input=10_001, cache_read=90_000))
+        assert short == pytest.approx((10_000 * 0.10 + 90_000 * 0.01) / 1e6)
+        assert long == pytest.approx((10_001 * 0.50 + 90_000 * 0.05) / 1e6)
+
+    @pytest.mark.parametrize("model", ["claude-sonnet-5-5", "claude-sonnet-5-6"])
+    def test_new_sonnets_keep_one_rate_for_long_prompts(self, model):
+        price = spend.PRICES[model]
+        assert price.rate_for(900_000) == price.rate
+
     def test_estimate_is_above_the_real_cost(self):
         body = json.dumps(_body()).encode()
         real = spend.cost_usd(_HAIKU, spend.Usage(input=len(body) // 4, output=20))
