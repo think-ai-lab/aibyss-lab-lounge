@@ -421,7 +421,7 @@ PASS 36 / FAIL 1 / WARN 2 / SKIP 1 / 本応答の tokens in=52310 out=840
 **トラブルシュート**:
 - `deps/uv.lock` が FAIL: extra を選んだ `uv sync` や素の `uv sync` で、残りの extras が消えている。`uv sync --frozen --all-extras` で直る
 - `tts-config/<キャラ>` が FAIL: `L2_IRODORI_VOICES_JSON` の `voices.json` がないか、voice が未登録か、参照音声がないか、JSON の形が違う。既定の場所と `.env.example` の値は作者の環境のものなので、自分の `voices.json` を指す。全文は `logs/preflight/` に残る。LLM の経路だけ確かめるなら `--no-pipeline` で流せる
-- `tts-synth/<キャラ>` が FAIL: 声を実際に作れなかった。「つながりません」なら、エンジンを先に起動する（irodori は `aibyss-workspace/scripts/aibyss.ps1 start -Irodori`、VOICEVOX は `docker start aibyss-voicevox`）。同じエンジンを使う残りの人は、試さずに同じ理由で FAIL になる。「HTTP 500」のように 1 人だけが落ちるなら、その声の参照音声や `voices.json` の中身を疑う。「秒以内に声を作れませんでした」なら、エンジンが固まっていないかを見て、重いだけなら `L2_PREFLIGHT_SYNTH_TIMEOUT_SEC` を延ばす。全文は `logs/preflight/` に残る。アルカだけは `[FAIL*]` で合否に数えないが、オクタメイドの送り出しが不調になったときに、声で知らせる役が欠ける
+- `tts-synth/<キャラ>` が FAIL: 声を実際に作れなかった。「つながりません」なら、エンジンを先に起動する（irodori は `aibyss-workspace/scripts/aibyss.ps1 start -Irodori`、VOICEVOX は `docker start aibyss-voicevox`）。同じエンジンを使う残りの人は、試さずに FAIL になる（時間切れのときも同じ）。「HTTP 500」のように 1 人だけが落ちるなら、その声の参照音声や `voices.json` の中身を疑う。「秒以内に声を作れませんでした」なら、エンジンが固まっていないかを見て、重いだけなら `L2_PREFLIGHT_SYNTH_TIMEOUT_SEC` を延ばす。全文は `logs/preflight/` に残る。アルカだけは `[FAIL*]` で合否に数えないが、オクタメイドの送り出しが不調になったときに、声で知らせる役が欠ける
 - 終了コード 2 で `aibyss:events へ書き込むので止めました`: `--profile dev` なら `.env.dev` がないか `REDIS_STREAM_KEY` の誤り。`--allow-prod` は本番の正史へ書くので、dev の点検で付けない
 - `stream_context` が FAIL: `current.md` が UTF-8 以外で書かれている（PowerShell 5 の `>` など）。本番も起動時に同じ理由で落ちるので、UTF-8 で書き直す
 - `obs` が WARN で「形が不正です」: `L2_OBS_WS_URL` の形が不正（port が数字でないなど）。本番は OBS 連携を無効にして起動を続ける（立ち絵が動かず、V2 の `/status` に「OBS 未接続」の帯が出る）。`ws://host:port` の形に直す

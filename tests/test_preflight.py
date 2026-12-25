@@ -2356,12 +2356,34 @@ class TestVoiceSynthesis:
         assert len([slug for slug, *_ in engines.calls if slug in down]) == 1
         assert "host.example" not in capsys.readouterr().out
 
-    def test_too_slow_tells_how_long_it_waited(self, isolated, engines):
+    def test_a_stuck_engine_is_waited_for_only_once(self, isolated, engines):
+        """1 人が時間切れなら、同じエンジンの残りは試さない。試すと、固まったエンジンを人数分だけ待つ。"""
         os.environ["L2_PREFLIGHT_SYNTH_TIMEOUT_SEC"] = "90"
-        engines.fail["mimi"] = TimeoutError("timed out")
+        engines.fail = {slug: TimeoutError("timed out") for slug in ("mimi", "chisame", "sakura", "aruka")}
         checks = self._run(isolated)
-        assert checks["mimi"].detail == "90 秒以内に声を作れませんでした"
-        assert checks["chisame"].status == "PASS"  # 遅いのは 1 人だけかもしれないので、残りの人も試す
+        skipped = "irodori サイドカーが 90 秒以内に答えなかったので、試していません"
+        assert {slug: check.detail for slug, check in checks.items() if check.status == "FAIL"} == {
+            "mimi": "90 秒以内に声を作れませんでした",
+            "chisame": skipped,
+            "sakura": skipped,
+            "aruka": f"{skipped}。送り出しの不調を、声で知らせる役が欠けます",
+        }
+        assert checks["octamaid"].status == "PASS"
+        assert sorted(slug for slug, *_ in engines.calls) == ["mimi", "octamaid"]
+
+    def test_only_aruka_too_slow_does_not_stop_the_stream(self, isolated, engines):
+        """アルカだけが時間切れなら、配信は始められる。
+
+        WHY 登録の全員で流す: 登録の並びで、アルカがスタジオの最後であることに頼っている。アルカが先になると、
+             必須の人まで「試していません」の FAIL になり、起動が止まる。
+        """
+        engines.fail["aruka"] = TimeoutError("timed out")
+        checks = self._run(isolated)
+        assert {slug: check.status for slug, check in checks.items()} == {
+            "mimi": "PASS", "chisame": "PASS", "sakura": "PASS", "octamaid": "PASS", "aruka": "FAIL",
+        }
+        assert checks["aruka"].detail.startswith("180 秒以内に声を作れませんでした")
+        assert self._exit_code(checks) == preflight.EXIT_OK
 
     def test_silence_is_fail(self, isolated, engines):
         engines.duration["octamaid"] = 0

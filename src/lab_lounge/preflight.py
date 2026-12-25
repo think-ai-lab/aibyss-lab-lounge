@@ -1470,7 +1470,9 @@ def _check_tts_synth(report: Report, characters: list[Any], capture: _LogCapture
     if not _is_truthy(os.environ.get("L2_USE_REAL_TTS")):
         return
     misconfigured = {check.name for check in report.checks if check.status == "FAIL"}
-    unreachable: dict[str, str] = {}  # つながらなかった provider → 理由。残りの人は試さない
+    # つながらないか、時間切れになった provider → 残りの人の行に出す理由。残りの人は試さない。
+    # WHY 時間切れも: エンジンが固まっていると、1 人ずつ上限まで待ち、起動が 10 分以上待たされる。
+    given_up: dict[str, str] = {}
     with _patient_synthesis(_synth_timeout_sec()):
         for character in characters:
             provider = character.tts_provider
@@ -1479,7 +1481,7 @@ def _check_tts_synth(report: Report, characters: list[Any], capture: _LogCapture
             if f"tts-config/{character.slug}" in misconfigured:
                 continue  # 作れない理由は、もう設定の行に出ている
             name = f"tts-synth/{character.slug}"
-            problem = unreachable.get(provider)
+            problem = given_up.get(provider)
             if problem is None:
                 started = time.monotonic()
                 try:
@@ -1493,9 +1495,11 @@ def _check_tts_synth(report: Report, characters: list[Any], capture: _LogCapture
                     failure = voice_paths.failure_of(exc)
                     if failure is not None and failure.result == "connection":
                         problem = f"{_ENGINE_NAMES[provider]}につながりません。先に起動してください"
-                        unreachable[provider] = problem
+                        given_up[provider] = problem
                     elif failure is not None and failure.result == "timeout":
-                        problem = f"{_synth_timeout_sec():g} 秒以内に声を作れませんでした"
+                        limit = f"{_synth_timeout_sec():g} 秒以内に"
+                        problem = f"{limit}声を作れませんでした"
+                        given_up[provider] = f"{_ENGINE_NAMES[provider]}が {limit}答えなかったので、試していません"
                     else:
                         problem = f"声を作れません ({_describe_exc(exc)})"
             if character.slug == "aruka":
