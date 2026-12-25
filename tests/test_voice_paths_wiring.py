@@ -391,6 +391,8 @@ class TestCallers:
         monkeypatch.setattr(
             filler, "select_filler_path", lambda slug, category="opener", last_index=-1: (tmp_path / "a.wav", 0),
         )
+        # 声の失敗の後は、作り置きの声を飛ばし、2 本目の独り言まで進まない。ここでは数え方だけを見るので、鳴らしたことにする
+        monkeypatch.setattr(filler, "should_skip_ready_made", lambda slug, kind: False)
         with patch("lab_lounge.audio_io.play_audio_file"), patch("time.sleep"):
             filler.run_filler_loop("mimi", stop)
         rows = [r.getMessage() for r in caplog.records if r.getMessage().startswith("VOICE SYNTH ")]

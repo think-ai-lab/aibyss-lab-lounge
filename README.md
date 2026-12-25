@@ -588,6 +588,7 @@ uv run --frozen --all-extras python -m lab_lounge.c2_probe timeouts --label past
 
 - **「道ごと」か「一人だけ」か**: サーバに届かない失敗は 1 回で道の不調とみなす。そうでない失敗（HTTP 500 など）は、別の人も失敗したか、だれの声も作れないまま同じ人が次のターンでも失敗したときに、道の不調とみなす。片方の道の声が作れても、もう片方の帯は消えない。
 - **見守りと、直ったかの確かめ**: サーバの応答は 5 秒ごとに見る（`L2_VOICE_HEALTH_INTERVAL_SEC`）。2 回続けて応答がなければ、合成を試さずにすぐ失敗にして、会話を止めない。応答はあるのに不調の間は、15 秒ごとに短い文を試しに作り（音は鳴らさない）、作れたら帯を消す。
+- **作り置きの声**（つなぎの言葉、協働の相手のつなぎ、挙手の一声）は、その人の声が届いていない間（道の不調か、その人だけの不調の帯が出ている間）は鳴らさない。サーバが止まっていても鳴る音なので、画面が「不調」なのに本人の声が聞こえる、という矛盾を防ぐ。決めるのは鳴らす直前で、代わりの音は入れず、直れば次の一声からまた鳴る。挙手の吹き出しと合図の音は変わらない。その場で作れた声は、いつも鳴らす。
 - **カードの文**は、その人が次に考え始めるまで残る。ルカが読み上げて代わりに伝えられる。
 - **協働の相手の声**は、最初の一切れを最大 30 秒待つ。一切れも作れなければ、話し手（caller）に「届いていない」と中身を返し、相手が話した前提で呼応させない。話し手がオクタメイドのとき（と、オクタメイドに聞いたアルカ）は、本人が知らせも兼ねる。知らせる人の声も出せなければ、話し手が自分で断ってから伝える。話し手自身の声の道も不調なら、協働の中では知らせず、話し手の番に任せる。
 - **「戻りました」**は、声で知らせていた不調だけに言う。オクタメイドの送り出しのほうは、話し手の LLM を待たせずに裏で作り、つなぎの言葉と本編より先に鳴らす。3 秒で声ができなければ、そのターンでは鳴らさず、その次へ持ち越す。直ってから 180 秒（`L2_VOICE_RELAPSE_WINDOW_SEC`）以内の再発は、同じ不調の続きとみなす。
@@ -720,7 +721,7 @@ uv run --frozen --all-extras pytest -v     # 詳細表示
 ルーティング (`test_router`)・挙手 (`test_dispatcher`, `test_character_status*`)・グラフ/Agent (`test_graph`, `test_graph_agent`)・
 Retriever/RAG (`test_retriever`, `test_rag_pipeline`)・STT/TTS (`test_stt`, `test_tts`, `test_voicepeak_tts`, `test_sherpa_streaming`)・
 ウェイクワード/VAD (`test_wake_word`, `test_speech_activated`)・MCP ツール (`test_ask_character`, `test_web_search`, `test_retrieve_memory`)・
-OBS (`test_obs`)・フィラー (`test_filler`)・配信文脈 (`test_stream_context`)・声の道と知らせ (`test_voice_paths*`, `test_voice_notices`, `test_lost_voice`, `test_lost_target_voice`, `test_sender_recovery`)・配信前の点検 (`test_preflight`)・起動スクリプト (`test_run_scripts`、`pwsh` がなければ skip)。LLM/STT/TTS 等の外部呼び出しはすべて mock。
+OBS (`test_obs`)・フィラー (`test_filler`)・配信文脈 (`test_stream_context`)・声の道と知らせ (`test_voice_paths*`, `test_voice_notices`, `test_lost_voice`, `test_lost_target_voice`, `test_sender_recovery`, `test_ready_made_voice`)・配信前の点検 (`test_preflight`)・起動スクリプト (`test_run_scripts`、`pwsh` がなければ skip)。LLM/STT/TTS 等の外部呼び出しはすべて mock。
 
 **テストは手元の環境に触れない**（`tests/conftest.py`、隔離そのものは `test_isolation` で確かめる）。サービスが起動中でも、`.env` に本物のキーがあっても、新しい clone と同じ結果になる。
 

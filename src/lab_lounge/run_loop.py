@@ -196,6 +196,9 @@ def _spawn_handraise_phrase_playback(
                      用途で 1.5 秒程度の値が渡される (default 0 = IDLE 即時再生時)
         play_audio_fn: テスト差し替え用。None なら ``audio_io.play_audio_file``
 
+    その人の声が地上に届いていない間は、鳴らさない (should_skip_ready_made)。吹き出しと合図の音は、
+    別の所で出しているので変わらない。
+
     Returns:
         起動した daemon thread。phrase_path=None なら None。
     """
@@ -208,6 +211,9 @@ def _spawn_handraise_phrase_playback(
         if padding_sec > 0:
             time.sleep(padding_sec)
         try:
+            from .filler import should_skip_ready_made
+            if should_skip_ready_made(slug, "handraise"):
+                return
             play_audio_fn(str(phrase_path))
         except Exception as exc:  # noqa: BLE001
             logger.warning(
@@ -734,7 +740,8 @@ def _run_playback_worker(
     再生ワーカー: キューから task dict を受け取り、音声再生と bubble publish を調停する。
 
     動作:
-    1. task dict 受信時:
+    1. task dict 受信時 (作り置きの声の印 "ready_made" があり、その人の声が地上に届いていなければ、
+       後始末だけして次へ進む。前の声の続きとして扱うので、間も立ち絵も変えない):
        - キャラクターが変わったら set_pose_fn で立ち絵切替 (再生直前、正確なタイミング)
        - 前に話していた人の最後のチャンクに is_last の印が無く (声が途中で切れた)、立ち絵が neutral で
          ないままなら、その人を done_delay_seconds 秒後に neutral へ戻す
@@ -757,7 +764,8 @@ def _run_playback_worker(
     Args:
         q:                   queue.Queue[dict | None] — task dict または None sentinel
             task dict: {"url": str, "text": str, "is_last": bool, "character": str,
-                        "pose": str (optional)}
+                        "pose": str (optional),
+                        "ready_made": str (optional。作り置きの声の種類)}
         publish_bubble_fn:   (character: str, step: str, text: str) -> None
         play_audio_fn:       (url: str) -> None  — ブロッキング再生
         cleanup_audio_fn:    (url: str) -> None  — 再生後のファイル削除等
@@ -863,6 +871,13 @@ def _run_playback_worker(
                 time.sleep(done_delay_seconds)
                 publish_bubble_fn(last_character, "done", "")
             break
+
+        # 協働の相手のつなぎは、作り置きの声。声が届いていない人の分は鳴らさず、無かったものとして進む。
+        if task.get("ready_made"):
+            from .filler import should_skip_ready_made
+            if should_skip_ready_made(task["character"], task["ready_made"]):
+                cleanup_audio_fn(task["url"])
+                continue
 
         # chunk dict に inline metadata (`_pre_play_status` / `_pre_play_bubble`) が
         # 埋め込まれていれば、worker が pop した直後 (= 物理再生開始の直前) に発火する。
@@ -1598,6 +1613,10 @@ def run_loop(
                         "character": character,
                         "pose": chunk_pose,  # None or pose value
                     }
+                    from .filler import ready_made_kind
+                    ready_made = ready_made_kind.get()
+                    if ready_made:
+                        task["ready_made"] = ready_made  # 鳴らす直前に、鳴らしてよいかを見る
                     # Phase 3: done_event があれば task に付与 (ask_character 導入セリフ同期用)
                     try:
                         from .mcp_servers.ask_character import _chunk_done_event_var

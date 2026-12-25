@@ -50,6 +50,7 @@ import random
 import shutil
 import threading
 import wave
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from uuid import uuid4
@@ -90,6 +91,11 @@ _FILLER_AUDIO_DIR = Path(__file__).resolve().parent.parent.parent / "data" / "au
 # "degraded" は失敗のときの定型句 (select_degraded_line)。
 CATEGORIES: tuple[str, ...] = ("opener", "continue", "bridge", "closer", "handraise", "degraded")
 _VALID_SECTIONS = frozenset(CATEGORIES)
+
+# 再生キューの口 (on_tts_chunk) へ作り置きの声を渡す間だけ、その種類 ("bridge") を入れる。run_loop が読んで、
+# 鳴らす直前に should_skip_ready_made で見る。ふつうの声を渡す時は None。
+# WHY 引数にしない: on_tts_chunk を 4 つの引数で差し替えている所 (復旧の声、点検、テスト) を変えずに済む。
+ready_made_kind: ContextVar[str | None] = ContextVar("ready_made_kind", default=None)
 
 
 def is_filler_enabled() -> bool:
@@ -138,6 +144,32 @@ class FillerPhraseSet:
 
     def __len__(self) -> int:
         return sum(len(lst) for lst in self.by_category().values())
+
+
+def should_skip_ready_made(slug: str, kind: str) -> bool:
+    """作り置きの声を鳴らさないほうがよいか。鳴らす直前に呼ぶ。
+
+    その人の声が地上に届いていない間 (画面に不調の帯が出ている間) は True。作り置きの WAV はサーバが止まっていても
+    鳴るので、そのままでは、「不調」と出ているのに本人の声が聞こえる。
+
+    WHY 鳴らす直前: 再生の列に入れた後で不調が分かることも、直ることもある。
+    その場で作れた声には使わない (作れたなら、本当に届いている)。
+
+    Args:
+        slug: 声の持ち主
+        kind: 作り置きの種類 (CATEGORIES のどれか)。ログに残すためだけに使う
+    """
+    from .characters import get_character
+
+    try:
+        provider = get_character(slug).tts_provider
+    except KeyError:
+        return False
+    band = voice_paths.band_of_voice(provider, slug)
+    if band is None:
+        return False
+    logger.info("作り置きの声を飛ばします (声が届いていないため): [%s] %s (%s)", slug, kind, band)
+    return True
 
 
 def _parse_emotion(emotion_str: str) -> dict[str, int]:
@@ -843,6 +875,9 @@ def run_filler_loop(slug: str, stop_event: threading.Event, *, user_text: str = 
     Phase 2: opener 終了後、準備済みなら即再生 / 未完了なら bridge 再生で待機
     Phase 3: LLM 生成フィラーを再生
 
+    作り置きの声（opener、bridge、キャッシュの continue）は、その人の声が地上に届いていない間は鳴らさない
+    （should_skip_ready_made）。代わりの音は入れず、待ち方は同じ。途中で直れば、次の一声からまた鳴る。
+
     フレーズは最後まで再生する（途中中断しない）。
     LLM フィラーは 1 回のみ（繰り返さない）。
 
@@ -865,6 +900,7 @@ def run_filler_loop(slug: str, stop_event: threading.Event, *, user_text: str = 
     filler_ready = threading.Event()
     filler_audio = [None]  # [0] = audio_path or None
     filler_pose = [None]   # [0] = pose value (LLM JSON から抽出)
+    filler_is_ready_made = [False]  # [0] = その場で作れず、キャッシュの continue にしたか
 
     def _prepare_filler():
         # WHY try/finally: ここで例外が出ると filler_ready が立たず、Phase 2 が本応答まで bridge を
@@ -899,11 +935,13 @@ def run_filler_loop(slug: str, stop_event: threading.Event, *, user_text: str = 
                     path, _ = select_filler_path(slug, "continue")
                     if path:
                         filler_audio[0] = str(path)
+                        filler_is_ready_made[0] = True
             else:
                 path, _ = select_filler_path(slug, "continue")
                 if path:
                     logger.info("フィラー continue (cached): [%s] %s", slug, path.name)
                     filler_audio[0] = str(path)
+                    filler_is_ready_made[0] = True
         except Exception as exc:  # noqa: BLE001 - 独り言の準備の失敗で、待ちのフィラーを止めない
             logger.warning("フィラーの準備に失敗しました: [%s] %s", slug, exc)
         finally:
@@ -913,8 +951,9 @@ def run_filler_loop(slug: str, stop_event: threading.Event, *, user_text: str = 
     prep_thread = threading.Thread(target=_prepare_filler, daemon=True)
     prep_thread.start()
 
-    logger.info("フィラー opener 再生: [%s] %s", slug, opener_path.name)
-    play_audio_file(str(opener_path))
+    if not should_skip_ready_made(slug, "opener"):
+        logger.info("フィラー opener 再生: [%s] %s", slug, opener_path.name)
+        play_audio_file(str(opener_path))
 
     if stop_event.is_set():
         logger.debug("フィラー終了（opener 後）: %s", slug)
@@ -930,14 +969,15 @@ def run_filler_loop(slug: str, stop_event: threading.Event, *, user_text: str = 
                 filler_ready.wait(timeout=0.5)
                 continue
             last_bridge_idx = idx
-            logger.info("フィラー %s 再生 (待機): [%s] %s", category, slug, bridge_path.name)
-            play_audio_file(str(bridge_path))
+            if not should_skip_ready_made(slug, category):
+                logger.info("フィラー %s 再生 (待機): [%s] %s", category, slug, bridge_path.name)
+                play_audio_file(str(bridge_path))
             # bridge 間に間を空ける（立て続けの再生を防止）。
             # 中間実走 3 回目 (logs/runs/run_loop_20260509_184653.log) で観察された
             # 「ブリッジフレーズがしつこい」(= 3 秒固定で連続再生されて視聴者が
             # 単調に感じる) 問題への対処として、4〜8 秒のランダムインターバルに
             # 変更する。lower=4 で「再生直後の即時連発」を防ぎ、upper=8 で
-            # 「待ち時間が長すぎる空白」も防ぐ範囲。
+            # 「待ち時間が長すぎる空白」も防ぐ範囲。鳴らさずに飛ばしたときも、同じだけ待つ (空回りしない)。
             if not filler_ready.is_set():
                 filler_ready.wait(timeout=random.uniform(4.0, 8.0))
 
@@ -949,7 +989,8 @@ def run_filler_loop(slug: str, stop_event: threading.Event, *, user_text: str = 
     # LLM フィラーは caller の声で再生される独り言なので、立ち絵も caller の
     # ものに切り替えるのが自然 (前キャラの立ち絵で caller の声が流れる方が
     # 違和感が大きい)。立ち絵切替は LLM フィラーの再生直前に行う。
-    if filler_audio[0]:
+    # 作り置きを飛ばすときは、立ち絵も替えない (LLM の文に付いた pose を、鳴らない声に使わない)。
+    if filler_audio[0] and not (filler_is_ready_made[0] and should_skip_ready_made(slug, "continue")):
         if filler_pose[0]:
             from .obs import set_pose
             set_pose(slug, filler_pose[0])
@@ -989,6 +1030,8 @@ def run_filler_loop(slug: str, stop_event: threading.Event, *, user_text: str = 
             stop_event.wait(timeout=random.uniform(4.0, 8.0))
             if stop_event.is_set():
                 break
+            if should_skip_ready_made(slug, "bridge"):
+                continue  # 回数に数えない。次も、上の 4〜8 秒を待ってから見直す
             logger.info("フィラー bridge 再生 (post-continue): [%s] %s", slug, bridge_path.name)
             play_audio_file(str(bridge_path))
             bridge_play_count += 1

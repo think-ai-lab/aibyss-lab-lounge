@@ -770,7 +770,7 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
         # 受け止めの一言を経て自然に応答へ繋がる。bridge は事前生成キャッシュから取るため、
         # LLM/TTS のレイテンシも上乗せしない。
         try:
-            from ..filler import copy_for_playback, select_filler_path
+            from ..filler import copy_for_playback, ready_made_kind, select_filler_path
             bridge_path, _ = select_filler_path(target_char.slug, "bridge")
             if bridge_path:
                 # Phase 0.5-D-2-α: bridge filler 投入前に cancel_flag check。
@@ -798,12 +798,18 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
                     #   渡すと HUD にそのまま出てしまうため、空文字を渡し、playback worker
                     #   側で「空文字なら speaking publish をスキップ」して直前の thinking
                     #   テロップを維持させる。
-                    on_tts_chunk(
-                        playback_copy.resolve().as_uri(),
-                        "",
-                        False,  # is_last=False — 本応答が続く
-                        target_char.slug,
-                    )
+                    # 作り置きの声だと伝える。相手の声が届いていなければ、鳴らす直前に run_loop が飛ばす。
+                    # WHY ここで決めない: 列に入れてから鳴るまでの間に、不調が分かることも、直ることもある。
+                    mark = ready_made_kind.set("bridge")
+                    try:
+                        on_tts_chunk(
+                            playback_copy.resolve().as_uri(),
+                            "",
+                            False,  # is_last=False — 本応答が続く
+                            target_char.slug,
+                        )
+                    finally:
+                        ready_made_kind.reset(mark)
                     logger.info(
                         "ask_character target bridge filler 投入: [%s] %s",
                         target_char.slug, bridge_path.name,

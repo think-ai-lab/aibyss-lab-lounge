@@ -304,6 +304,28 @@ def is_unresponsive(path: str) -> bool:
         return _state.paths[path].unresponsive
 
 
+def band_of_voice(provider: str | None, voice: str) -> str | None:
+    """その人の声が今、地上に届いていないなら、出ている帯の名前を返す。届いているなら None。
+
+    「届いていない」は、その人の声の道の不調か、その人だけの不調（voice_studio_missed）の間。作り置きの声を
+    鳴らす直前に見る（画面が「不調」なのに、本人の声が鳴る矛盾を防ぐ）。
+
+    Args:
+        provider: その人の TTS の provider
+        voice:    声のキー（キャラの slug）
+
+    Returns:
+        "voice_studio_down"、"voice_sender_down"、"voice_studio_missed" のどれか。届いているか、見張らない声なら None
+    """
+    path = path_of(provider)
+    if path is None:
+        return None
+    with _lock:
+        if _state.paths[path].down:
+            return _DOWN_BAND[path]
+        return _MISSED_BAND if _in_trouble(_state, voice_unit(voice)) else None
+
+
 def is_told(unit: str) -> bool:
     """その単位の不調を、もう声で知らせたか。回復して窓が過ぎた不調の分は False。"""
     with _lock:
