@@ -88,6 +88,12 @@ obsws = [
 packages = ["src/lab_lounge"]
 
 [tool.uv]
+# 公開から 7 日たっていない版は、lock を作り直すときの対象にしない。間接に入る部品にも効く。
+# WHY: 乗っ取られた版は、多くが数日のうちに見つかって取り下げられる。
+#      急ぎで新しい版が要るときは、理由を添えて下の形で除き、7 日たったら外す。
+#      exclude-newer-package = { <名前> = false }   # 理由と、外してよくなる日
+exclude-newer = "7 days"
+
 # uv lock が版を選ぶときの上限。間接に入る部品にも効く。上げるときは、横の理由を片付けてから外す。
 constraint-dependencies = [
     # anthropic 1.x では、SDK から temperature の引数が無くなる。router と filler は temperature を送っている。

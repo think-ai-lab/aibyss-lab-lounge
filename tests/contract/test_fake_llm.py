@@ -45,6 +45,20 @@ def _post_json(url: str, path: str, body: dict) -> tuple[int, dict]:
         conn.close()
 
 
+def _anthropic_reply(fake_llm, model: str, **extra) -> tuple[int, dict]:
+    """Anthropic の道へ、今の SDK と同じ API の版で最小の要求を送り、(状態コード, 応答の JSON) を返す。"""
+    parts = urlsplit(fake_llm.url)
+    conn = http.client.HTTPConnection(parts.hostname, parts.port, timeout=5)
+    body = {"model": model, "max_tokens": 10, "messages": [{"role": "user", "content": "hi"}], **extra}
+    try:
+        conn.request("POST", "/v1/messages", json.dumps(body),
+                     {"Content-Type": "application/json", "anthropic-version": "2023-06-01"})
+        response = conn.getresponse()
+        return response.status, json.loads(response.read())
+    finally:
+        conn.close()
+
+
 def _anthropic_text_of(fake_llm, model: str) -> str:
     status, reply = _post_json(
         fake_llm.url, "/v1/messages",
@@ -74,6 +88,64 @@ def test_official_rejection_rules_fire_only_where_documented(fake_llm):
     ]
 
     assert got == [(label, expected) for label, *_, expected in cases]
+
+
+_NO_DISABLED = '"thinking.type.disabled" is not supported'
+_NO_BETWEEN = '"thinking.type.between_tools" is not supported'
+_NO_FORCE = 'tool_choice: type "tool" and "any" are not supported'
+
+
+@pytest.mark.parametrize("extra, sonnet_55, haiku_55, sonnet_56", [
+    pytest.param({}, None, None, None, id="nothing"),
+    pytest.param({"thinking": {"type": "adaptive"}}, None, None, None, id="adaptive"),
+    pytest.param({"thinking": {"type": "disabled"}}, "To turn thinking off on this model", None, _NO_DISABLED,
+                 id="disabled"),
+    pytest.param({"thinking": {"type": "between_tools"}}, None, _NO_BETWEEN, _NO_BETWEEN, id="between_tools"),
+    pytest.param({"temperature": 0.9}, *["`temperature` is deprecated"] * 3, id="temperature-0.9"),
+    pytest.param({"temperature": 1.0}, None, None, None, id="temperature-default"),
+    pytest.param({"tool_choice": {"type": "any"}}, _NO_FORCE, None, _NO_FORCE, id="any"),
+    pytest.param({"tool_choice": {"type": "tool", "name": "t"}}, _NO_FORCE, None, _NO_FORCE, id="tool"),
+])
+def test_new_models_reject_what_the_real_api_rejects(fake_llm, extra, sonnet_55, haiku_55, sonnet_56):
+    """新しい 3 つのモデルが拒む組み合わせと 400 の文。None は 200。
+
+    temperature の 1 と tool_choice の tool は公式の説明から、ほかは実 API で確かめたもの（2026-12-24）。
+    """
+    for model, expected in {"claude-sonnet-5-5": sonnet_55, "claude-haiku-5-5": haiku_55,
+                            "claude-sonnet-5-6": sonnet_56}.items():
+        status, reply = _anthropic_reply(fake_llm, model, **extra)
+        if expected is None:
+            assert status == 200, (model, reply)
+        else:
+            assert status == 400 and reply["error"]["type"] == "invalid_request_error", (model, reply)
+            assert reply["error"]["message"].startswith(expected), (model, reply)
+
+
+def test_ok_answers_the_anthropic_output_format_with_required_values(fake_llm):
+    """output_config.format（json_schema）の要求には、必須の項目だけの JSON の本文で答える。"""
+    fake_llm.scene("anthropic", "ok", text="こんにちは")
+    schema = {"type": "object", "required": ["response"],
+              "properties": {"response": {"type": "string"}, "speed": {"type": "integer"}}}
+
+    status, reply = _anthropic_reply(
+        fake_llm, "claude-sonnet-5-6", output_config={"format": {"type": "json_schema", "schema": schema}},
+    )
+
+    assert status == 200 and reply["stop_reason"] == "end_turn"
+    assert [json.loads(b["text"]) for b in reply["content"]] == [{"response": "こんにちは"}]
+
+
+def test_schema_enforcement_failed_scene_is_only_for_models_that_return_it(fake_llm):
+    """型に合わないまま終わる応答は 200 で返る。返さないモデルで使ったら、偽サーバの失敗として赤くする。"""
+    fake_llm.scene("anthropic", "schema_enforcement_failed", text='{"resp', tool=("t", {"q": "x"}))
+
+    status, reply = _anthropic_reply(fake_llm, "claude-sonnet-5-6")
+
+    assert (status, reply["stop_reason"]) == (200, "schema_enforcement_failed")
+    assert [b["type"] for b in reply["content"]] == ["text", "tool_use"]
+    assert _anthropic_reply(fake_llm, "claude-sonnet-5-5")[0] == 500
+    assert len(fake_llm.errors) == 1 and "返さないモデル" in fake_llm.errors[0]
+    fake_llm.errors.clear()  # このテストは失敗を起こす側
 
 
 def test_script_replies_in_order_then_falls_back_to_scene(fake_llm):

@@ -6,7 +6,7 @@ edge-tts / mutagen がインストールされていなくても動作する。
 """
 
 import pytest
-from unittest.mock import MagicMock
+from unittest.mock import ANY, MagicMock
 
 import lab_lounge.tts as tts_mod
 from lab_lounge.tts import TTSResult, synthesize
@@ -40,7 +40,7 @@ class TestSynthesize:
             mp.setitem(tts_mod._PROVIDERS, "edge_tts", mock_fn)
             result = synthesize("テスト", provider="edge_tts", voice="ja-JP-NanamiNeural")
         mock_fn.assert_called_once_with(
-            "テスト", voice="ja-JP-NanamiNeural", output_dir="./data/audio"
+            "テスト", voice="ja-JP-NanamiNeural", output_dir="./data/audio", on_chunk_ready=ANY
         )
         assert result == FAKE_TTS_RESULT
 
@@ -50,7 +50,7 @@ class TestSynthesize:
         with pytest.MonkeyPatch.context() as mp:
             mp.setitem(tts_mod._PROVIDERS, "voicevox", mock_fn)
             result = synthesize("テスト", provider="voicevox", voice="3")
-        mock_fn.assert_called_once_with("テスト", voice="3", output_dir="./data/audio")
+        mock_fn.assert_called_once_with("テスト", voice="3", output_dir="./data/audio", on_chunk_ready=ANY)
         assert result == FAKE_TTS_RESULT
 
     def test_returns_tts_result_instance(self):
@@ -109,7 +109,7 @@ class TestSynthesize:
             mp.setitem(tts_mod._PROVIDERS, "edge_tts", mock_fn)
             synthesize("テスト", provider="edge_tts", voice="ja-JP-NanamiNeural", output_dir="/custom/audio")
         mock_fn.assert_called_once_with(
-            "テスト", voice="ja-JP-NanamiNeural", output_dir="/custom/audio"
+            "テスト", voice="ja-JP-NanamiNeural", output_dir="/custom/audio", on_chunk_ready=ANY
         )
 
     def test_kwargs_forwarded_to_provider(self):
@@ -125,6 +125,7 @@ class TestSynthesize:
             voice="ja-JP-NanamiNeural",
             output_dir="./data/audio",
             speaker="Nanami",
+            on_chunk_ready=ANY,  # チャンクの数を数える包み（声の道の判定に使う）。いつも渡す
         )
 
     def test_edge_tts_import_error_without_package(self):
@@ -370,6 +371,51 @@ class TestParseVoicepeakJson:
         text = '{"response": "わたくしからもよろしいかしら", "pose": "happy"}'
         say, _, _, _ = tts_mod._parse_voicepeak_json(text)
         assert say == "わたくしからもよろしいかしら"
+
+    @pytest.mark.parametrize("text, expected", [
+        ("SAY: 棚から始めます。\nLOG: 状態=進行 / 確度=高", "棚から始めます。"),
+        ("MODE: solo\nSAY: 了解です。\nSAY: 次は検証です。\nLOG: 状態=進行\n確度=高", "了解です。 次は検証です。"),
+        # SAY: の行が無い文は、ほかのキャラの話も含めて、改行ごとそのまま
+        ("わたくしからも、\nよろしいかしら", "わたくしからも、\nよろしいかしら"),
+        ("LOG: 状態=待機", "LOG: 状態=待機"),
+        ("これは SAY: と書いてあるだけです。", "これは SAY: と書いてあるだけです。"),
+    ])
+    def test_plain_answer_keeps_only_the_say_lines(self, text, expected):
+        """JSON でない応答（協働の相手のオクタメイドや、型なしのフォールバック）も、声にするのは SAY の行だけ。"""
+        assert tts_mod._parse_voicepeak_json(text) == (expected, None, None, None)
+
+    @pytest.mark.parametrize("text", [
+        '{"response": "LOG: 状態=進行\nSAY: 棚から始めます。", "pose": "neutral',  # 途中で切れ、改行がそのまま入った JSON
+        '```json\n{"response": "\nSAY: 棚から始めます。\nLOG: 状態=進',
+        "エラー: 失敗しました\nSAY: 棚から始めます。",
+        # 頭に空白や改行があっても同じ
+        ' \n{"response": "LOG: 状態=進行\nSAY: 棚から始めます。", "pose": "neutral',
+        "\n エラー: 失敗しました\nSAY: 棚から始めます。",
+        '{"emotion": {"happy": 50}, "speed": 100}',  # response が無い
+    ])
+    def test_what_cannot_be_voiced_is_still_recognized(self, text):
+        """声にできない応答は、元のまま返る。断片だけを取り出すと、ふつうの文に見えて読み上げてしまう。"""
+        from lab_lounge.graph import _spoken_text, _unspeakable_reason
+        from lab_lounge.mcp_servers.ask_character import _collab_response_problem
+
+        assert tts_mod._parse_voicepeak_json(text)[0] == text
+        assert _unspeakable_reason(_spoken_text(text)) is not None
+        assert _collab_response_problem(text) is not None
+
+    def test_voicevox_is_given_only_the_say_lines(self, tmp_path, monkeypatch):
+        """VOICEVOX へ送る文と、再生の列に渡す文。"""
+        sent, chunks = [], []
+
+        def generate(text, **kwargs):
+            sent.append(text)
+            return 700, 24000
+
+        monkeypatch.setattr(tts_mod, "_generate_voicevox_single_file", generate)
+        tts_mod._call_voicevox(
+            "SAY: 棚から始めます。\nLOG: 状態=進行", voice="89", output_dir=str(tmp_path), speaker="octamaid",
+            on_chunk_ready=lambda url, text, is_last, slug: chunks.append(text),
+        )
+        assert sent == chunks == ["棚から始めます。"]
 
     def test_extract_say_lines_no_say_returns_text_unchanged(self):
         """_extract_say_lines 単体テスト: SAY: なしのテキストはそのまま。"""

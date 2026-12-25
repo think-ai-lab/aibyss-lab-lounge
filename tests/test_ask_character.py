@@ -481,10 +481,14 @@ class TestCollaborationFailure:
 
 
 class TestCollaborationVoiceFailure:
-    """協働先の声 (TTS) が作れなかったとき: 帯に tts_error を数え、caller には「視聴者に届いていない」と伝える。
+    """協働先の声 (TTS) が作れなかったとき: 声の道の帯を出し、caller には「届いていない」と伝える。
+
+    だれが知らせ、どの文を返すかの場合分けは test_lost_target_voice.py。
 
     いつもの戻り値は「この応答はすでに協働先の声で視聴者に再生されています」と伝える。声が最初から作れなかった
     のにそう伝えると、caller が視聴者の聞いていない発言を受けて話してしまう。
+
+    差し替えるのは合成の入口 (tts.synthesize) ではなく、その 1 つ下の provider。帯は入口が出すため。
     """
 
     _COMMON = {"stream_id": "s1", "session_id": "ss-collab-voice", "trace_id": "t1"}
@@ -493,7 +497,10 @@ class TestCollaborationVoiceFailure:
     @pytest.fixture()
     def stage(self, monkeypatch, mock_bridge_filler_path, tmp_path):
         """本物の TTS の経路を有効にし、再生キューへ入った声を見られるようにする。"""
+        from lab_lounge import voice_paths
+
         monkeypatch.setenv("L2_USE_REAL_TTS", "true")
+        voice_paths.begin_turn()  # 声の失敗は、ターンの中だけ数える
         chunks = MagicMock()
         set_ask_character_context(
             on_tts_chunk=chunks,
@@ -508,7 +515,7 @@ class TestCollaborationVoiceFailure:
 
     @staticmethod
     def _fake_synthesize(*, intro: str = "ok", target: str = "ok"):
-        """speaker で導入の一言 (mimi) と協働先の応答 (chisame) を分ける、偽の synthesize を作る。
+        """speaker で導入の一言 (mimi) と協働先の応答 (chisame) を分ける、偽の provider (irodori) を作る。
 
         intro / target の値:
           - "ok":   一切れ渡して終わる
@@ -517,14 +524,14 @@ class TestCollaborationVoiceFailure:
           - "hold": 返した Event が立つまで待ってから一切れ渡す (遅い形。target だけ)
 
         Returns:
-            (偽の synthesize, "hold" を解く Event)
+            (偽の provider, "hold" を解く Event)
         """
         release = threading.Event()
 
         def fake(text, **kwargs):
             on_chunk = kwargs.get("on_chunk_ready")
             speaker = kwargs.get("speaker")
-            mode = intro if speaker == "mimi" else target
+            mode = {"mimi": intro, "chisame": target}.get(speaker, "ok")  # 知らせる人の声は作れる
             if mode == "fail":
                 raise RuntimeError("TTS が止まっている")
             if mode == "hold":
@@ -538,10 +545,17 @@ class TestCollaborationVoiceFailure:
         return fake, release
 
     def _ask(self, fake) -> str:
-        with patch(_COLLAB, return_value=self._ANSWER), patch("lab_lounge.tts.synthesize", side_effect=fake):
+        with patch(_COLLAB, return_value=self._ANSWER), patch.dict("lab_lounge.tts._PROVIDERS", {"irodori_vd": fake}):
             result = _ask_character_impl("chisame", "深海で一番好きな生き物は？")
             wait_bg_tts_complete(self._COMMON["session_id"], timeout=5)
         return result
+
+    @staticmethod
+    def _bands() -> dict:
+        """いま出ている帯の {種類: (count, model)}。"""
+        from lab_lounge import degradation
+
+        return {kind: (s["count"], s["model"]) for kind, s in degradation.snapshot().items()}
 
     @staticmethod
     def _voice_chunks(stage, slug: str) -> list:
@@ -549,46 +563,41 @@ class TestCollaborationVoiceFailure:
         return [c for c in stage.chunks.call_args_list if c.args[0] == f"file:///tmp/{slug}.wav"]
 
     def test_voice_that_never_started_is_counted_and_the_caller_is_told(self, stage):
-        """一切れも作れなかったら、帯に数え、caller には「視聴者に届いていない」と中身を返す。"""
-        from lab_lounge import degradation
-
+        """一切れも作れなかったら、帯に数え、caller には「地上に届いていない」と中身を返す。知らせるのはオクタメイド。"""
         fake, _ = self._fake_synthesize(target="fail")
-        result = self._ask(fake)
+        with patch.dict("lab_lounge.tts._PROVIDERS", {"voicevox": fake}):
+            result = self._ask(fake)
 
-        assert "視聴者には聞こえていません" in result
-        assert "すでに" not in result            # 「もう再生された」とは言わない
+        assert "その声は地上のアビスメイトとルカには届いていません" in result
+        assert "オクタメイドがそのことを知らせました" in result
+        assert "再生されています" not in result   # 「もう再生された」とは言わない
         assert "ダイオウイカですね" in result      # 中身は渡す (caller が自分の言葉で紹介できるように)
         assert "{" not in result                 # 生の JSON は渡さない
         # 相手の名前は caller (mimi) の呼び方の表から引く (フルネームではない)
-        assert f"【{get_call_name('mimi', 'chisame')}の考え（声は視聴者に届いていません）】" in result
+        assert result.startswith(f"{get_call_name('mimi', 'chisame')}は、スタジオであなたに答えました。")
         assert "波心ちさめ" not in result
         assert self._voice_chunks(stage, "chisame") == []
-        record = degradation.snapshot()["tts_error"]
-        assert record["count"] == 1
-        assert record["model"] == degradation.clean_model(get_character("chisame").tts_provider)
+        # ちさめさんの声だけの不調 (ミミ様の導入は作れた)。見張る声なので tts_error には数えない
+        assert self._bands() == {"voice_studio_missed": (1, "chisame")}
 
     def test_voice_that_started_keeps_the_usual_reply(self, stage):
         """一切れでも再生キューに入ったら、いつもの戻り値。視聴者は協働先の声を聞き始めている。途中の失敗は帯に数える。"""
-        from lab_lounge import degradation
-
         fake, _ = self._fake_synthesize(target="fail_after_chunk")
         result = self._ask(fake)
 
         assert "すでに" in result
         assert "届いていません" not in result
         assert len(self._voice_chunks(stage, "chisame")) == 1
-        assert degradation.snapshot()["tts_error"]["count"] == 1
+        assert self._bands() == {"voice_studio_missed": (1, "chisame")}
 
     def test_usual_voice_keeps_the_usual_reply_without_a_band(self, stage):
         """対照: 声が作れたら、いつもの戻り値で、帯には何も出ない (上のテストが何も見ていないのではないことの確かめ)。"""
-        from lab_lounge import degradation
-
         fake, _ = self._fake_synthesize()
         result = self._ask(fake)
 
         assert "すでに" in result
         assert len(self._voice_chunks(stage, "chisame")) == 1
-        assert "tts_error" not in degradation.snapshot()
+        assert self._bands() == {}
 
     def test_slow_voice_falls_back_to_the_usual_reply(self, stage, monkeypatch, caplog):
         """最初の一切れが上限まで来なければ、今までどおり返す (遅いだけなら、後から声が流れる)。"""
@@ -597,7 +606,7 @@ class TestCollaborationVoiceFailure:
         try:
             with caplog.at_level(logging.WARNING, logger="lab_lounge.mcp_servers.ask_character"), \
                     patch(_COLLAB, return_value=self._ANSWER), \
-                    patch("lab_lounge.tts.synthesize", side_effect=fake):
+                    patch.dict("lab_lounge.tts._PROVIDERS", {"irodori_vd": fake}):
                 started = time.monotonic()
                 result = _ask_character_impl("chisame", "質問")
                 elapsed = time.monotonic() - started
@@ -610,7 +619,10 @@ class TestCollaborationVoiceFailure:
         assert any("最初の一切れ" in r.getMessage() for r in caplog.records)
 
     def test_intro_voice_failure_is_counted_and_keeps_the_wording_preflight_reads(self, stage, caplog):
-        """導入の一言の声の失敗も帯に数える。協働先の声は出たので、戻り値はいつもどおりで、帯は回復で消える。"""
+        """導入の一言の声の失敗も帯に数える。協働先の声は出たので、戻り値はいつもどおり。
+
+        帯はミミ様の声だけの不調なので、ちさめさんの声が作れても消えない (消えるのは、ミミ様の声が作れたとき)。
+        """
         from lab_lounge import degradation
 
         sent: list[dict] = []
@@ -622,8 +634,7 @@ class TestCollaborationVoiceFailure:
         # preflight が協働の TTS の失敗の判定に読む文言は、そのまま
         assert any(r.getMessage() == "導入セリフ TTS 失敗: TTS が止まっている" for r in caplog.records)
         assert "すでに" in result
-        assert [(p["kind"], p["count"]) for p in sent] == [("tts_error", 1), ("tts_error", 0)]
-        assert sent[0]["model"] == degradation.clean_model(get_character("mimi").tts_provider)
+        assert [(p["kind"], p["count"], p["model"]) for p in sent] == [("voice_studio_missed", 1, "mimi")]
 
 
 class TestBridgeFillerCopy:
@@ -2157,27 +2168,33 @@ class TestCollaborationTextsUseCallNames:
     @pytest.mark.parametrize("caller,target,wanted", [
         pytest.param(
             "aruka", "sakura",
-            ["ルカさんからの元の質問: 「質問です」", "これを受けてアルカさんがあなたにこう語りかけました:", "アルカさんに対して回答してください。"],
+            ["あなたは今、アルカさんから話を振られて答える役です。", "そのあとアルカさんが話を続けます。",
+             "ルカさんとの会話の中で、アルカさんがあなたに聞いたこと: 「質問です」",
+             "アルカさんは、あなたにこう語りかけました:\n「導入セリフ」", "アルカさんに対して回答してください。"],
             id="aruka→sakura (さくらは、アルカをアルカさん、ルカをルカさんと呼ぶ)",
         ),
         pytest.param(
             "sakura", "aruka",
-            ["ルカからの元の質問: 「質問です」", "これを受けてさくらさんがあなたにこう語りかけました:", "さくらさんに対して回答してください。"],
+            ["あなたは今、さくらさんから話を振られて答える役です。", "ルカとの会話の中で、さくらさんがあなたに聞いたこと: 「質問です」",
+             "さくらさんは、あなたにこう語りかけました:", "さくらさんに対して回答してください。"],
             id="sakura→aruka (アルカは、さくらをさくらさんと呼ぶ)",
         ),
         pytest.param(
             "mimi", "octamaid",
-            ["ルカからの元の質問: 「質問です」", "これを受けてミミ様があなたにこう語りかけました:", "ミミ様に対して回答してください。"],
+            ["あなたは今、ミミ様から話を振られて答える役です。", "ルカとの会話の中で、ミミ様があなたに聞いたこと: 「質問です」",
+             "ミミ様は、あなたにこう語りかけました:", "ミミ様に対して回答してください。"],
             id="mimi→octamaid (オクタメイドは、ミミをミミ様と呼ぶ)",
         ),
         pytest.param(
             "mimi", "sakura",
-            ["ルカさんからの元の質問: 「質問です」", "これを受けてミミさんがあなたにこう語りかけました:", "ミミさんに対して回答してください。"],
+            ["あなたは今、ミミさんから話を振られて答える役です。", "ルカさんとの会話の中で、ミミさんがあなたに聞いたこと: 「質問です」",
+             "ミミさんは、あなたにこう語りかけました:", "ミミさんに対して回答してください。"],
             id="mimi→sakura (さくらは、ミミをミミさんと呼ぶ)",
         ),
         pytest.param(
             "mimi", "chisame",
-            ["ルカからの元の質問: 「質問です」", "これを受けてミミがあなたにこう語りかけました:", "ミミに対して回答してください。"],
+            ["あなたは今、ミミから話を振られて答える役です。", "ルカとの会話の中で、ミミがあなたに聞いたこと: 「質問です」",
+             "ミミは、あなたにこう語りかけました:", "ミミに対して回答してください。"],
             id="mimi→chisame (ちさめは、ミミを呼び捨て)",
         ),
     ])
@@ -2199,10 +2216,32 @@ class TestCollaborationTextsUseCallNames:
         pytest.param("", "mimi", "ルカからの質問です。ルカに対して回答してください。\n質問: 質問です", id="話し手が分からない→mimi"),
     ])
     def test_plain_question_to_the_partner_uses_the_partners_call_names(self, caller, target, expected):
-        """導入セリフが無い (話し手が分からない、または導入セリフが空) ときの、質問の頭の一文。"""
+        """導入セリフが無い (話し手が分からない、または導入セリフが空) ときの文。役割の一文と空行の後は、質問だけ。"""
         _skip_unless_registered(caller, target)
         question, _ = self._run(caller, target, intro="")
-        assert question == expected
+        name = get_call_name(target, caller or "ruka")
+        assert question == (
+            f"あなたは今、{name}から話を振られて答える役です。"
+            f"あなたの答えは、そのままあなたの声で視聴者に流れ、そのあと{name}が話を続けます。\n\n{expected}"
+        )
+
+    @pytest.mark.parametrize("caller,target", _speaking_pairs(with_unknown_caller=False))
+    @pytest.mark.parametrize("intro", [
+        pytest.param('{"emotion": {"happy": 50}, "speed": 100, "pose": "neutral", "response": "聞かせてくださいな。"}', id="JSON"),
+        pytest.param('```json\n{"response": "SAY: 聞かせてくださいな。\\nLOG: 状態=確認中"}\n```', id="JSON の中の SAY と LOG"),
+        pytest.param("SAY: 聞かせてくださいな。\nLOG: 状態=確認中", id="JSON でない SAY と LOG"),
+    ])
+    def test_the_partner_reads_only_the_voiced_intro(self, caller, target, intro):
+        """協働先に渡すのは、視聴者が聞く文だけ。JSON の字も、画面用の LOG も入らない。名前は協働先から見た呼び方。全組で見る。"""
+        question, _ = self._run(caller, target, intro=intro, tag="voiced")
+        speaker, ruka = get_call_name(target, caller), get_call_name(target, "ruka")
+        assert question == (
+            f"あなたは今、{speaker}から話を振られて答える役です。"
+            f"あなたの答えは、そのままあなたの声で視聴者に流れ、そのあと{speaker}が話を続けます。\n\n"
+            f"{ruka}との会話の中で、{speaker}があなたに聞いたこと: 「質問です」\n\n"
+            f"{speaker}は、あなたにこう語りかけました:\n「聞かせてくださいな。」\n\n"
+            f"{speaker}に対して回答してください。"
+        )
 
     @pytest.mark.parametrize("caller,target,wanted,unwanted", [
         pytest.param(
@@ -2288,6 +2327,136 @@ class TestCollaborationTextsUseCallNames:
         assert "さくらさんが話した前提で返さないでください" in text
         assert "「さくらさんは◯◯と考えているそうです」" in text
         assert "ダイオウイカですね" in text
+
+
+class TestAskLimit:
+    """聞けるのは 1 ターンに 2 回まで。3 回目からは、協働先を呼ばずにすぐ返す。"""
+
+    _COMMON = {"stream_id": "s1", "session_id": "ss-limit", "trace_id": "t1"}
+
+    @pytest.fixture()
+    def ask(self):
+        """協働先の LLM と導入セリフを偽物にして、mimi から聞く関数。ask.calls は (導入セリフ, 協働先の LLM) を呼んだ回数。"""
+        set_ask_character_context(caller_slug="mimi", common=dict(self._COMMON))
+        with patch(_COLLAB, return_value="答え") as agent, \
+                patch("lab_lounge.mcp_servers.ask_character._generate_intro", return_value="導入") as intro:
+            def run(target="chisame"):
+                return _ask_character_impl(target, "質問です")
+
+            run.calls = lambda: (intro.call_count, agent.call_count)
+            yield run
+
+    def test_third_ask_returns_at_once(self, ask, caplog):
+        assert "答え" in ask() and "答え" in ask("sakura")
+        with patch("lab_lounge.mcp_servers.ask_character.wait_bg_tts_complete") as wait, \
+                caplog.at_level(logging.WARNING, logger="lab_lounge.mcp_servers.ask_character"):
+            for _ in range(3):
+                assert ask("octamaid") == "もう聞けません。ここまでの答えでまとめてください"
+        assert ask.calls() == (2, 2)
+        wait.assert_not_called()  # 前の協働先の合成も待たない
+        assert len([r for r in caplog.records if "1 ターンに 2 回まで" in r.getMessage()]) == 3
+
+    def test_next_turn_starts_over(self, ask):
+        for _ in range(3):
+            ask()
+        set_ask_character_context(caller_slug="mimi", common=dict(self._COMMON))
+        assert "答え" in ask()
+
+    def test_refused_targets_are_not_counted(self, ask):
+        """自分自身、知らない相手、声の無い相手を指定した呼び出しは、回数に入れない。"""
+        for target in ("mimi", "nosuch", "ruka"):
+            assert ask(target).startswith("エラー")
+        assert "答え" in ask() and "答え" in ask()
+
+    def test_same_number_as_the_tool_description(self):
+        """道具の説明に書いた回数と、止める回数がずれない。"""
+        from lab_lounge.graph import _ask_character_description
+        from lab_lounge.mcp_servers.ask_character import _MAX_ASKS_PER_TURN
+
+        assert f"1 応答で最大 {_MAX_ASKS_PER_TURN} 回まで" in _ask_character_description("mimi")
+
+
+class TestPartnerSystemPrompt:
+    """協働先の設定文は、設定文 → 配信文脈 → 日付 → Skills の順。Skills の手前まで、本人が話し手のときと同じ。"""
+
+    _MEMO = "## 今日の予定\n- 架空のゲーム (3 章の結末は言わない)"
+
+    @pytest.fixture(autouse=True)
+    def _today(self, monkeypatch):
+        from datetime import datetime
+
+        fixed = datetime(2027, 1, 9, 21, 0)
+        monkeypatch.setattr(
+            "lab_lounge.mcp_servers.ask_character.datetime", SimpleNamespace(now=lambda: fixed),
+        )
+        self.now = fixed
+
+    @staticmethod
+    def _prompt(target="chisame", **context) -> str:
+        """協働先の Agent に渡る設定文。"""
+        set_ask_character_context(
+            caller_slug="mimi" if target != "mimi" else "sakura",
+            common={"stream_id": "s1", "session_id": "ss-partner-prompt", "trace_id": "t1"}, **context,
+        )
+        with patch(_COLLAB, return_value="答え") as agent, \
+                patch("lab_lounge.mcp_servers.ask_character._generate_intro", return_value=""):
+            _ask_character_impl(target, "質問です")
+        return agent.call_args.kwargs["combined_prompt"]
+
+    @pytest.mark.parametrize("memo", [_MEMO, None, ""])
+    @pytest.mark.parametrize("target", ["mimi", "chisame", "sakura", "octamaid", "aruka"])
+    def test_same_as_the_speakers_prompt_up_to_the_skills(self, target, memo):
+        from lab_lounge.characters import load_system_prompt
+        from lab_lounge.graph import _compose_system_prompt
+        from lab_lounge.skill_loader import build_skills_prompt
+
+        _skip_unless_registered(target)
+        as_speaker = _compose_system_prompt(load_system_prompt(get_character(target)), memo, now=self.now)
+        prompt = self._prompt(target, stream_context=memo)
+        assert prompt == f"{as_speaker}\n\n{build_skills_prompt(target, as_partner=True)}"
+        assert "現在は2027年1月9日です。" in prompt
+        assert ("## 本日の配信" in prompt) == bool(memo)
+        assert "ask_character" not in prompt
+
+    def test_the_memo_of_the_last_turn_does_not_stay(self):
+        assert "架空のゲーム" in self._prompt(stream_context=self._MEMO)
+        assert "架空のゲーム" not in self._prompt()
+
+    def test_reset_clears_the_memo_and_the_preflight_switch(self):
+        from lab_lounge.mcp_servers.ask_character import _stream_context_var, _tell_lost_voice_var
+
+        set_ask_character_context(caller_slug="mimi", stream_context=self._MEMO, tell_lost_voice=False)
+        reset_ask_character_context()
+        assert (_stream_context_var.get(), _tell_lost_voice_var.get()) == (None, True)
+
+    def test_the_memo_is_not_logged(self, caplog):
+        caplog.set_level(logging.INFO)
+        self._prompt(stream_context=self._MEMO)
+        assert "架空のゲーム" not in caplog.text
+
+    def test_run_pipeline_hands_the_memo_to_the_partner(self, monkeypatch):
+        """起動の時に読んだ配信文脈が、run_pipeline から協働先の設定文まで、途中で落ちずに届く。"""
+        from lab_lounge import graph
+        from lab_lounge.llm import LLMResult
+        from lab_lounge.pipeline import run_pipeline
+
+        monkeypatch.setenv("L2_USE_REAL_LLM", "true")
+        monkeypatch.setattr("lab_lounge.pipeline.publish", lambda event: None)
+        monkeypatch.setattr("lab_lounge.bus.publish", lambda event: None)
+
+        def caller_agent(*args, **kwargs):
+            _ask_character_impl("chisame", "質問です")
+            return LLMResult("まとめ", "m", 1, 1, 1, "stop")
+
+        monkeypatch.setattr(graph, "run_graph", caller_agent)
+        ids = [f"{n}{n}{n}{n}{n}{n}{n}{n}-2222-4333-8444-555555555555" for n in range(1, 4)]
+        with patch(_COLLAB, return_value="答え") as agent, \
+                patch("lab_lounge.mcp_servers.ask_character._generate_intro", return_value=""):
+            run_pipeline(
+                "聞いてみて", stream_id=ids[0], session_id=ids[1], trace_id=ids[2], speaker_hint="mimi",
+                stream_context=self._MEMO,
+            )
+        assert f"## 本日の配信\n\n{self._MEMO}\n" in agent.call_args.kwargs["combined_prompt"]
 
 
 class TestMCPServer:

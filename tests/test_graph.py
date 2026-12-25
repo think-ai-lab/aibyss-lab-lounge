@@ -938,7 +938,12 @@ class TestDegradedTurn:
         assert update["tts_meta"]["audio_url"] == url
 
     def test_synthesis_failure_plays_the_cached_line(self, tmp_path, cache_dir, published, caplog):
-        """本文の合成が失敗したら、tts_error に数え、定型句の WAV を合成せずに鳴らす (ターンを落とさない)。"""
+        """声の道の判定が無い失敗なら、定型句の WAV を合成せずに鳴らす (ターンを落とさない)。
+
+        判定は合成の入口 (tts.synthesize) が例外に載せる。ここでは入口そのものを差し替えるので、判定が無い形になる。
+        判定がある失敗 (irodori と VOICEVOX) は、定型句を鳴らさずに知らせる (test_lost_voice.py が見る)。
+        mimi は見張る声なので、tts_error には数えない。
+        """
         from lab_lounge import degradation
 
         chunks = []
@@ -951,7 +956,8 @@ class TestDegradedTurn:
         assert synthesize.call_count == 1  # 本文の 1 回だけ。定型句は合成しない
         assert len(chunks) == 1 and chunks[0][1] in self._mimi_lines()
         assert update["events"][0]["payload"]["text"] == chunks[0][1]
-        assert degradation.snapshot()["tts_error"]["model"] == "irodori_vd"
+        assert synthesize.call_args.kwargs["kind"] == "main"
+        assert "tts_error" not in degradation.snapshot()
         assert any(r.getMessage().startswith("TTS 合成失敗 [character=mimi") for r in caplog.records)
 
     def test_synthesis_failure_without_wav_is_silent(self, tmp_path, published, monkeypatch):
@@ -979,7 +985,9 @@ class TestDegradedTurn:
 
         synthesize.assert_not_called()
         assert update["events"][0]["payload"]["text"] in self._mimi_lines()
-        assert "tts_error" in degradation.snapshot()
+        # 合成まで来ていないので、声の道の失敗ではない。帯は、本番では _generation_node が同じ文字列を読めずに
+        # 出す empty_response だけになる (見張る声は tts_error に数えない)
+        assert degradation.snapshot() == {}
 
     def test_unreadable_speed_does_not_stop_the_synthesis(self, tmp_path, published):
         """speed が数でない JSON でも、本文は合成まで届く (定型句にならず、tts_error も数えない)。"""
@@ -996,13 +1004,14 @@ class TestDegradedTurn:
         assert update["events"][0]["payload"]["text"] == text
         assert "tts_error" not in degradation.snapshot()
 
-    def test_successful_synthesis_recovers_tts_error(self, tmp_path, published):
+    def test_a_watched_voice_does_not_recover_tts_error(self, tmp_path, published):
+        """tts_error は見張らない声だけの帯。mimi (irodori) の声が作れても、VOICEPEAK などの不調の帯を消さない。"""
         from lab_lounge import degradation
 
-        degradation.record_failure("tts_error", model="irodori_vd")
+        degradation.record_failure("tts_error", model="voicepeak")
         result = MagicMock(audio_url="file:///T:/a.wav", chunk_audio_urls=[], duration_ms=100, voice="v",
                            format="wav", sample_rate=24000, speaker="mimi")
         with patch("lab_lounge.tts.synthesize", return_value=result):
             self._tts(tmp_path, llm_text="こんにちは")
 
-        assert "tts_error" not in degradation.snapshot()
+        assert degradation.snapshot()["tts_error"]["count"] == 1

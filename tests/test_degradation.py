@@ -314,13 +314,15 @@ class TestValues:
 
         assert sent == [_payload("tts_error", 1)]
 
-    def test_all_ten_kinds_are_accepted(self, clock, sent):
+    def test_every_kind_is_accepted(self, clock, sent):
         for kind in degradation.KINDS:
             degradation.record_failure(kind)
             degradation.record_failure(kind)
 
         assert set(degradation.snapshot()) == set(degradation.KINDS)
-        assert len(degradation.KINDS) == 10
+        assert len(degradation.KINDS) == 13
+        # 声の道の 3 種は末尾に足した。前からの種類の順は変えない（点検の行に出す順）
+        assert degradation.KINDS[-3:] == ("voice_studio_down", "voice_sender_down", "voice_studio_missed")
 
     @pytest.mark.parametrize("model, expected", [
         ("claude-haiku-4-5", "claude-haiku-4-5"),

@@ -12,7 +12,8 @@ preflight.py — 配信前の点検
   テストも緑のままになる。ここでは None や例外を「正常な失敗」として扱わず、すべて FAIL にする。
 
 【使い方】
-  # 課金なし。設定の嘘を見つける（実効モデル、キーの有無、版の一致、配信文脈の鮮度など）
+  # 課金なし。設定の嘘を見つける（実効モデル、キーの有無、版の一致、配信文脈の鮮度など）。
+  # 本物の TTS なら、手元のエンジンで 1 人 1 回ずつ声も作る（一時フォルダに作って捨て、鳴らさない）
   uv run --frozen --all-extras --no-sync python -m lab_lounge.preflight --static --profile dev
 
   # 少額の課金あり。全経路へ実際に 1 回ずつ流して受理を確かめる
@@ -54,11 +55,13 @@ import contextvars
 import importlib
 import json
 import logging
+import math
 import os
 import re
 import shutil
 import socket
 import sys
+import tempfile
 import time
 import tomllib
 import urllib.parse
@@ -75,7 +78,7 @@ from uuid import uuid4
 
 from dotenv import dotenv_values
 
-from . import degradation
+from . import degradation, voice_paths
 
 EXIT_OK = 0
 EXIT_FAILED = 1
@@ -177,6 +180,7 @@ _BOOL_FLAGS = (
     "L2_USE_LLM_ROUTER",
     "L2_USE_HANDRAISE",
     "L2_FILLER_ENABLED",
+    "L2_VOICE_STUDIO_REPEAT_NOTICE",
 )
 _OTHER_FLAGS = (
     "L2_STT_PROVIDER",
@@ -212,6 +216,13 @@ _NUMERIC_ENV = (
     # VOICEVOX の合成で読む（audio_query と synthesis の時間切れ。octamaid の合成のたびに読む）。
     ("L2_TTS_VOICEVOX_QUERY_TIMEOUT_SEC", float),
     ("L2_TTS_VOICEVOX_SYNTH_TIMEOUT_SEC", float),
+    # 声の道の見守りと、不調の帳簿で読む（voice_paths.py）。壊れた値でも止まらず既定に戻すので、書いた値が効かない。
+    ("L2_VOICE_HEALTH_INTERVAL_SEC", float),
+    ("L2_VOICE_RELAPSE_WINDOW_SEC", float),
+    # 声の知らせを LLM で作るときに読む（voice_notices.py）。壊れた値は、上の 2 つと同じく既定に戻る。
+    ("L2_VOICE_NOTICE_TIMEOUT_SEC", float),
+    # --static の声の点検（_check_tts_synth）だけが読む。壊れた値は既定に戻るので、書いた値が効かない。
+    ("L2_PREFLIGHT_SYNTH_TIMEOUT_SEC", float),
     # VOICEPEAK の合成で読む。次の 2 つはワーカーのスレッドの中なので、例外で死ぬと合成の呼び出しが永久に待つ。
     ("L2_VOICEPEAK_RETRY_WAIT_SEC", float),
     ("L2_VOICEPEAK_MAX_RETRIES", int),
@@ -1240,6 +1251,16 @@ def _numeric_env_use(name: str, characters: list[Any] | None) -> tuple[bool, boo
         return _tts_engine_use("irodori_vd", characters)
     if name in ("L2_TTS_VOICEVOX_QUERY_TIMEOUT_SEC", "L2_TTS_VOICEVOX_SYNTH_TIMEOUT_SEC"):
         return _tts_engine_use("voicevox", characters)
+    if name in (
+        "L2_VOICE_HEALTH_INTERVAL_SEC", "L2_VOICE_RELAPSE_WINDOW_SEC", "L2_VOICE_NOTICE_TIMEOUT_SEC",
+        "L2_PREFLIGHT_SYNTH_TIMEOUT_SEC",
+    ):
+        # 見張る道（irodori と VOICEVOX）を、本物の TTS で使うときだけ読む。知らせは、本物の LLM のときだけ作る。
+        uses = [_tts_engine_use(provider, characters) for provider in ("irodori_vd", "voicevox")]
+        watched = any(used for used, _ in uses)
+        if name == "L2_VOICE_NOTICE_TIMEOUT_SEC":
+            watched = watched and real_llm
+        return watched, any(required for _, required in uses)
     if name.startswith("L2_VOICEPEAK_"):
         return _tts_engine_use("voicepeak", characters)
     if name == "L2_VAD_AGGRESSIVENESS":
@@ -1301,7 +1322,7 @@ def _check_personas(report: Report, characters: list[Any]) -> None:
 def _check_tts_config(
     report: Report, characters: list[Any], capture: _LogCapture | None = None, *, with_pipeline: bool = True,
 ) -> None:
-    """通信せずに分かる TTS の設定を確かめる。合成はしない。
+    """通信せずに分かる TTS の設定を確かめる。合成はしない（実際に声を作るのは _check_tts_synth）。
 
     Args:
         report:        結果の記録先
@@ -1375,21 +1396,152 @@ def _check_readings(report: Report, characters: list[Any], *, with_pipeline: boo
         report.add("tts-config/readings", "WARN", "読み辞書がないか空です。英単語や固有名詞を誤読します")
 
 
+# 声の点検で読み上げる文。どの声でも短く済む、決まった文にする。
+_SYNTH_TEXT = "配信前の声の点検です。"
+_DEFAULT_SYNTH_TIMEOUT_SEC = 180.0
+# 本番の合成の時間切れ。声の点検の間だけ、L2_PREFLIGHT_SYNTH_TIMEOUT_SEC に置き換える。
+_TTS_TIMEOUT_ENV = (
+    "L2_TTS_IRODORI_TIMEOUT_SEC", "L2_TTS_VOICEVOX_QUERY_TIMEOUT_SEC", "L2_TTS_VOICEVOX_SYNTH_TIMEOUT_SEC",
+)
+_ENGINE_NAMES = {"irodori_vd": "irodori サイドカー", "voicevox": "VOICEVOX"}
+
+
+def _synth_timeout_sec() -> float:
+    """声の点検の時間切れ（秒）。壊れた値と 0 以下は既定（180 秒）に戻す（壊れた値は flag の行が知らせる）。"""
+    try:
+        value = float(os.environ.get("L2_PREFLIGHT_SYNTH_TIMEOUT_SEC", _DEFAULT_SYNTH_TIMEOUT_SEC))
+    except ValueError:
+        return _DEFAULT_SYNTH_TIMEOUT_SEC
+    return value if math.isfinite(value) and value > 0 else _DEFAULT_SYNTH_TIMEOUT_SEC
+
+
+@contextmanager
+def _patient_synthesis(timeout_sec: float) -> Iterator[None]:
+    """この中にいる間だけ、本番の合成の時間切れを timeout_sec にする。出るときに元へ戻す。
+
+    WHY: エンジンを起動した直後の最初の合成は、モデルの読み込みなどで長くかかりうる。会話の途中のために
+         決めた短い時間切れのままだと、待てば出る声を「作れない」と判定する。
+    """
+    saved = {name: os.environ.get(name) for name in _TTS_TIMEOUT_ENV}
+    os.environ.update(dict.fromkeys(_TTS_TIMEOUT_ENV, str(timeout_sec)))
+    try:
+        yield
+    finally:
+        for name, value in saved.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+
+def _make_voice(character: Any) -> int:
+    """本番と同じ入口で、短い文を 1 回だけ声にする。音声は一時フォルダに作って捨てる。
+
+    Returns:
+        音声の長さ（ミリ秒）
+
+    Raises:
+        Exception: tts.synthesize が出したもの（voice_paths.failure_of で失敗の分け方を読める）
+    """
+    from .tts import synthesize
+
+    # ignore_cleanup_errors: Windows で WAV がまだ開かれていても、片づけの失敗を点検の失敗にしない。
+    with tempfile.TemporaryDirectory(prefix="preflight-voice-", ignore_cleanup_errors=True) as out_dir:
+        return synthesize(
+            _SYNTH_TEXT, provider=character.tts_provider, voice=character.tts_voice, speaker=character.slug,
+            output_dir=out_dir, kind="preflight",
+        ).duration_ms
+
+
+def _check_tts_synth(report: Report, characters: list[Any], capture: _LogCapture | None = None) -> None:
+    """声の道を見張っているキャラの声を、1 人 1 回ずつ実際に作る。課金はなく、音は鳴らさない。
+
+    Args:
+        report:     結果の記録先
+        characters: 点検するキャラ
+        capture:    作れなかった理由の全文を残す先。画面の行には、相手の応答の本文も接続先も出さない
+
+    WHY: 声の設定（tts-config）が正しくても、参照音声が壊れていたり、エンジンが固まっていたりすると声は出ない。
+         配信が始まってから、知らせる役の声まで無いと分かるのを防ぐ。ここで一度作っておくと、起動直後の遅い
+         1 回目を点検が引き受けるので、配信の最初の発話も待たされにくい。
+    """
+    from . import voice_paths
+
+    if not _is_truthy(os.environ.get("L2_USE_REAL_TTS")):
+        return
+    misconfigured = {check.name for check in report.checks if check.status == "FAIL"}
+    # つながらないか、時間切れになった provider → 残りの人の行に出す理由。残りの人は試さない。
+    # WHY 時間切れも: エンジンが固まっていると、1 人ずつ上限まで待ち、起動が 10 分以上待たされる。
+    given_up: dict[str, str] = {}
+    with _patient_synthesis(_synth_timeout_sec()):
+        for character in characters:
+            provider = character.tts_provider
+            if not character.speaks or voice_paths.path_of(provider) is None:
+                continue
+            if f"tts-config/{character.slug}" in misconfigured:
+                continue  # 作れない理由は、もう設定の行に出ている
+            name = f"tts-synth/{character.slug}"
+            problem = given_up.get(provider)
+            if problem is None:
+                started = time.monotonic()
+                try:
+                    if _make_voice(character) > 0:
+                        report.add(name, "PASS", f"{time.monotonic() - started:.1f} 秒")
+                        continue
+                    problem = "音声の長さが 0 です"
+                except Exception as exc:  # noqa: BLE001 - どんな失敗も、このキャラの行に留める
+                    if capture is not None:
+                        capture.note_exception(name, exc)
+                    failure = voice_paths.failure_of(exc)
+                    if failure is not None and failure.result == "connection":
+                        problem = f"{_ENGINE_NAMES[provider]}につながりません。先に起動してください"
+                        given_up[provider] = problem
+                    elif failure is not None and failure.result == "timeout":
+                        limit = f"{_synth_timeout_sec():g} 秒以内に"
+                        problem = f"{limit}声を作れませんでした"
+                        given_up[provider] = f"{_ENGINE_NAMES[provider]}が {limit}答えなかったので、試していません"
+                    else:
+                        problem = f"声を作れません ({_describe_exc(exc)})"
+            if character.slug == "aruka":
+                problem += "。送り出しの不調を、声で知らせる役が欠けます"
+            report.add(name, "FAIL", problem, required=character.slug in REQUIRED_CHARACTERS)
+
+
+def _check_notice_providers(report: Report, characters: list[Any]) -> None:
+    """声の不調を知らせ合う 2 人（アルカとオクタメイド）の LLM の提供元が、分かれているかを確かめる。
+
+    WHY: オクタメイドの声が届かないときはアルカが、スタジオの声が届かないときはオクタメイドが知らせる。提供元が
+         同じだと、そこが止まったときに、答える役も知らせる役も一緒に止まる。声そのものは出るので WARN に留める。
+         ダミーの LLM では知らせを作らないので見ない。
+    """
+    from .pipeline import _get_llm_mode
+
+    if not _is_truthy(os.environ.get("L2_USE_REAL_LLM")):
+        return
+    providers = {c.slug: _get_llm_mode(c)[1] for c in characters if c.slug in ("aruka", "octamaid")}
+    if len(providers) == 2 and len(set(providers.values())) == 1:
+        report.add(
+            "voice-notice", "WARN",
+            f"アルカとオクタメイドの LLM が同じ提供元 ({providers['aruka']}) です。止まると、声の不調を知らせる役も一緒に止まります",
+        )
+
+
 def _check_filler_cache(report: Report, characters: list[Any]) -> None:
-    """配信に出るキャラの filler の opener の WAV があるかを確かめる。
+    """filler を鳴らすキャラの opener の WAV があるかを確かめる。
 
     WHY: run_filler_loop は opener がないと LLM を呼ぶ前に終わるので、--paid の filler の行が PASS でも、
          応答を待つ間は無音になる。WAV は git に入らず自動でも作られないので、新しい環境では必ずこの状態に
          なる。主機能は動くので WARN に留める。ダミーの TTS は応答の音声を作らず待ち時間もないので見ない。
     """
-    from .filler import is_filler_enabled, select_filler_path
+    from .filler import is_filler_enabled, load_filler_phrases, select_filler_path
 
     if not is_filler_enabled() or not _is_truthy(os.environ.get("L2_USE_REAL_TTS")):
         return
-    # 別枠のキャラは見ない。ルーティングされないか、フレーズの定義がなく WAV を作れない。
+    # 別枠のキャラは、opener の言葉が書かれているときだけ見る。言葉がなければ、WAV を作れない（鳴らさないと決めたキャラ）。
     missing = [
         character.slug for character in characters
-        if character.slug in REQUIRED_CHARACTERS and select_filler_path(character.slug, "opener")[0] is None
+        if (character.slug in REQUIRED_CHARACTERS or load_filler_phrases(character.slug).opener)
+        and select_filler_path(character.slug, "opener")[0] is None
     ]
     if missing:
         report.add(
@@ -1713,6 +1865,9 @@ def run_static(
     run("persona", _check_personas, characters)
     run("tts-config", _check_tts_config, characters, capture, with_pipeline=with_pipeline)
     run("tts-config/readings", _check_readings, characters, with_pipeline=with_pipeline)
+    if not paid:  # --paid は、1 ターンを通しで流すときに声を作る
+        run("tts-synth", _check_tts_synth, characters, capture)
+    run("voice-notice", _check_notice_providers, characters)
     run("filler-cache", _check_filler_cache, characters)
     run("rag/index", _check_kb_index)
     run("url", _check_endpoints, characters)
@@ -2502,6 +2657,8 @@ def check_pipeline(
 
     mark = capture.mark()
     degraded_before = degradation.snapshot()
+    # 声の失敗は、ターンの番号があるときだけ数えられ、帯に出る。進めないと、点検が声の失敗を見落とす。
+    voice_paths.begin_turn()
     started = time.monotonic()
     try:
         result = _with_deadline(
@@ -2631,12 +2788,15 @@ def check_collab(
 
     mark = capture.mark()
     degraded_before = degradation.snapshot()
+    voice_paths.begin_turn()  # check_pipeline と同じ理由
     started = time.monotonic()
     set_ask_character_context(
         on_tts_chunk=collect_chunk,
         tts_output_dir=os.environ.get("L2_TTS_OUTPUT_DIR", "./data/audio"),
         common=common,
         caller_slug=caller.slug,
+        stream_context=stream_context,
+        tell_lost_voice=False,  # 鳴らす先が無いので、声の不調の知らせ (LLM を使う) を作らせない
     )
     try:
         agent = _build_agent_graph(provider, model, _agent_prompt(caller, stream_context), character_slug=caller.slug)
@@ -2786,7 +2946,7 @@ def _build_parser() -> argparse.ArgumentParser:
     # WHY: argparse の既定は前方一致の省略を受けるので、--all が --allow-prod になって本番の拒否が外れる。
     parser = _Parser(prog="preflight", description="A.I.byss Lab Lounge — 配信前の点検", allow_abbrev=False)
     mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--static", action="store_true", help="課金なしの点検")
+    mode.add_argument("--static", action="store_true", help="課金なしの点検（本物の TTS なら、声も 1 人 1 回ずつ作る）")
     mode.add_argument("--paid", action="store_true", help="全経路へ実際に流す（少額の課金あり）")
     # WHY: 既定を持たせると、本番の起動前に dev の設定を測って緑を返す事故が起きる。
     parser.add_argument(

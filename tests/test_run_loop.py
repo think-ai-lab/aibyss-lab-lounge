@@ -1445,6 +1445,20 @@ class TestDegradedPublisher:
             publisher("bubble.update", {})
 
 
+class TestTextOfTheCard:
+    """カードに出す文は、llm.final の応答から、声にした文だけを取り出したもの。"""
+
+    @pytest.mark.parametrize("text, expected", [
+        ('{"response": "まとめますわ。", "pose": "happy"}', "まとめますわ。"),
+        ("SAY: 棚から始めます。\nLOG: 状態=進行", "棚から始めます。"),
+        ("まとめますわ。", "まとめますわ。"),
+    ])
+    def test_only_what_was_voiced(self, text, expected):
+        from lab_lounge.run_loop import _extract_llm_response_text
+
+        assert _extract_llm_response_text([{"type": "llm.final", "payload": {"text": text}}]) == expected
+
+
 class TestQueueDegradedLine:
     """最後の砦 (Pipeline 失敗) で、キャラの定型句を再生キューへ渡す。"""
 
@@ -1612,3 +1626,84 @@ class TestNonBgContinuousBackendTurn:
         (call,) = calls
         assert (call["text"], call["speaker_hint"]) == ("さくら、聞こえますか", "sakura")
         assert cleaned == [True]
+
+
+# ─── 声が届かなかった人の片づけ ───────────────────────────────────
+
+
+class TestPlaybackAfterALostVoice:
+    """話し手の声が最後まで鳴らないターンでも、カードの文を消さず、立ち絵を戻す。"""
+
+    @staticmethod
+    def _play(monkeypatch, chunks, *, manager=None):
+        """(slug, is_last, pose) のチャンクを順に鳴らし、立ち絵の動き [(秒数か None, slug, pose)] を返す。
+
+        秒数は、後から戻す Timer に渡された待ち時間（その場での切り替えなら None）。待たずにすぐ実行する。
+        """
+        from lab_lounge import run_loop as mod
+
+        poses, waiting = [], [None]
+
+        class InstantTimer:
+            def __init__(self, seconds, function):
+                self.seconds, self.function = seconds, function
+
+            def start(self):
+                waiting[0] = self.seconds
+                self.function()
+                waiting[0] = None
+
+        monkeypatch.setattr(mod.threading, "Timer", InstantTimer)
+        monkeypatch.setattr(mod.time, "sleep", lambda seconds: None)
+        q: queue.Queue = queue.Queue()
+        for slug, is_last, pose in chunks:
+            q.put({"url": "file:///a.wav", "text": "x", "is_last": is_last, "character": slug, "pose": pose})
+        q.put(None)
+        _run_playback_worker(
+            q, publish_bubble_fn=MagicMock(), play_audio_fn=MagicMock(), cleanup_audio_fn=MagicMock(),
+            set_pose_fn=lambda slug, pose: poses.append((waiting[0], slug, pose)),
+            done_delay_seconds=5.0, status_manager=manager,
+        )
+        return poses
+
+    def test_pose_returns_when_the_queue_ends_without_a_last_chunk(self, monkeypatch):
+        poses = self._play(monkeypatch, [("mimi", False, "special_doya")])
+        assert poses == [(None, "mimi", "special_doya"), (5.0, "mimi", "neutral")]
+
+    def test_pose_returns_only_once_when_the_voice_was_complete(self, monkeypatch):
+        poses = self._play(monkeypatch, [("mimi", False, "special_doya"), ("mimi", True, None)])
+        assert poses == [(None, "mimi", "special_doya"), (5.0, "mimi", "neutral")]
+
+    def test_nothing_was_played(self, monkeypatch):
+        assert self._play(monkeypatch, []) == []
+
+    def test_pose_returns_when_someone_else_speaks_after_a_cut_voice(self, monkeypatch):
+        """協働の相手の声が途中で切れ、話し手が続ける形。相手の立ち絵を、話し手が話し始める時から数えて戻す。"""
+        poses = self._play(monkeypatch, [
+            ("chisame", False, "special_doya"), ("chisame", False, None), ("mimi", True, "special_overdrive"),
+        ])
+        assert poses == [
+            (None, "chisame", "special_doya"), (5.0, "chisame", "neutral"),
+            (None, "mimi", "special_overdrive"), (5.0, "mimi", "neutral"),
+        ]
+
+    def test_intro_and_bridge_send_no_extra_pose(self, monkeypatch):
+        """導入セリフと相手のつなぎの言葉は、いつも is_last の印が無く、立ち絵は neutral。余分に戻さない。"""
+        poses = self._play(monkeypatch, [
+            ("mimi", False, None), ("chisame", False, None), ("chisame", True, "special_doya"), ("mimi", True, None),
+        ])
+        assert poses == [
+            (None, "mimi", "neutral"), (None, "chisame", "neutral"), (None, "chisame", "special_doya"),
+            (5.0, "chisame", "neutral"), (None, "mimi", "neutral"), (5.0, "mimi", "neutral"),
+        ]
+
+    def test_last_chunk_does_not_erase_the_text_on_a_ready_card(self, monkeypatch):
+        """導入の一言（その人の is_last）が、届かなかった文を残した後に鳴り終わっても、文は消えない。"""
+        manager = CharacterStatusManager()
+        lost = {"text": "金色がよい。", "voice": "届いていません"}
+        manager.set_status("mimi", CharacterStatus.READY, metadata=lost)
+        manager.set_status("chisame", CharacterStatus.TALKING, metadata={"text": "はい。"})
+        self._play(monkeypatch, [("mimi", True, None), ("chisame", True, None)], manager=manager)
+        assert manager.get_metadata("mimi") == lost
+        # ふつうに話し終えた人は、何も付いていない READY に戻る
+        assert (manager.get_status("chisame"), manager.get_metadata("chisame")) == (CharacterStatus.READY, None)

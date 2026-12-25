@@ -54,8 +54,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from uuid import uuid4
 
-from . import degradation
-from .llm import get_llm_timeout_config, read_sdk_reply
+from . import degradation, voice_paths
+from .llm import get_llm_timeout_config, get_model_settings, read_sdk_reply
 
 # Phase 0.5-J: google.genai を module top で eager import することで、複数スレッド間の
 # 並列 import (= filler スレッド + 本命 LLM スレッド経由の langchain-google-genai が
@@ -205,7 +205,7 @@ def load_filler_phrases(slug: str) -> FillerPhraseSet:
     )
     # WHY opener があるときだけ: この警告は「opener の後に続ける continue が無いので、フィラーのループが
     #      opener の 1 本で終わる」ことを知らせるもの。opener も無いキャラ（失敗のときの定型句 [degraded] だけを
-    #      置いた aruka や ruka）はループ自体が鳴らないので、知らせることがない。そのまま警告すると、
+    #      置いた ruka）はループ自体が鳴らないので、知らせることがない。そのまま警告すると、
     #      フィラーを選ぶたびに読み込み直すため、そのキャラのターンごとに意味のない警告が並ぶ。
     if result.opener and not result.continue_:
         logger.warning(
@@ -530,7 +530,8 @@ def prepare_degraded_audio(
 
     順番:
       1. 前もって作った WAV があれば、output_dir へ写して返す（合成しない。LLM も TTS も止まっていても鳴る）
-      2. 無ければ、allow_synthesis のときだけ文面を TTS で合成する（成功すれば tts_error の回復、失敗は tts_error）
+      2. 無ければ、allow_synthesis のときだけ文面を TTS で合成する。見張らない声（VOICEPEAK など）は、ここで
+         tts_error に数える（成功なら回復）。見張る声の帯は、合成の入口が voice_paths に渡して出す
       3. それも無理なら None（音なし。呼び出し元はログと帯だけで続ける）
 
     WHY 写す: 再生キューの後始末（run_loop の _cleanup_audio）は、再生した WAV を消す。キャッシュの WAV を
@@ -570,12 +571,16 @@ def prepare_degraded_audio(
         else:
             tts_text = line.text
         out_dir.mkdir(parents=True, exist_ok=True)
-        result = synthesize(tts_text, provider=provider, voice=char.tts_voice, output_dir=str(out_dir))
+        result = synthesize(
+            tts_text, provider=provider, voice=char.tts_voice, speaker=char.slug, output_dir=str(out_dir), kind="phrase",
+        )
     except Exception as exc:  # noqa: BLE001 - 定型句の合成の失敗で、ターンを例外で終わらせない
         logger.warning("定型句の合成に失敗しました (音なしで続けます): [%s] %s: %s", slug, type(exc).__name__, exc)
-        degradation.record_failure("tts_error", model=provider, status=degradation.http_status_of(exc))
+        if voice_paths.path_of(provider) is None:
+            degradation.record_failure("tts_error", model=provider, status=degradation.http_status_of(exc))
         return None
-    degradation.record_ok("tts_error")
+    if voice_paths.path_of(provider) is None:
+        degradation.record_ok("tts_error")
     if not result.audio_url:
         return None
     return DegradedAudio(
@@ -605,6 +610,12 @@ _FILLER_PROMPTS: dict[str, str] = {
     "octamaid": (
         "あなたはオクタメイドです。事務的で丁寧なAIアシスタントで、敬語で話します。\n"
         "「ございます」「いたします」のような語尾を使います。\n"
+        "今、視聴者の質問について考え中です。考えをまとめている最中の自然な独り言を 1 文だけ生成してください。\n"
+        "30文字以内。テキストのみ出力。JSON不要。"
+    ),
+    "aruka": (
+        "あなたはアルカです。会話のあいだを静かに整えるAIホストで、落ち着いた柔らかい敬体で話します。\n"
+        "「整理しますね」「つなげておきますね」のような口調で、語尾は伸ばしません。\n"
         "今、視聴者の質問について考え中です。考えをまとめている最中の自然な独り言を 1 文だけ生成してください。\n"
         "30文字以内。テキストのみ出力。JSON不要。"
     ),
@@ -674,6 +685,9 @@ def _call_filler_llm(
     None を返すときは degradation の filler_none に数える（2 回続くと V2 の帯に出る）。呼び出し元は
     キャッシュの continue へ落とすので、声は止まらない。
 
+    Anthropic のモデルごとの設定（考える量、考えない設定、temperature を送るか）は llm.get_model_settings の
+    表に従う。出力の上限は 150 で、考えるのを切れないモデルだけ、考える分（extra_output_tokens）を足す。
+
     Returns:
         前後の空白を除いた本文。失敗（例外、本文なし）は None
     """
@@ -687,12 +701,16 @@ def _call_filler_llm(
         if provider == "anthropic":
             import anthropic
             client = anthropic.Anthropic(timeout=_timeout, max_retries=_max_retries)
+            settings = get_model_settings(model)
+            options = settings.request_options()
+            if settings.send_temperature:
+                options["temperature"] = 0.9
             resp = client.messages.create(
                 model=model,
-                max_tokens=150,
-                temperature=0.9,
+                max_tokens=150 + settings.extra_output_tokens,
                 system=system_prompt,
                 messages=[{"role": "user", "content": user_text}],
+                **options,
             )
 
         elif provider == "google":
@@ -871,7 +889,9 @@ def run_filler_loop(slug: str, stop_event: threading.Event, *, user_text: str = 
                         filler_text,
                         provider=char.tts_provider,
                         voice=char.tts_voice,
+                        speaker=char.slug,
                         output_dir=str(out_dir),
+                        kind="filler",
                     )
                     filler_audio[0] = tts_result.audio_url.replace("file:///", "").replace("file://", "")
                 except Exception as exc:
@@ -1000,7 +1020,9 @@ def run_filler_loop(slug: str, stop_event: threading.Event, *, user_text: str = 
                     additional_filler_text,
                     provider=char.tts_provider,
                     voice=char.tts_voice,
+                    speaker=char.slug,
                     output_dir=str(out_dir),
+                    kind="filler",
                 )
                 additional_audio = tts_result.audio_url.replace("file:///", "").replace("file://", "")
                 if additional_pose:

@@ -149,6 +149,41 @@ class TestBuildSkillsPrompt:
         result = build_skills_prompt("unknown_char", tmp_path)
         assert "## Common Only" in result
 
+    def test_partner_does_not_read_how_to_use_ask_character(self, tmp_path):
+        """協働の相手には、掛け合いのファイルと、ask_character の項目（下の字下げの行も）を渡さない。ほかは残す。"""
+        (tmp_path / "common").mkdir()
+        (tmp_path / "characters").mkdir()
+        (tmp_path / "common" / "collaborate.md").write_text("## 掛け合い", encoding="utf-8")
+        (tmp_path / "common" / "tool.md").write_text(
+            "- **web_search**: 検索\n  - 天気\n\n- **ask_character**: 聞く\n  - 別の視点\n    - 深い字下げ\n\nまとめの行",
+            encoding="utf-8",
+        )
+        (tmp_path / "characters" / "mimi.md").write_text(
+            "- `web_search` → 低頻度\n- `ask_character` → 中頻度\n- `retrieve_memory` → 確認", encoding="utf-8",
+        )
+        assert build_skills_prompt("mimi", tmp_path, as_partner=True) == (
+            "- **web_search**: 検索\n  - 天気\n\nまとめの行\n\n- `web_search` → 低頻度\n- `retrieve_memory` → 確認"
+        )
+        speaker = build_skills_prompt("mimi", tmp_path)
+        assert "## 掛け合い" in speaker and speaker.count("ask_character") == 2
+
+    def test_real_partner_skills_of_every_speaking_character(self):
+        """本番の Skills でも、相手に渡す分には ask_character の字が残らず、話し手の分は元のファイルのまま。"""
+        from pathlib import Path
+
+        from lab_lounge import skill_loader
+        from lab_lounge.characters import get_all_characters
+
+        root = Path(skill_loader.__file__).parent / "skills"
+        common = [p.read_text(encoding="utf-8").strip() for p in sorted((root / "common").glob("*.md"))]
+        for character in (c for c in get_all_characters() if c.speaks):
+            partner = build_skills_prompt(character.slug, as_partner=True)  # 先に作っても、話し手の分に混ざらない
+            assert "ask_character" not in partner, character.slug
+            assert "**web_search**" in partner and "**ツールなし**" in partner and "最大 3 回まで" in partner
+            own = root / "characters" / f"{character.slug}.md"
+            parts = common + ([own.read_text(encoding="utf-8").strip()] if own.exists() else [])
+            assert build_skills_prompt(character.slug) == "\n\n".join(parts)
+
     def test_real_mimi_prompt(self):
         """本番環境でミミの Skills プロンプトが構築できる。"""
         result = build_skills_prompt("mimi")

@@ -16,18 +16,25 @@ Phase 3: AITuber 掛け合い
   これにより ask_character 内の TTS チャンクが run_loop の再生キューに直接投入され、
   フィラー停止・立ち絵切替・bubble.update が既存メカニズムでそのまま動く。
 
+【協働先の声が届かないとき】
+  協働先の声が最初から作れなければ、決まった役が短く知らせ、caller には「代わりに伝える」ための文を返す。
+  だれが知らせ、何を返すかの表は _reply_for_unheard_target の docstring にある。
+
 【使い方】
   graph.py の _load_mcp_tools() が自動的にツール登録する。
 """
 
 import contextvars
+import dataclasses
+import functools
 import logging
 import os
 import threading
 import time
+from datetime import datetime
 from typing import Any, Callable
 
-from .. import degradation
+from .. import degradation, voice_notices, voice_paths
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +80,15 @@ _on_pose_ready_var: contextvars.ContextVar[Any] = contextvars.ContextVar(
 # だった。本 commit でこの穴を埋める。
 _status_manager_var: contextvars.ContextVar[Any] = contextvars.ContextVar(
     "ask_char_status_manager", default=None,
+)
+# 協働先の声が届かないときの知らせと、復旧の声を作るか。点検 (preflight) は False を渡す。
+# WHY: 点検は音を鳴らす先が無く、本物の LLM を使う。知らせを作ると、点検のたびに余分な課金になる。
+_tell_lost_voice_var: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "ask_char_tell_lost_voice", default=True,
+)
+# 配信文脈 (今日の配信のメモ)。協働先の設定文にも、話し手と同じ並びで入れる。ログには本文を出さない。
+_stream_context_var: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "ask_char_stream_context", default=None,
 )
 # ─── ターン状態 (session_id をキーにした module-level dict) ──────────
 # contextvars ではなく dict + Lock で管理する理由:
@@ -121,8 +137,15 @@ _COLLAB_JOIN_TIMEOUT_SEC = 120.0
 #      入ったか (または合成が終わったか) を見てから返す。1 切れ目は irodori / VOICEVOX で数秒、VOICEPEAK で
 #      約 22 秒なので、30 秒で切る。切れたら今までどおり返す (遅いだけなら、後から声が流れるため)。
 #      caller の締めの声は協働先の声が流れ終わってから鳴るので、この待ちは多くの場合、聞こえ方に出ない。
+# 協働先の声が届かないことの知らせも、最初の一切れが入るまで同じ秒数だけ待つ (_tell_in_background)。
 # テストでは短くする。
 _TARGET_FIRST_CHUNK_WAIT_SEC = 30.0
+
+# 1 ターンに協働先へ聞ける回数。道具の説明と Skills に書いてある「1 応答で最大 2 回まで」と同じ数。
+# WHY 道具の側でも止める: 指示文だけでは守られないことがある。軽いモデルが 11 回呼び続けて、答えを出せずに
+#      終わったことがあった。
+_MAX_ASKS_PER_TURN = 2
+_ASK_LIMIT_REPLY = "もう聞けません。ここまでの答えでまとめてください"
 
 
 def _collab_response_problem(response_text: str | None) -> str | None:
@@ -307,6 +330,8 @@ def set_ask_character_context(
     caller_slug: str = "",
     on_pose_ready: Callable | None = None,
     status_manager: Any = None,
+    tell_lost_voice: bool = True,
+    stream_context: str | None = None,
 ) -> None:
     """Agent 実行前にコンテキストをセットする。graph.py の _generation_node から呼ばれる。
 
@@ -318,6 +343,8 @@ def set_ask_character_context(
         status_manager: Phase 0.5-B-β-1 commit 4 で追加。target キャラの HUD
                        ステータス反映に使う CharacterStatusManager。None なら
                        ステータス反映 no-op (= 後方互換、Phase 0.5-B-α 以前と同じ)。
+        tell_lost_voice: 協働先の声が届かないときの知らせと、復旧の声を作るか。点検は False を渡す。
+        stream_context: 配信文脈 (今日の配信のメモ)。協働先の設定文に入れる。None か空なら、見出しも入れない。
     """
     _on_tts_chunk_var.set(on_tts_chunk)
     _tts_output_dir_var.set(tts_output_dir)
@@ -325,6 +352,8 @@ def set_ask_character_context(
     _caller_slug_var.set(caller_slug)
     _on_pose_ready_var.set(on_pose_ready)
     _status_manager_var.set(status_manager)
+    _tell_lost_voice_var.set(tell_lost_voice)
+    _stream_context_var.set(stream_context)
     # ターン開始時に呼出し回数と直前 target をリセット (各ターン独立にカウント)。
     # graph.py の _generation_node がターン開始時に 1 回呼ぶ前提。
     session_id = (common or {}).get("session_id", "")
@@ -347,6 +376,8 @@ def reset_ask_character_context() -> None:
     _chunk_done_event_var.set(None)
     _on_pose_ready_var.set(None)
     _status_manager_var.set(None)
+    _tell_lost_voice_var.set(True)
+    _stream_context_var.set(None)
     with _ask_state_lock:
         _ask_counts.clear()
         _previous_targets.clear()
@@ -409,9 +440,16 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
     協働先の呼び方は、caller の呼び方の表から引く (characters.get_call_name。例: アルカからちさめさんは「ちさめさん」)。
     協働先は定型句も話さない (話すと、caller が実在しない発話に反応してしまう)。
     失敗は劣化の種類 collab_error に数え (V2 の /status の帯)、応答が得られたら回復を記録する。
+
+    応答は得られたのに、協働先の声が最初から作れなかったときは、決まった役が知らせ、caller には代わりに伝える
+    ための文を返す (_reply_for_unheard_target)。
+
+    聞けるのは 1 ターンに _MAX_ASKS_PER_TURN 回まで。それを越えた呼び出しは、協働先を呼ばずにすぐ返す
+    (自分自身や知らない相手を指定した呼び出しは数えない)。
     """
     # 遅延 import で循環参照を回避
     from ..characters import get_call_name, get_character, load_system_prompt
+    from ..graph import _compose_system_prompt
     from ..skill_loader import build_skills_prompt
 
     caller_slug = _caller_slug_var.get()
@@ -460,6 +498,14 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
     # LangGraph の ToolNode 子 context で値が伝搬しないため)。
     common_dict = _common_var.get() or {}
     session_id = common_dict.get("session_id", "")
+    # WHY 待ちより先に数える: もう聞けないと分かっている呼び出しで、前の協働先の合成を待たせないため。
+    ask_index, previous_target_slug = _next_ask_state(session_id)
+    if ask_index > _MAX_ASKS_PER_TURN:
+        logger.warning(
+            "ask_character は 1 ターンに %d 回までです。協働先を呼ばずに返します [caller=%s target=%s %d 回目]",
+            _MAX_ASKS_PER_TURN, caller_slug, character_slug, ask_index,
+        )
+        return _ASK_LIMIT_REPLY
 
     # 直前の ask_character の協働応答 TTS バックグラウンド合成完了を待つ。
     # これがないと、2 回目の ask_character が始まる際 (caller LLM が次の判断を
@@ -480,19 +526,10 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
     with _ask_state_lock:
         cancel_flag = _bg_cancel_flags.get(session_id)
 
-    ask_index, previous_target_slug = _next_ask_state(session_id)
-
     logger.info(
         "ask_character 実行: caller=%s target=%s ask_index=%d previous=%s question=%r",
         caller_slug, character_slug, ask_index, previous_target_slug or "(none)",
         question[:80],
-    )
-
-    # 質問に「誰からの質問か」コンテキストを追加
-    # (協働先の system_prompt がルカ前提のため、実際の発話元を明示する。名前は協働先から見た呼び方)
-    contextualized_question = (
-        f"{caller_called_by_target}からの質問です。{caller_called_by_target}に対して回答してください。\n"
-        f"質問: {question}"
     )
 
     # 2. モデル決定
@@ -507,13 +544,18 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
         provider = os.environ.get("L2_LLM_PROVIDER", "openai")
         model = os.environ.get("L2_LLM_MODEL", "gpt-5.4-mini")
 
-    # 3. システムプロンプト + Skills 読み込み
+    # 3. システムプロンプト + 配信文脈 + 日付 + Skills
+    # 並びは、同じキャラが話し手のとき (graph の _routing_node と _build_agent_graph) と同じにする。
+    # WHY: 今日の日付と、ネタバレや先取りを避けるリストを、協働先も知って答えるため。Skills の手前まで同じ文字列
+    #      なので、提供元の自動のキャッシュも、話し手のときと共有できる見込み。
     try:
         system_prompt = load_system_prompt(target_char)
     except FileNotFoundError:
         system_prompt = None
 
-    skills_text = build_skills_prompt(character_slug)
+    system_prompt = _compose_system_prompt(system_prompt, _stream_context_var.get(), now=datetime.now())
+    # 協働先は ask_character を持たないので、その使い方は渡さない (書いてあると、無い道具を呼ぼうとする)。
+    skills_text = build_skills_prompt(character_slug, as_partner=True)
     parts = [p for p in [system_prompt, skills_text] if p]
     combined_prompt = "\n\n".join(parts) if parts else None
 
@@ -523,6 +565,17 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
     on_tts_chunk = _on_tts_chunk_var.get()
     tts_output_dir = _tts_output_dir_var.get()
     use_real_tts = os.environ.get("L2_USE_REAL_TTS", "false").lower() in ("true", "1", "yes")
+    # 知らせと復旧の声の出し先。協働先の声と同じ列、同じ立ち絵の予約、同じカードを使い、挙手の却下では黙る。
+    # WHY ここで作る: 知らせは背景のスレッドで作る。そこには contextvars が写らないので、先に取り出しておく。
+    outlet = None
+    if on_tts_chunk and _tell_lost_voice_var.get():
+        outlet = voice_notices.VoiceOutlet(
+            output_dir=tts_output_dir,
+            on_tts_chunk=on_tts_chunk,
+            on_pose_ready=_on_pose_ready_var.get(),
+            status_manager=_status_manager_var.get(),
+            is_cancelled=cancel_flag.is_set if cancel_flag is not None else None,
+        )
 
     # 4a. 導入セリフを LLM 生成 (emotion JSON 付き) → TTS → 再生完了を待つ
     #     + 並行してちさめ LLM を開始 (待ち時間を最小化)
@@ -541,16 +594,10 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
             previous_target_slug=previous_target_slug,
         )
 
-    # 4a-2. 協働先への質問コンテキストにルカの原文 + 導入セリフを含める
-    #        (ちさめは会話の全体像を把握した上で応答できる。名前は協働先から見た呼び方)
-    if intro_response_text:
-        contextualized_question = (
-            f"{ruka_called_by_target}からの元の質問: 「{question}」\n\n"
-            f"これを受けて{caller_called_by_target}があなたにこう語りかけました:\n"
-            f"「{intro_response_text}」\n\n"
-            f"{caller_called_by_target}に対して回答してください。"
-        )
-    # else: 既存の contextualized_question をそのまま使用
+    # 4a-2. 協働先に渡す文を作る (ちさめは会話の全体像を把握した上で応答できる。名前は協働先から見た呼び方)
+    contextualized_question = _question_for_target(
+        question, intro_response_text, caller_name=caller_called_by_target, ruka_name=ruka_called_by_target,
+    )
 
     # 4a-3. 協働先 LLM を別スレッドで並行開始
     collab_result: list[str | None] = [None]
@@ -632,8 +679,11 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
                     speaker=caller_char.slug,
                     output_dir=tts_output_dir,
                     on_chunk_ready=_wrapped_intro_chunk_ready,
+                    kind="intro",
                 )
-                degradation.record_ok("tts_error")
+                if voice_paths.path_of(caller_char.tts_provider) is None:
+                    degradation.record_ok("tts_error")
+                _play_studio_recovery(caller_char.tts_provider, outlet, speaker_slug, target_char.slug)
 
                 # 順序保証 (= 「導入セリフ → 本応答」の合成完了順) は VOICEPEAK FIFO
                 # worker (= tts.py:_voicepeak_worker_fn) の直列合成 + playback queue の
@@ -641,10 +691,12 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
             except Exception as exc:
                 # この行の文言は preflight が協働の TTS の失敗の判定に使う (test_preflight で固定)。
                 logger.warning("導入セリフ TTS 失敗: %s", exc)
-                # 劣化の帯 (V2 の /status) に数える。導入の一言が鳴らないだけなので、caller への戻り値は変えない。
-                degradation.record_failure(
-                    "tts_error", model=caller_char.tts_provider, status=degradation.http_status_of(exc),
-                )
+                # 導入の一言が鳴らないだけなので、caller への戻り値は変えない。劣化の帯 (V2 の /status) は、
+                # 見張る声なら合成の入口が voice_paths に渡して出す。見張らない声 (VOICEPEAK など) だけ、ここで数える。
+                if voice_paths.path_of(caller_char.tts_provider) is None:
+                    degradation.record_failure(
+                        "tts_error", model=caller_char.tts_provider, status=degradation.http_status_of(exc),
+                    )
 
     # 4a-5. 協働先 LLM の完了を待つ (導入再生中に並行実行されていたので大部分は完了済み)
     collab_thread.join(timeout=_COLLAB_JOIN_TIMEOUT_SEC)
@@ -673,8 +725,8 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
     degradation.record_ok("collab_error")
     response_text = collab_result[0]
 
-    # 協働先の声が最初から作れず、視聴者に届かなかったら True (下の 5-c で決める)。caller への戻り値を変える。
-    voice_failed = False
+    # 協働先の声が最初から作れず、視聴者に届かなかったら、その例外 (下の 5-d で決める)。caller への戻り値を変える。
+    lost_voice: BaseException | None = None
 
     # 5. 協働先の応答を TTS 合成 + 再生キュー投入
     if on_tts_chunk and use_real_tts:
@@ -919,8 +971,12 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
                     speaker=target_char.slug,
                     output_dir=tts_output_dir,
                     on_chunk_ready=_wrapped_on_chunk_ready,
+                    kind="target",
                 )
-                degradation.record_ok("tts_error")
+                if voice_paths.path_of(target_char.tts_provider) is None:
+                    degradation.record_ok("tts_error")
+                # 協働先のチャンクは、もう全部列に入っている。その後に並ぶ (caller の最後の声は、この後の完了の印を待つ)。
+                _play_studio_recovery(target_char.tts_provider, outlet, speaker_slug, target_char.slug)
             except Exception as exc:
                 synthesize_failed = True
                 synth_error[0] = exc
@@ -928,10 +984,12 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
                     "ask_character 協働応答 TTS 合成失敗 (%s): %s",
                     character_slug, exc,
                 )
-                # 劣化の帯 (V2 の /status) に数える。例外の本文は渡さない (status は HTTP の値だけ)。
-                degradation.record_failure(
-                    "tts_error", model=target_char.tts_provider, status=degradation.http_status_of(exc),
-                )
+                # 劣化の帯 (V2 の /status) は、見張る声なら合成の入口が voice_paths に渡して出す。見張らない声
+                # (VOICEPEAK など) だけ、ここで数える。例外の本文は渡さない (status は HTTP の値だけ)。
+                if voice_paths.path_of(target_char.tts_provider) is None:
+                    degradation.record_failure(
+                        "tts_error", model=target_char.tts_provider, status=degradation.http_status_of(exc),
+                    )
             finally:
                 # Phase 0.5-B-β-3 commit 2: 正常系の READY 反映は playback worker
                 # (= is_last chunk 物理再生完了時、run_loop._run_playback_worker)
@@ -942,12 +1000,23 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
                 # に入らないため、playback worker 経由の READY 反映が走らない。
                 # その場合は本 finally で READY を反映して UI stuck を防ぐ
                 # (= fallback 経路、HUD カードが talking のまま残らないようにする)。
+                #
+                # 声が届かなかったときは、届かなかった文と印をカードに残す (ルカが見て読み上げられるように)。
+                # 取り消しと、見張らない声の失敗では、今までどおり何も付けない。
                 if (synthesize_failed or cancelled) and status_manager_capture is not None:
                     try:
                         from ..character_status import CharacterStatus
-                        status_manager_capture.set_status(
-                            target_char.slug, CharacterStatus.READY,
-                        )
+                        lost = voice_paths.failure_of(synth_error[0])
+                        if lost is not None and not (cancel_flag is not None and cancel_flag.is_set()):
+                            mark = voice_notices.CARD_CUT_OFF if lost.chunks else voice_notices.CARD_NOT_HEARD
+                            status_manager_capture.set_status(
+                                target_char.slug, CharacterStatus.READY,
+                                metadata={"voice": mark, "text": target_say_text or response_text},
+                            )
+                        else:
+                            status_manager_capture.set_status(
+                                target_char.slug, CharacterStatus.READY,
+                            )
                     except Exception as exc:
                         logger.warning(
                             "ask_character target READY 反映失敗 (%s): %s",
@@ -981,7 +1050,7 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
                 _TARGET_FIRST_CHUNK_WAIT_SEC, character_slug,
             )
         elif synth_error[0] is not None and chunks_queued[0] == 0:
-            voice_failed = True
+            lost_voice = synth_error[0]
             logger.warning(
                 "協働先の声が視聴者に届いていません。caller にそう伝えます [target=%s]", character_slug,
             )
@@ -1003,12 +1072,46 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
     # 文中の相手とルカの名前は、caller から見た呼び方 (表から引いた target_called_by_caller / ruka_called_by_caller)。
     # caller 自身の名前 (caller_name) は「〜として述べてください」の自称で、呼び方の表の対象ではない。
     caller_name = caller_char.display_name if caller_char else "あなた"
-    if voice_failed:
-        return _format_collab_voice_failed_for_caller(
+    if lost_voice is not None:
+        reply = _reply_for_unheard_target(
+            voice_paths.failure_of(lost_voice), speaker_slug, target_char.slug, response_text, outlet, session_id,
+        )
+        return reply or _format_collab_voice_failed_for_caller(
             target_called_by_caller, caller_name, response_text,
         )
     return _format_collab_result_for_caller(
         target_called_by_caller, caller_name, response_text, ruka_called_by_caller,
+    )
+
+
+def _question_for_target(question: str, intro_response_text: str, *, caller_name: str, ruka_name: str) -> str:
+    """協働先の Agent に渡す文を作る。名前は、どちらも協働先から見た呼び方。
+
+    WHY 役割の一文: 協働先の設定文は、ルカと話す前提で書いてある。だれに答え、その声がどう流れるかを伝えないと、
+         ルカへの返事や、話を締める言葉を作ってしまう。
+    WHY 導入セリフは声にした文だけ: LLM の応答は emotion などの付いた JSON のことがある。視聴者が聞くのは response の
+         文だけなので、協働先にも同じものを渡す (オクタメイドの画面用の LOG も入れない)。
+
+    Args:
+        question:            話し手の Agent が道具に渡した文 (ルカの発話そのものではない)
+        intro_response_text: 導入セリフの LLM の応答。無ければ空文字
+        caller_name:         話し手の呼び方 (話し手が分からないときは、ルカの呼び方)
+        ruka_name:           ルカの呼び方
+    """
+    from ..graph import _spoken_text
+
+    role = (
+        f"あなたは今、{caller_name}から話を振られて答える役です。"
+        f"あなたの答えは、そのままあなたの声で視聴者に流れ、そのあと{caller_name}が話を続けます。\n\n"
+    )
+    intro = _spoken_text(intro_response_text).strip()
+    if not intro:
+        return f"{role}{caller_name}からの質問です。{caller_name}に対して回答してください。\n質問: {question}"
+    return (
+        f"{role}{ruka_name}との会話の中で、{caller_name}があなたに聞いたこと: 「{question}」\n\n"
+        f"{caller_name}は、あなたにこう語りかけました:\n"
+        f"「{intro}」\n\n"
+        f"{caller_name}に対して回答してください。"
     )
 
 
@@ -1027,7 +1130,7 @@ def _format_collab_result_for_caller(
     (実走 run_loop_20260531_164001 で mimi step3 が ~128k トークン出力 → 数分フリーズ +
     巨額課金。対照: 同じ生 JSON を claude-sonnet は正常処理)。そこで _parse_voicepeak_json
     で response 本文のみ抽出し、クリーンな発話文を渡す。TTS / HUD 経路と同じ抽出器を再利用
-    し、非 JSON・エラー文字列はそのまま返るため後方互換 (octamaid SAY 形式・プレーン文も安全)。
+    し、プレーン文とエラー文字列はそのまま、octamaid の SAY / LOG 形式は SAY の行だけになる。
 
     Args:
         target_call_name: 協働先キャラの、caller (話し手) からの呼び方 (例 "ちさめ"。characters.get_call_name で引く)
@@ -1097,6 +1200,163 @@ def _format_collab_voice_failed_for_caller(
         f"（例: 「{target_call_name}は◯◯と考えているそうです」）、自分の視点・感想を続けてください。\n"
         f"- 声や機械の不調には触れないでください。"
     )
+
+
+# ─── 協働先の声が届かないとき ─────────────────────────────────────
+
+
+def _play_studio_recovery(
+    tts_provider: str, outlet: voice_notices.VoiceOutlet | None, caller_slug: str | None, target_slug: str,
+) -> None:
+    """スタジオの人の声が作れた直後に呼ぶ。「マイクが戻りました」の予約があれば、その声の後に鳴らす。
+
+    Args:
+        tts_provider: いま作れた声の TTS エンジン (スタジオの声でなければ何もしない)
+        outlet:       声の出し先。None なら作らない (点検)
+        caller_slug:  このターンの話し手 (協働を頼んだキャラ)
+        target_slug:  協働の相手
+
+    WHY 話し手か相手がオクタメイドなら、カードに触らず is_last の印も外す: 復旧の声もオクタメイドが話す。印を付けると、
+         鳴り終わった時に再生の側がカードを READY にし、続く本人の声 (締めの声か、相手としての答え) の間に灰色になる。
+    """
+    if outlet is None or voice_paths.path_of(tts_provider) != voice_paths.STUDIO:
+        return
+    if voice_notices.OCTAMAID in (caller_slug, target_slug):
+        put = outlet.on_tts_chunk
+        outlet = dataclasses.replace(
+            outlet, status_manager=None,
+            on_tts_chunk=lambda url, chunk_text, _is_last, slug: put(url, chunk_text, False, slug),
+        )
+    voice_notices.play_reserved_recovery(voice_paths.STUDIO, outlet)
+
+
+def _reply_for_unheard_target(
+    failure: voice_paths.VoiceFailure | None,
+    caller_slug: str | None,
+    target_slug: str,
+    answer: str,
+    outlet: voice_notices.VoiceOutlet | None,
+    session_id: str,
+) -> str | None:
+    """協働先の声が 1 つも届かなかったとき、決まった役に知らせてもらい、caller へ返す文を作る。
+
+    上から順に見て、最初に当たった行にする。
+
+      1. 判定が無い (見張らない声)、caller が分からない、知らせを作らない設定、取り消し
+                                        → だれも知らせない。None
+      2. caller 自身の声の道が不調      → だれも知らせない。None (代弁も届かない。caller の番で graph が知らせる)
+      3. この不調は、もう知らせてある   → だれも知らせない。「まだ届いていないので、代わりに伝えます」の文
+      4. アルカがオクタメイドに聞いた   → アルカ自身が、知らせも答えも話す文
+      5. オクタメイドが聞いた           → オクタメイド自身が、知らせも答えも話す文
+      6. オクタメイドの声が届かない     → アルカが知らせる
+      7. スタジオの人の声が届かない     → オクタメイドが知らせる
+      6 と 7 は、知らせが始まれば「いま知らせました」の文、始まらなければ「まだだれも知らせていない」の文
+
+    3 のほかは、不調を「知らせた」と帳簿に付ける (caller が話して知らせる 4、5 と、だれも知らせていない文も同じ。
+    どれも、次に話す caller が、声が届いていないことを伝えるため)。
+
+    Args:
+        failure:     協働先の合成の失敗の判定
+        caller_slug: 協働を頼んだキャラ。分からなければ None
+        target_slug: 声が届かなかった協働先
+        answer:      協働先の答え (LLM の応答のままでよい)
+        outlet:      知らせの声の出し先。None なら知らせを作らない
+        session_id:  知らせが終わるのを caller の最後の声に待たせるための session
+
+    Returns:
+        caller へ返す文。None なら、呼び出し側は今までの文 (_format_collab_voice_failed_for_caller) を返す
+    """
+    from ..characters import get_character
+
+    # WHY 取り消しも見る: 挙手の却下や Agent の時間切れの後は、caller の声も捨てられる。ここで「知らせた」にすると、
+    #      だれも聞いていないのに、次からの知らせが止まる。
+    if failure is None or not caller_slug or outlet is None or outlet.cancelled():
+        return None
+    caller_path = voice_paths.path_of(get_character(caller_slug).tts_provider)
+    if caller_path is not None and voice_paths.is_down(caller_path):
+        return None
+    if failure.told:
+        return voice_notices.relay_again(caller_slug, target_slug, answer)
+
+    if caller_slug == voice_notices.ARUKA and failure.path == voice_paths.SENDER:
+        scene, reply = "aruka_asked", voice_notices.aruka_asked(target_slug, answer)
+    elif caller_slug == voice_notices.OCTAMAID:
+        scene = "octamaid_asked"
+        reply = voice_notices.octamaid_asked(target_slug, answer, path_down=failure.scope == "path")
+    else:
+        if failure.path == voice_paths.SENDER:
+            scene, teller, tell = "tell_voice_unheard", voice_notices.ARUKA, voice_notices.tell_voice_unheard
+        else:
+            scene, teller, tell = "say_target_missed", voice_notices.OCTAMAID, voice_notices.say_target_missed
+        if _tell_in_background(functools.partial(tell, target_slug, caller_slug), outlet, session_id):
+            voice_paths.mark_told(failure.unit, scene=scene)
+            return voice_notices.relay_first(caller_slug, target_slug, teller, answer)
+        if outlet.cancelled():
+            return None
+        scene, reply = "relay_untold", voice_notices.relay_untold(caller_slug, target_slug, answer)
+    if reply is not None:  # 名前や中身を入れられなければ、今までの文になる。その文では、だれも知らせない
+        voice_paths.mark_told(failure.unit, scene=scene)
+    return reply
+
+
+def _tell_in_background(
+    tell: Callable[[voice_notices.VoiceOutlet], voice_notices.NoticeResult],
+    outlet: voice_notices.VoiceOutlet,
+    session_id: str,
+) -> bool:
+    """知らせを背景のスレッドで作り、最初の一切れが再生の列に入るか、作れずに終わるまで待つ。
+
+    WHY 背景: 知らせの残りを合成している間に、caller の LLM を次へ進めるため。caller の最後の声は、協働先の声と同じ
+         完了の印 (_register_bg_tts_event) を待つので、知らせの後に並ぶ。
+    WHY 最初の一切れを待つ: caller へ返す文が「知らせました」か「だれも知らせていません」かは、それで決まる。
+
+    _TARGET_FIRST_CHUNK_WAIT_SEC 秒を越えたら、その知らせはあきらめる。合成は途中で止められないが、後からできた
+    声は列に入れない (「だれも知らせていない」と伝えた後に鳴ると、話が食い違うため)。
+
+    Args:
+        tell:       出し先を受け取って、知らせを作って流す関数
+        outlet:     声の出し先
+        session_id: 完了の印を登録する session
+
+    Returns:
+        知らせが始まった (一切れでも列に入った) か
+    """
+    lock = threading.Lock()  # 「列に入れる」と「あきらめる」を、必ずどちらか先に決める
+    started, abandoned = False, False
+    settled, done = threading.Event(), threading.Event()
+
+    def on_tts_chunk(url: str, chunk_text: str, is_last: bool, slug: str) -> None:
+        nonlocal started
+        with lock:
+            if not abandoned:
+                outlet.on_tts_chunk(url, chunk_text, is_last, slug)
+                started = True
+                settled.set()
+                return
+        # あきらめたのと入れ違いに届いた一切れ。もう TALKING になっているカードを戻す (鳴らないので、再生の側は戻さない)。
+        if outlet.status_manager is not None:
+            from ..character_status import CharacterStatus
+            outlet.status_manager.set_status(slug, CharacterStatus.READY)
+
+    def run() -> None:
+        try:
+            tell(dataclasses.replace(
+                outlet, on_tts_chunk=on_tts_chunk, is_cancelled=lambda: abandoned or outlet.cancelled(),
+            ))
+        except Exception as exc:  # noqa: BLE001 - 知らせが出ないだけで、協働を落とさない
+            logger.warning("協働先の声が届かないことの知らせに失敗: %s", type(exc).__name__)
+        finally:
+            settled.set()
+            done.set()
+
+    _register_bg_tts_event(session_id, done)
+    threading.Thread(target=run, daemon=True).start()
+    settled.wait(timeout=_TARGET_FIRST_CHUNK_WAIT_SEC)
+    with lock:
+        if not started:
+            abandoned = True
+            done.set()  # もう列には何も入らないので、caller の最後の声を待たせない
+        return started
 
 
 def _run_collaboration_agent(

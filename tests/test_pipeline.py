@@ -295,6 +295,7 @@ class TestRunPipelineRealTTSMode:
             speaker="octamaid",
             output_dir="./data/audio",
             on_chunk_ready=None,
+            kind="main",
         )
 
     def test_real_tts_text_matches_llm_text(

@@ -1,0 +1,67 @@
+# まっさらな Windows で、lock の確認とテストを流す。
+# WHY: 手元でしか動かない状態（git に入れ忘れたファイル、手元にだけある部品）に気づけるようにする。
+name: CI
+
+on:
+  push:
+    # WHY: main は入れない。既定の枝の main は、アルカのデビューまで変えないため。
+    #      ci/ で始まる枝は、develop に入れる前に GitHub の上で試すためのもの。
+    branches:
+      - develop
+      - "ci/**"
+  pull_request:
+  # 手動の実行は、このファイルが既定の枝（main）に入るまで使えない。
+  workflow_dispatch:
+
+# テストはリポを読むだけ。秘密の値は 1 つも使わない。
+# LLM と声はテストが差し替えるので、API キーは要らない。
+permissions:
+  contents: read
+
+# WHY: 同じ枝に続けて push したら、前の回を止める。古い中身の結果は待たなくてよい。
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+# WHY: GitHub の Windows は既定の文字コードが 1252 で、日本語を表せない。Python の読み書きと表示を UTF-8 にする。
+env:
+  PYTHONUTF8: "1"
+
+jobs:
+  test:
+    # WHY: 起動スクリプトのテストは Windows の pwsh で流すため。
+    runs-on: windows-latest
+    # すべての extra を入れるので、Suite のほかのリポより長めにする。
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: aibyss-lab-lounge
+    steps:
+      # WHY: テストは隣の aibyss-workspace にあるイベントのスキーマを読むので、2 つのリポを隣どうしに置く。
+      - name: Checkout L2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: aibyss-lab-lounge
+          persist-credentials: false
+      - name: Checkout aibyss-workspace (default branch)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: think-ai-lab/aibyss-workspace
+          path: aibyss-workspace
+          persist-credentials: false
+
+      # Python の版はリポの .python-version に従う。
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.6"
+          working-directory: aibyss-lab-lounge
+
+      # 流す中身は、手元の aibyss-workspace の scripts/check-all.ps1 と同じ。
+      - name: Check lock
+        run: uv lock --check
+      - name: Install
+        run: uv sync --frozen --all-extras
+      # GitHub の機械には音の出口もマイクも無い。テストは音の装置を差し替えて流す。
+      - name: Test
+        run: uv run --frozen --all-extras pytest -q

@@ -55,6 +55,15 @@ def _utterances(tmp_path, texts=None):
     return _write_jsonl(tmp_path / "agent_utterances.jsonl", rows)
 
 
+def _registered_panelists():
+    """相手の表のうち、登録されているキャラの行。
+
+    WHY: アルカを登録しない branch（公開の main など）でも、表に残った行のせいで落ちないようにする。
+    """
+    registered = {c.slug for c in characters.get_all_characters()}
+    return [(slug, partner) for slug, partner in probe.OTHER_PANELIST.items() if slug in registered]
+
+
 class TestPercentile:
     def test_nearest_rank(self):
         values = [float(v) for v in range(1, 11)]
@@ -115,15 +124,23 @@ class TestInputs:
         assert "2, 3 行目" in str(caught.value) and _SENTINEL not in str(caught.value)
 
     def test_expand_uses_wake_words_and_fixed_partner(self):
-        for slug, partner in probe.OTHER_PANELIST.items():
+        for slug, partner in _registered_panelists():
             text = probe.expand_utterance("{name}、{other}はどう思う？", slug)
             mine = characters.get_character(slug).wake_word
             theirs = characters.get_character(partner).wake_word
             assert text == f"{mine}、{theirs}はどう思う？"
 
     def test_other_panelist_is_always_someone_else_who_has_a_wake_word(self):
-        for slug, partner in probe.OTHER_PANELIST.items():
+        for slug, partner in _registered_panelists():
             assert partner != slug and characters.get_character(partner).wake_word
+
+    def test_every_speaking_character_has_a_fixed_partner(self):
+        """声で話すキャラが全員、相手の表にある。
+
+        WHY: 上の 2 つは表にある分しか見ないので、キャラを足して表へ足し忘れると、測るときに初めて KeyError になる。
+        """
+        speaking = {c.slug for c in characters.get_all_characters() if c.speaks}
+        assert speaking <= set(probe.OTHER_PANELIST)
 
     def test_cycle_is_deterministic(self):
         assert probe.cycle(["a", "b", "c"], 7) == ["a", "b", "c", "a", "b", "c", "a"]
@@ -470,7 +487,7 @@ class TestStreamContext:
 
 
 def test_persona_hashes_exist_for_every_measured_character():
-    for slug in probe.AGENT_CHARACTERS:
+    for slug in probe.AGENT_CHARACTERS + probe.NAMED_ONLY_CHARACTERS:
         hashes = probe.persona_hashes(slug)
         assert len(hashes["skills_sha"]) == 16 and (hashes["persona_sha"] is None or len(hashes["persona_sha"]) == 16)
 
@@ -546,6 +563,38 @@ class TestAgentCommandLine:
         assert probe.main([*base, "--llm", "bad"]) == probe.EXIT_USAGE
         assert probe.main([*base, "--tool-chars", "nope=1"]) == probe.EXIT_USAGE
         assert probe.main([*base, "--limit", "-1"]) == probe.EXIT_USAGE
+
+    @pytest.mark.parametrize("extra,expected", [
+        ([], ["mimi", "chisame", "sakura", "octamaid"]),
+        (["--characters", "aruka"], ["aruka"]),
+        (["--characters", "mimi,aruka"], ["mimi", "aruka"]),
+    ])
+    def test_aruka_is_measured_only_when_named(self, tmp_path, monkeypatch, extra, expected):
+        """アルカは名前を書いたときだけ測る。既定の 4 人は変わらない。"""
+        from lab_lounge import preflight
+
+        class Stop(Exception):
+            pass
+
+        seen = []
+
+        def stop(label, args, *, characters, **kwargs):
+            seen.append(characters)
+            raise Stop
+
+        monkeypatch.setattr(preflight, "prepare_env", lambda *args: None)
+        monkeypatch.setattr(preflight, "silence_side_outputs", lambda: None)
+        monkeypatch.setattr(probe.decision_log, "is_enabled", lambda: False)
+        monkeypatch.setattr(graph, "_is_tools_enabled", lambda: True)
+        monkeypatch.setattr(probe, "resolve_stream_context", lambda *args, **kwargs: (None, {}))
+        monkeypatch.setattr(probe, "agent_meta", stop)
+        # WHY --utterances: 既定の発話は git に入れていないので、clone しただけの環境には無い。
+        args = probe.build_parser().parse_args(
+            ["agent", "--profile", "dev", "--label", "x", "--max-usd", "1", "--out-dir", str(tmp_path),
+             "--utterances", str(_utterances(tmp_path)), *extra])
+        with pytest.raises(Stop):
+            probe._cmd_agent(args)
+        assert seen == [expected]
 
     def test_missing_utterances_are_refused(self, tmp_path, capsys):
         code = probe.main(["agent", "--profile", "dev", "--label", "x", "--max-usd", "1", "--out-dir", str(tmp_path),

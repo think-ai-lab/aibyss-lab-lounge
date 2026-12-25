@@ -28,7 +28,7 @@ from .characters import (
     get_default_character,
 )
 from . import decision_log, degradation
-from .llm import get_llm_timeout_config, read_sdk_reply
+from .llm import get_llm_timeout_config, get_model_settings, read_sdk_reply
 
 # Phase 0.5-J: filler.py と同じく google.genai を module top で eager import する。
 # router.py の _call_router_llm でも google branch があり、filler との並列実行で
@@ -199,6 +199,10 @@ def _call_router_llm(
 
     None を返すときは degradation の router_none に数える（2 回続くと V2 の帯に出る）。成功で回復する。
 
+    Anthropic のモデルごとの設定（考える量、考えない設定、temperature を送るか）は llm.get_model_settings の
+    表に従う。ただし Sonnet 5.6（claude-sonnet-5-6）は、ルーターに使わない。考えるのを切れないモデルなので、
+    上限の 20 tokens を考える分が使い切り、答えの本文が出ないおそれがある（実 API では確かめていない）。
+
     Returns:
         小文字にして前後の空白を除いた応答。失敗（例外、本文なし）は None
     """
@@ -217,12 +221,16 @@ def _call_router_llm(
         if provider == "anthropic":
             import anthropic
             client = anthropic.Anthropic(timeout=_timeout, max_retries=_max_retries)
+            settings = get_model_settings(model)
+            options = settings.request_options()
+            if settings.send_temperature:
+                options["temperature"] = 0
             resp = client.messages.create(
                 model=model,
                 max_tokens=20,
-                temperature=0,
                 system=system_prompt,
                 messages=[{"role": "user", "content": user_text}],
+                **options,
             )
 
         elif provider == "google":

@@ -265,7 +265,7 @@ class TestTtsChunkCallback:
         )
         monkeypatch.setenv("L2_USE_REAL_TTS", "true")
 
-        def mock_synthesize(text, *, provider, voice, speaker, output_dir, on_chunk_ready=None):
+        def mock_synthesize(text, *, provider, voice, speaker, output_dir, kind, on_chunk_ready=None):
             if on_chunk_ready:
                 on_chunk_ready("file:///tmp/chunk_001.wav", text, True, speaker)
             return fake_tts
@@ -430,7 +430,7 @@ class TestVoicePeakSequencing:
         )
 
         def tracking_synthesize(text, *, provider="", voice="", speaker="",
-                                output_dir="", on_chunk_ready=None):
+                                output_dir="", kind="", on_chunk_ready=None):
             synth_log.append(f"synth:{text[:20]}")
             return fake_tts
 
