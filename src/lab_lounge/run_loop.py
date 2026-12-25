@@ -145,6 +145,17 @@ def _build_talking_metadata(
     return metadata
 
 
+def _set_ready(status_manager: "CharacterStatusManager", slug: str) -> None:
+    """カードを READY に戻す。もう READY なら触らない。
+
+    WHY 触らない: 声が届かなかった人のカードは、届かなかった文を付けて READY にする (graph._tts_node)。
+    ここで何も付いていない READY を送り直すと、ルカが読み上げる前に、その文が消える
+    (set_status は、状態が同じでも、付いているものが違えば書き換える)。
+    """
+    if status_manager.get_status(slug) is not CharacterStatus.READY:
+        status_manager.set_status(slug, CharacterStatus.READY)
+
+
 # ─── Phase 0.5-A フェーズ 7: 挙手 BG LLM + handraise 再生統合 ────────
 
 
@@ -590,6 +601,8 @@ def _run_playback_worker(
        - play_audio_fn(url) で再生（ブロッキング）
        - cleanup_audio_fn(url) で後始末
     2. None sentinel 受信時:
+       - 最後に鳴らしたチャンクに is_last の印が無ければ (声が途中で切れた)、その人の立ち絵を
+         done_delay_seconds 秒後に neutral へ戻す
        - speaking を 1 回以上 publish 済みなら:
          - on_last_chunk_played() callback を発火 (Phase 0.5-A 8-11、done_delay の前)
          - done_delay_seconds 秒待って publish_bubble_fn(last_character, "done", "") を呼ぶ
@@ -622,7 +635,9 @@ def _run_playback_worker(
                               により、通常応答 caller の最終応答経路では既存の
                               ``_bg_cleanup_pipeline`` 経由 READY 反映と二重発火するが
                               CharacterStatusManager.set_status の同 status no-op で
-                              害なし。None (default) なら反映スキップ (= 後方互換)。
+                              害なし。もう READY のカードには触らない (_set_ready。
+                              届かなかった文を消さないため)。
+                              None (default) なら反映スキップ (= 後方互換)。
     """
     speaking_published = False
     last_character: str | None = None
@@ -634,6 +649,25 @@ def _run_playback_worker(
     # これにより「caller chunk → bridge filler → 本応答 chunks」で正しくキャラ切替
     # 判定ができる。
     prev_played_character: str | None = None
+    # 直前に鳴らしたチャンクが、その人の最後のチャンクだったか。False のまま列が終われば、声が途中で切れている。
+    prev_played_is_last = True
+
+    def _return_to_neutral_later(character_slug: str) -> None:
+        """done_delay_seconds 秒後に、立ち絵を neutral へ戻す (set_pose_fn が None なら何もしない)。"""
+        if set_pose_fn is None:
+            return
+
+        def _delayed_neutral() -> None:
+            try:
+                set_pose_fn(character_slug, "neutral")
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "playback worker delayed pose neutral 戻し失敗 [character=%s]: %s",
+                    character_slug, exc,
+                )
+
+        threading.Timer(done_delay_seconds, _delayed_neutral).start()
+
     while True:
         task = q.get()
         # Phase 0.5-B-β-2 commit 3: drain task の処理 (= 却下/lapse 時の残 chunks 破棄)。
@@ -667,6 +701,10 @@ def _run_playback_worker(
             )
             continue
         if task is None:
+            # 声が途中で切れた人には is_last のチャンクが来ないので、下の「is_last で戻す」に当たらない。
+            # ここで戻さないと、特別なポーズのまま残る。
+            if prev_played_character is not None and not prev_played_is_last:
+                _return_to_neutral_later(prev_played_character)
             # 最終チャンク再生完了後: speaking を発行していれば done_delay 秒待って done publish
             if speaking_published and last_character is not None:
                 # Phase 0.5-A 8-11: done_delay の "前" に flush callback を発火する。
@@ -787,6 +825,7 @@ def _run_playback_worker(
         # text 有無 (= bridge filler 含む) に関わらず毎回更新することで、次の chunk
         # で正しくキャラ切替判定 (= 上の time.sleep(0.5)) ができる。
         prev_played_character = character
+        prev_played_is_last = bool(task.get("is_last"))
 
         # Phase 0.5-B-β-3 commit 2: is_last=True chunk の **物理再生完了時** に
         # status_manager で READY 反映。bg_tts 合成完了 != 再生完了の不整合を
@@ -796,9 +835,7 @@ def _run_playback_worker(
         # ask_character target キャラ用に追加した経路がメインの想定。
         if task.get("is_last") and status_manager is not None:
             try:
-                status_manager.set_status(
-                    character, CharacterStatus.READY,
-                )
+                _set_ready(status_manager, character)
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
                     "playback worker is_last READY 反映失敗 [character=%s]: %s",
@@ -815,16 +852,8 @@ def _run_playback_worker(
         # (= 5 秒、done bubble publish と同 timing) 後に遅延させて「感情を引きずる
         # 余韻」を残す (= run_loop_20260516_052247.log 実走時のルカ feedback)。
         # threading.Timer で非同期発火、playback worker 本体は引き続き次 task を処理する。
-        if task.get("is_last") and set_pose_fn is not None:
-            def _delayed_neutral(character_slug: str = character) -> None:
-                try:
-                    set_pose_fn(character_slug, "neutral")
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning(
-                        "playback worker delayed pose neutral 戻し失敗 [character=%s]: %s",
-                        character_slug, exc,
-                    )
-            threading.Timer(done_delay_seconds, _delayed_neutral).start()
+        if task.get("is_last"):
+            _return_to_neutral_later(character)
         # Phase 3: 再生完了通知 (ask_character の導入セリフ同期用)
         done_event = task.get("done_event")
         if done_event is not None:
@@ -1177,7 +1206,7 @@ def run_loop(
         # WHY: completed_slug 不明時 (= pipeline 例外で speaker 不明) は status 反映
         # スキップ (= 誤って他キャラを Ready にするのを防ぐ fail-safe)。
         if status_manager is not None and completed_slug:
-            status_manager.set_status(completed_slug, CharacterStatus.READY)
+            _set_ready(status_manager, completed_slug)
 
     turn = 0
     try:
