@@ -298,6 +298,17 @@ class TestCallers:
         prepare_degraded_audio("sakura", DegradedLine(text="失礼"), tmp_path)
         assert "tts_error" not in _bands()
 
+    @pytest.mark.parametrize("slug", ["mimi", "octamaid"])
+    def test_a_watched_phrase_leaves_the_tts_error_of_another_voice(self, tmp_path, providers, slug):
+        """見張る声で定型句が作れても、見張らない声（VOICEPEAK など）の不調の帯は消えない。"""
+        from lab_lounge.filler import DegradedLine, prepare_degraded_audio
+
+        degradation.record_failure("tts_error", model="voicepeak")
+        voice_paths.begin_turn()
+        assert prepare_degraded_audio(slug, DegradedLine(text="失礼"), tmp_path) is not None
+        assert providers.calls == [slug]
+        assert _bands() == {"tts_error": (1, "voicepeak")}
+
     @pytest.fixture
     def collab(self, tmp_path, monkeypatch):
         """mimi が chisame に聞く協働を 1 回流す関数を返す（LLM は差し替え、声は providers が決める）。"""
@@ -333,6 +344,14 @@ class TestCallers:
         assert [(row["voice"], row["kind"], row["chunks"]) for row in rows] == [
             ("mimi", "intro", "1"), ("chisame", "target", "1"),
         ]
+
+    def test_a_watched_collaboration_leaves_the_tts_error_of_another_voice(self, collab, providers):
+        """導入も答えも見張る声で作れた協働。どちらの成功でも、見張らない声の不調の帯は消えない。"""
+        degradation.record_failure("tts_error", model="voicepeak")
+        voice_paths.begin_turn()
+        collab()
+        assert providers.calls == ["mimi", "chisame"]
+        assert _bands() == {"tts_error": (1, "voicepeak")}
 
     def test_both_voices_of_a_collaboration_failing_is_the_path(self, collab, providers):
         voice_paths.begin_turn()
@@ -386,14 +405,37 @@ class TestCallers:
 class TestRunLoop:
     @pytest.fixture
     def loop(self, monkeypatch):
-        """録音と STT を通らない continuous の経路で、run_loop を回す。events に起きた順を残す。"""
+        """録音と STT を通らない continuous の経路で、run_loop を回す。
+
+        events:   起きたことを順に残す
+        traces:   run_pipeline が受け取った trace_id と、その時に voice_paths が持っていた trace_id の組
+        outcomes: run_pipeline が順に投げる例外（空なら成功）
+        timeouts: 起動の待ちを、はじめの何回、時間切れ（None）にするか
+
+        WHY 待ちの回数に上限: run_loop は、失敗したターンを max_turns に数えない。偽の pipeline がいつも失敗する形に
+             壊れると終わらないので、上限で KeyboardInterrupt を投げて必ず終わらせ、後始末でテストを赤にする。
+             同じ理由で、偽の pipeline の中では比べない（assert も「失敗したターン」として受け止められてしまう）。
+        """
         from lab_lounge import run_loop as mod
         from lab_lounge.wake_word import WakeWordResult
 
         events: list = []
+        traces: list[tuple] = []
+        outcomes: list = []
+        state = SimpleNamespace(run=mod.run_loop, mod=mod, events=events, traces=traces, outcomes=outcomes, timeouts=0)
+        max_listens = 5
 
         class Listener:
+            listens = 0
+
             def listen_once(self, timeout_seconds):
+                self.listens += 1
+                events.append("listen")
+                if self.listens > max_listens:
+                    events.append("listen.limit")
+                    raise KeyboardInterrupt
+                if self.listens <= state.timeouts:
+                    return None
                 return WakeWordResult(keyword="さくら", character_slug="sakura", keyword_index=0, transcript="さくら、聞こえますか")
 
             def cleanup(self):
@@ -405,18 +447,28 @@ class TestRunLoop:
         monkeypatch.setattr(mod, "_run_filler_safe", lambda *a: events.append(("filler", voice_paths.current_turn())))
         monkeypatch.setattr(voice_paths, "start_watch", lambda: events.append("start_watch"))
         monkeypatch.setattr(voice_paths, "stop_watch", lambda: events.append("stop_watch"))
-        outcomes: list = []
 
         def pipeline(text, **kwargs):
             events.append(("pipeline", voice_paths.current_turn()))
-            assert voice_paths._state.trace_id == kwargs["trace_id"]
+            traces.append((kwargs["trace_id"], voice_paths._state.trace_id))
             outcome = outcomes.pop(0) if outcomes else None
             if outcome is not None:
                 raise outcome
             return SimpleNamespace(speaker="sakura", events=[])
 
         monkeypatch.setattr(mod, "run_pipeline", pipeline)
-        return SimpleNamespace(run=mod.run_loop, events=events, outcomes=outcomes, mod=mod)
+        yield state
+        assert "listen.limit" not in events, "run_loop が、終わるはずの所で終わらなかった"
+
+    def test_running_bands_are_resent_every_round_before_waiting(self, loop, monkeypatch):
+        """続いている帯の送り直しは、起動を待つ前に、毎周する（だれも話さない間も、帯を消さないため）。
+
+        ダミーの TTS では見守りが動かないので、送り直すのはここだけになる。
+        """
+        monkeypatch.setattr(voice_paths, "tick", lambda: loop.events.append("tick"))
+        loop.timeouts = 2
+        loop.run(max_turns=1, wake_backend="continuous", skip_playback=True)
+        assert [e for e in loop.events if e in ("tick", "listen")] == ["tick", "listen"] * 3
 
     def test_the_turn_starts_before_the_filler_and_a_failed_turn_counts(self, loop, monkeypatch):
         """失敗で終わったターンも番号を進める（フィラーのスレッドは、もう新しい番号を見ている）。"""
@@ -426,6 +478,8 @@ class TestRunLoop:
         assert sorted(e for e in loop.events if isinstance(e, tuple)) == [
             ("filler", 1), ("filler", 2), ("pipeline", 1), ("pipeline", 2),
         ]
+        assert len(loop.traces) == 2
+        assert all(given and given == held for given, held in loop.traces)
 
     @pytest.mark.parametrize("real, watched", [("true", True), ("false", False), (None, False)])
     def test_watch_runs_only_with_real_tts_and_is_stopped(self, loop, monkeypatch, real, watched):
