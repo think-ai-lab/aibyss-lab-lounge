@@ -202,6 +202,8 @@ class _Ledger:
 
     Attributes:
         told:         不調を声で知らせたか
+        told_turn:    知らせたターンの番号（知らせていないか、ターンの外なら None）
+        said_back:    最後に声で言ったのが「戻りました」か（不調が続いているともう一度言えば、False に戻る）
         played:       復旧の声を鳴らしたか（1 つの不調で 1 回だけ）
         reserved:     復旧の声の予約があるか（path の単位だけ）
         claimed:      予約を取った人が、いま鳴らそうとしているか
@@ -209,6 +211,8 @@ class _Ledger:
     """
 
     told: bool = False
+    told_turn: int | None = None
+    said_back: bool = False
     played: bool = False
     reserved: bool = False
     claimed: bool = False
@@ -334,6 +338,25 @@ def is_told(unit: str) -> bool:
         return _told(_state.ledgers.get(unit), now)
 
 
+def is_told_in(unit: str, turn: int | None) -> bool:
+    """その単位の不調を、このターンの中で声で知らせたか（前のターンまでに知らせた分は False）。
+
+    Args:
+        unit: VoiceFailure.unit と同じ形
+        turn: ターンの番号（VoiceFailure.turn か current_turn()）。None（ターンの外）なら、いつも False
+    """
+    with _lock:
+        ledger = _state.ledgers.get(unit)
+        return turn is not None and _told(ledger, _monotonic()) and ledger.told_turn == turn
+
+
+def said_recovered(unit: str) -> bool:
+    """その単位について、最後に声で言ったのが「戻りました」か。True の間の再発に「まだ届いていません」と言うと、合わない。"""
+    with _lock:
+        ledger = _state.ledgers.get(unit)
+        return ledger is not None and ledger.said_back
+
+
 def failure_of(exc: BaseException | None) -> VoiceFailure | None:
     """tts.synthesize が出した例外から、その失敗の判定を読む。
 
@@ -392,7 +415,7 @@ def mark_told(unit: str, *, scene: str = "-") -> bool:
 
     Args:
         unit:  VoiceFailure.unit（"studio"、"sender"、"voice:<slug>"）
-        scene: ログに残す場面の名前。知らせに使った関数の名前を入れる（例 "tell_studio_down"）
+        scene: ログに残す場面の名前。知らせに使った関数の名前を入れる（例 "say_studio_down"）
 
     Returns:
         今回はじめて「知らせた」になったら True。もう知らせてあったら False
@@ -408,7 +431,7 @@ def mark_told(unit: str, *, scene: str = "-") -> bool:
             ledger = state.ledgers[unit] = _Ledger(recovered_at=None if _in_trouble(state, unit) else now)
         if _told(ledger, now):
             return False
-        ledger.told = True
+        ledger.told, ledger.told_turn = True, state.turn
         _log_state(state, unit, "notice", scene=scene)
         if ledger.recovered_at is not None:
             # 前の予約のために、窓を過ぎても残っていた帳簿なら、時計も今からにする。
@@ -416,6 +439,14 @@ def mark_told(unit: str, *, scene: str = "-") -> bool:
             _reserve_recovery(state, unit, ledger)
     _flush(state)
     return True
+
+
+def mark_still_down_said(unit: str) -> None:
+    """知らせた後も不調が続いていると、声で言った（said_recovered を False に戻す）。"""
+    with _lock:
+        ledger = _state.ledgers.get(unit)
+        if ledger is not None:
+            ledger.said_back = False
 
 
 def recovery_reserved(path: str) -> bool:
@@ -477,7 +508,7 @@ def _finish_recovery(path: str, event: str) -> None:
             return
         ledger.reserved = ledger.claimed = False
         if event == "recovery_played":
-            ledger.played = True
+            ledger.played = ledger.said_back = True
         _log_state(state, path, event)
     _flush(state)
 

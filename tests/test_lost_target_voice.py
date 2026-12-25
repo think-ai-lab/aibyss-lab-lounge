@@ -366,14 +366,16 @@ class TestLeftAsBefore:
     def test_the_callers_path_is_down_too(self, talk, scenes):
         """スタジオのマイクごと不調。代弁も届かないので、知らせは話し手の番に任せる（オクタメイドが 1 回だけ）。"""
         talk.fail = {"mimi": _NO_SERVER, "chisame": _NO_SERVER}
-        talk.reply["octamaid"] = "SAY: ミミ様の声が届いていません。\nLOG: 状態=不明"
+        talk.reply["octamaid"] = "SAY: 金色がよいとのことです。\nLOG: 状態=不明"
         talk.turn("mimi")
         assert _kind(talk.ask("chisame")) == "old"
         assert (talk.chunks(), talk.prompts, scenes()) == ([], [], [])
         assert talk.manager.get_metadata("chisame") == {"text": _REMARK, "voice": _NOT_HEARD}
         talk.finish()
-        assert talk.chunks() == [("octamaid", "ミミ様の声が届いていません。")]
-        assert scenes() == [("studio", "tell_studio_down")]
+        assert talk.chunks() == [("octamaid", text) for text in (
+            "スタジオのマイクが不調です。", "ミミ様の声が、地上に届いていません。", "金色がよいとのことです。",
+        )]
+        assert scenes() == [("studio", "say_studio_down")]
 
     @pytest.mark.parametrize("caller, target", [("mimi", "octamaid"), ("octamaid", "chisame")])
     def test_both_paths_are_down(self, talk, scenes, caller, target):

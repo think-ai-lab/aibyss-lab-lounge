@@ -99,15 +99,17 @@ def stage(monkeypatch, tmp_path):
 
     stage.run()          回して、鳴らした音の名前を順に返す
     stage.waits          待った秒数の順（本編を待つ分と、独り言の準備を待つ分の両方）
-    stage.prepare_after  独り言の準備が、何回待った後に終わるか（0 なら opener の前に終わっている）
+    stage.prepare_at     独り言の準備が、始めから何秒で終わるか（0 なら opener の前に終わっている）
     stage.at_wait        何回目の待ちで呼ぶ関数か {回数: 関数}
+    stage.at_time        始めから何秒たったら呼ぶ関数か {秒: 関数}
     stage.text           独り言の LLM の答え（None なら作れない）
     stage.synth_fails    独り言の合成が失敗するか
+    stage.stop           止めの合図
     stage.poses          切り替えた立ち絵
     stage.thoughts       独り言の LLM を呼んだ回数
     """
     state = SimpleNamespace(
-        waits=[], prepare_after=0, at_wait={}, text=None, synth_fails=False, played=[], poses=[], thoughts=0, now=0.0,
+        waits=[], prepare_at=0.0, at_wait={}, at_time={}, text=None, synth_fails=False, played=[], poses=[], thoughts=0, now=0.0,
         prepare=None,
     )
     cache = tmp_path / "cache" / "mimi"
@@ -116,7 +118,7 @@ def stage(monkeypatch, tmp_path):
         (cache / f"{name}.wav").touch()
 
     def prepare_if_due():
-        if state.prepare is not None and len(state.waits) >= state.prepare_after:
+        if state.prepare is not None and state.now >= state.prepare_at:
             prepare, state.prepare = state.prepare, None
             prepare()
 
@@ -133,9 +135,11 @@ def stage(monkeypatch, tmp_path):
 
         def wait(self, timeout=None):
             state.waits.append(timeout)
-            assert len(state.waits) < 200, "空回りしている"
+            assert len(state.waits) < 2000, "空回りしている"
             state.now += timeout
             state.at_wait.get(len(state.waits), lambda: None)()
+            for due in [seconds for seconds in state.at_time if seconds <= state.now]:
+                state.at_time.pop(due)()
             prepare_if_due()
             return self.on
 
@@ -146,7 +150,7 @@ def stage(monkeypatch, tmp_path):
         def start(self):
             prepare_if_due()
 
-    looks = iter(range(1000))
+    looks = iter(range(10000))
 
     def look():
         """待ちの輪が、止めの合図、準備の終わり、時計を見るたびに呼ぶ。待たずに回り続ける形に壊れたら、ここで落とす。"""
@@ -175,8 +179,10 @@ def stage(monkeypatch, tmp_path):
     monkeypatch.setattr(time, "monotonic", clock)
     monkeypatch.setattr(time, "sleep", lambda seconds: None)
 
+    state.stop = Event()
+
     def run():
-        filler.run_filler_loop("mimi", Event())
+        filler.run_filler_loop("mimi", state.stop)
         return [name.split("_")[0] for name in state.played]
 
     state.run = run
@@ -196,16 +202,35 @@ class TestWaitingFiller:
         assert stage.thoughts == 1
 
     @pytest.mark.parametrize("with_bridge", [True, False])
-    def test_while_the_first_remark_is_being_made(self, stage, tmp_path, with_bridge):
+    def test_while_the_first_remark_is_being_made(self, stage, tmp_path, monkeypatch, with_bridge):
         """独り言の準備を待つ間のつなぎも同じ。bridge の無いキャラが代わりに使う continue も鳴らさない。"""
         if not with_bridge:
             for path in (tmp_path / "cache" / "mimi").glob("bridge_*.wav"):
                 path.unlink()
         _break("mimi", _BAD_VOICE)
-        stage.prepare_after, stage.text = 4, "考え中ですわ"
-        stage.at_wait[3] = lambda: _heal("mimi")
+        gaps = []
+        monkeypatch.setattr(filler.random, "uniform", lambda low, high: gaps.append((low, high)) or 5.0)
+        # 5 秒ごとに鳴らそうとする。12 秒で直るので、15 秒の 1 つだけが鳴り、17 秒に独り言ができる
+        stage.prepare_at, stage.text = 17.0, "考え中ですわ"
+        stage.at_time[12.0] = lambda: _heal("mimi")
         assert stage.run()[:2] == ["bridge" if with_bridge else "continue", "made"]
-        assert all(4 <= seconds <= 8 for seconds in stage.waits[:4])
+        assert gaps[:4] == [(4.0, 8.0)] * 4  # 飛ばしても、待ちの長さは変わらない
+
+    def test_the_stop_signal_works_while_the_remark_is_being_made(self, stage):
+        """止める側は、この輪が終わるのを待ってから声を鳴らす。最大 8 秒の待ちの途中でも、すぐ終わる。"""
+        _break("mimi", _BAD_VOICE)
+        stage.prepare_at = 50.0
+        stage.at_time[6.0] = stage.stop.set
+        assert stage.run() == []
+        assert 6.0 <= stage.now < 6.2
+
+    def test_the_stop_signal_works_while_another_remark_is_being_made(self, stage):
+        """声のサーバが固まって、2 本目の独り言の合成が戻らないときも、すぐ終わる。"""
+        stage.text = "考え中ですわ"
+        stage.at_time[1.0] = lambda: setattr(stage, "prepare_at", 1000.0)  # 1 本目は、もうできている
+        stage.at_time[40.0] = stage.stop.set
+        assert "made" in stage.run()
+        assert stage.prepare is not None and 40.0 <= stage.now < 40.2
 
     def test_back_from_the_next_one_and_the_skipped_are_not_counted(self, stage):
         """途中で直れば、次の一声から鳴る。飛ばした分は、bridge の 2 回までの数に入らない。"""
@@ -248,6 +273,12 @@ class TestHandraise:
 
     def test_only_while_the_voice_is_heard(self, mimi_is_heard):
         assert self._play() == (["handraise_00.wav"] if mimi_is_heard else [])
+
+    def test_a_notice_waits_from_the_end_of_it(self, monkeypatch):
+        """列を通らずに鳴る声なので、鳴り終わった時刻を自分で残す。"""
+        noted = []
+        monkeypatch.setattr(run_loop.voice_notices, "note_sound_ended", lambda: noted.append(True))
+        assert self._play() and noted == [True]
 
     def test_decided_just_before_playing(self, monkeypatch):
         """鳴らすまで待つ間に壊れたら、鳴らさない。"""

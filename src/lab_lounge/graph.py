@@ -2181,6 +2181,7 @@ def _tts_node(state: PipelineGraphState) -> dict:
     失敗のとき:
       - _generation_node が定型句を選んでいれば (state["degraded"])、本文を合成せずに定型句を鳴らす
         (前もって作った WAV。無ければ文面を合成する)
+      - ただし、話し手の声が地上に届いていない間は、前もって作った定型句も鳴らさない (_speak_degraded_line)
       - 見張る声 (irodori と VOICEVOX) の合成が失敗し、再生の列 (on_tts_chunk_ready) があれば、話し手の定型句は
         鳴らさない (届かないはずの人の声が鳴ってしまう)。届かなかった文をカードに残し、決まった役が声で知らせる
         (_tell_lost_voice)。途中で切れたときは、カードの印だけ
@@ -2265,7 +2266,7 @@ def _tts_node(state: PipelineGraphState) -> dict:
         wait_bg_tts_complete(common.get("session_id", ""))
 
         if degraded is not None:
-            tts_meta, spoken_text = _speak_degraded_line(state, degraded, allow_synthesis=True)
+            done_character, tts_meta, spoken_text = _speak_degraded_line(state, degraded, allow_synthesis=True)
         else:
             # WHY 分ける: tts_error は 1 本なので、片方の声が作れると、もう片方の不調の帯まで消えていた。
             path = voice_paths.path_of(state["tts_provider"])
@@ -2304,7 +2305,7 @@ def _tts_node(state: PipelineGraphState) -> dict:
                         degradation.record_failure(
                             "tts_error", model=state["tts_provider"], status=degradation.http_status_of(exc),
                         )
-                    tts_meta, spoken_text = _speak_degraded_line(
+                    done_character, tts_meta, spoken_text = _speak_degraded_line(
                         state, _pick_degraded_line(character_slug, "tts_error"), allow_synthesis=False,
                     )
             else:
@@ -2370,8 +2371,8 @@ def _noting_queued(on_chunk: Any, queued: list[str]) -> Any:
 
 
 def _repeats_studio_notice() -> bool:
-    """スタジオのマイクの不調を知らせた後も、話し手の声が届かないたびに一言を言うか (既定は言わない)。"""
-    return os.environ.get("L2_VOICE_STUDIO_REPEAT_NOTICE", "false").lower() in ("true", "1", "yes")
+    """スタジオのマイクの不調を知らせた後も、話し手の声が届かないたびに一言を言うか (既定は言う)。"""
+    return os.environ.get("L2_VOICE_STUDIO_REPEAT_NOTICE", "true").lower() in ("true", "1", "yes")
 
 
 def _voice_outlet(state: PipelineGraphState) -> voice_notices.VoiceOutlet:
@@ -2411,9 +2412,15 @@ def _after_lost_voice(
     if cut_off:
         # 声は届き始めている。知らせを重ねず、表示だけにする。
         return slug, _silent_tts_meta(state["tts_speaker"]), heard
-    notice = _tell_lost_voice(failure, slug, state["llm_text"], _voice_outlet(state))
+    return _done_of_notice(state, _tell_lost_voice(failure, slug, state["llm_text"], _voice_outlet(state)))
+
+
+def _done_of_notice(
+    state: PipelineGraphState, notice: voice_notices.NoticeResult | None,
+) -> tuple[str, dict[str, Any], str]:
+    """話し手の代わりに知らせたターンの、tts.done に載せる (話した人の slug, 音の項目, 話した文)。"""
     if notice is None or not notice.spoken:
-        return slug, _silent_tts_meta(state["tts_speaker"]), ""
+        return state["character_slug"], _silent_tts_meta(state["tts_speaker"]), ""
     # 知らせが途中で切れたら、合成の結果は無い (notice.text は列に入った所まで)。
     meta = _tts_meta_of(notice.tts) if notice.tts is not None else _silent_tts_meta(notice.speaker)
     return notice.speaker, meta, notice.text
@@ -2426,8 +2433,11 @@ def _tell_lost_voice(
 
     - オクタメイドの送り出しの不調: アルカが、答えも伝える
     - 一人の声だけ拾えない:         オクタメイドが、発言の要点も伝える
-    - スタジオのマイクの不調:       1 回目はオクタメイドが、発言の要点も伝える。2 回目からは、
-                                    L2_VOICE_STUDIO_REPEAT_NOTICE が真のときだけ、決まった一言
+    - スタジオのマイクの不調:       1 回目はオクタメイドが、決まった一言で知らせてから、発言の要点を伝える。
+                                    一言を、答えを待つ間にもう言っていれば (voice_notices.waiting_notice)、要点だけ。
+                                    2 回目からは、決まった一言だけ (L2_VOICE_STUDIO_REPEAT_NOTICE が偽なら言わない)
+    WHY 一言を先に決める: 答えを待つ間の知らせは別のスレッドにいる。片づけてから、このターンで言ったかを読む。
+
     知らせる人の声も出せなければ、だれも話さない (帯とカードだけ)。「知らせた」も付けないので、次も 1 回目の文になる。
 
     Args:
@@ -2439,29 +2449,87 @@ def _tell_lost_voice(
     Returns:
         知らせの結果。だれにも頼まなかったら None
     """
+    said = voice_notices.settle_waiting_notice()
+    if voice_paths.is_told_in(voice_paths.STUDIO, failure.turn) and failure.path == voice_paths.STUDIO:
+        # このターンで、この人の声が届いていないと言った。その後に道が直って、この人の声だけが作れなかったときも、
+        # 起きたことは言い直さず、要点へ進む。
+        remark_result = voice_notices.tell_studio_remark(speaker, remark, outlet)
+        return said.followed_by(remark_result) if said is not None else remark_result
     if failure.path == voice_paths.SENDER:
         scene = "tell_answer"
         result = voice_notices.tell_answer(speaker, remark, outlet, again=failure.told)
     elif failure.scope == "voice":
         scene = "tell_voice_missed"
         result = voice_notices.tell_voice_missed(speaker, remark, outlet, again=failure.told)
-    elif not failure.told:
-        scene = "tell_studio_down"
-        result = voice_notices.tell_studio_down(speaker, remark, outlet)
-    elif _repeats_studio_notice():
-        return voice_notices.say_studio_still_down(speaker, outlet)
     else:
-        return None
+        result = _say_studio_trouble(speaker, outlet, told=failure.told)
+        if result is None or not result.spoken or failure.told:
+            return result
+        return result.followed_by(voice_notices.tell_studio_remark(speaker, remark, outlet))
     if result.spoken and not failure.told:
         voice_paths.mark_told(failure.unit, scene=scene)
     return result
 
 
-def _speak_degraded_line(state: PipelineGraphState, degraded: dict, *, allow_synthesis: bool) -> tuple[dict, str]:
-    """定型句の音声を用意して再生キューへ渡し、(tts.done の tts_meta, 読み上げた文面) を返す。
+def _say_studio_trouble(
+    speaker: str, outlet: voice_notices.VoiceOutlet, *, told: bool,
+) -> voice_notices.NoticeResult | None:
+    """スタジオのマイクの不調を、オクタメイドが決まった一言で言い、言ったことを帳簿に付ける。
+
+    Args:
+        speaker: 声が届いていない話し手の slug
+        outlet:  声の出し先
+        told:    前のターンまでに知らせていたか
+
+    Returns:
+        知らせの結果。設定で 2 回目からは言わないなら None
+    """
+    if not told:
+        result = voice_notices.say_studio_down(speaker, outlet)
+        if result.spoken:
+            voice_paths.mark_told(voice_paths.STUDIO, scene="say_studio_down")
+        return result
+    if not _repeats_studio_notice():
+        return None
+    result = voice_notices.say_studio_still_down(
+        speaker, outlet, again=voice_paths.said_recovered(voice_paths.STUDIO),
+    )
+    if result.spoken:
+        voice_paths.mark_still_down_said(voice_paths.STUDIO)
+    return result
+
+
+def _notice_instead_of_line(state: PipelineGraphState) -> voice_notices.NoticeResult | None:
+    """話し手の声が届いていないので定型句を鳴らせないとき、スタジオのマイクの不調なら、代わりに一言だけ知らせる。
+
+    このターンでもう知らせていれば、何も足さない。一人だけの不調と、送り出しの不調では、だれも話さない。
+
+    Returns:
+        このターンで知らせた結果。だれも話さなかったら None
+    """
+    slug = state["character_slug"]
+    status_manager = state.get("status_manager")
+    if status_manager is not None and not state.get("suppress_bubble_answering"):
+        status_manager.set_status(slug, CharacterStatus.READY)  # TALKING にしたが、本人は話さない
+    said = voice_notices.settle_waiting_notice()
+    studio = voice_paths.STUDIO
+    if (
+        voice_paths.path_of(state["tts_provider"]) != studio or not voice_paths.is_down(studio)
+        or voice_paths.is_told_in(studio, voice_paths.current_turn())
+    ):
+        return said
+    return _say_studio_trouble(slug, _voice_outlet(state), told=voice_paths.is_told(studio))
+
+
+def _speak_degraded_line(
+    state: PipelineGraphState, degraded: dict, *, allow_synthesis: bool,
+) -> tuple[str, dict[str, Any], str]:
+    """定型句の音声を用意して再生キューへ渡し、tts.done に載せる (話した人の slug, 音の項目, 読み上げた文面) を返す。
 
     音声は filler.prepare_degraded_audio が用意する (前もって作った WAV の写し。無ければ allow_synthesis の
     ときだけ合成)。用意できなければ音なしで、文面は空を返す (tts.done に、聞こえなかった文面を載せない)。
+    前もって作った WAV は、話し手の声が地上に届いていない間は鳴らさず、代わりに _notice_instead_of_line に任せる
+    (画面が「不調」なのに、本人の声が聞こえる矛盾を防ぐ)。
 
     Args:
         degraded:        PipelineGraphState["degraded"] の形の dict
@@ -2469,30 +2537,33 @@ def _speak_degraded_line(state: PipelineGraphState, degraded: dict, *, allow_syn
     """
     from pathlib import Path
 
-    from .filler import DegradedLine, prepare_degraded_audio
+    from .filler import DegradedLine, as_ready_made, prepare_degraded_audio, should_skip_ready_made
 
     slug = state["character_slug"]
+    on_chunk = state.get("on_tts_chunk_ready")
     silent = _silent_tts_meta(state["tts_speaker"])
     text = degraded.get("text") or ""
     if not text:
-        return silent, ""
+        return slug, silent, ""
     line = DegradedLine(
         text=text,
         emotion=degraded.get("emotion"),
         audio=Path(degraded["audio"]) if degraded.get("audio") else None,
     )
+    if on_chunk is not None and line.audio is not None and should_skip_ready_made(slug, "degraded"):
+        return _done_of_notice(state, _notice_instead_of_line(state))
     audio = prepare_degraded_audio(slug, line, state["tts_output_dir"], allow_synthesis=allow_synthesis)
     if audio is None:
         logger.warning(
             "定型句の音声を用意できませんでした [character=%s kind=%s]。音なしで続けます。",
             slug or "?", degraded.get("kind"),
         )
-        return silent, ""
-    on_chunk = state.get("on_tts_chunk_ready")
+        return slug, silent, ""
     if on_chunk is not None:
         # 本応答の合成と同じ口 (run_loop の _on_tts_chunk) へ 1 チャンクとして渡す。フィラーを止めてから再生される。
-        on_chunk(audio.url, text, True, slug)
-    return dict(
+        with as_ready_made("degraded" if line.audio is not None else None):
+            on_chunk(audio.url, text, True, slug)
+    return slug, dict(
         audio_url=audio.url,
         duration_ms=audio.duration_ms,
         voice=state["tts_voice"],

@@ -50,12 +50,13 @@ import random
 import shutil
 import threading
 import wave
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from uuid import uuid4
 
-from . import degradation, voice_paths
+from . import degradation, voice_notices, voice_paths
 from .llm import get_llm_timeout_config, get_model_settings, read_sdk_reply
 
 # Phase 0.5-J: google.genai を module top で eager import することで、複数スレッド間の
@@ -96,6 +97,19 @@ _VALID_SECTIONS = frozenset(CATEGORIES)
 # 鳴らす直前に should_skip_ready_made で見る。ふつうの声を渡す時は None。
 # WHY 引数にしない: on_tts_chunk を 4 つの引数で差し替えている所 (復旧の声、点検、テスト) を変えずに済む。
 ready_made_kind: ContextVar[str | None] = ContextVar("ready_made_kind", default=None)
+
+# つなぎの輪が、待っている間に止めの合図を見直す間隔（秒）。
+_STOP_POLL_SEC = 0.05
+
+
+@contextmanager
+def as_ready_made(kind: str | None):
+    """この中で再生の列へ渡す声を、作り置きの声（kind は CATEGORIES のどれか）として渡す。None なら、ふつうの声。"""
+    mark = ready_made_kind.set(kind)
+    try:
+        yield
+    finally:
+        ready_made_kind.reset(mark)
 
 
 def is_filler_enabled() -> bool:
@@ -884,6 +898,44 @@ def _select_waiting_filler(
     return None, -1, ""
 
 
+def _wait_until_ready(ready: threading.Event, stop_event: threading.Event, seconds: float) -> None:
+    """準備が終わるか、止めの合図が立つか、seconds 秒たつまで待つ。
+
+    WHY 止めの合図も見る: 止める側（本編と、不調の知らせ）は、この輪が終わるのを待ってから声を鳴らす。
+    """
+    import time
+
+    deadline = time.monotonic() + seconds
+    while not ready.is_set() and (left := deadline - time.monotonic()) > 0:
+        if stop_event.wait(timeout=min(left, _STOP_POLL_SEC)):
+            return
+
+
+def _remark_pose(text: str) -> str | None:
+    """独り言の LLM の応答（JSON のこともある）から、立ち絵を取り出す。"""
+    from .tts import _parse_voicepeak_json
+
+    return _parse_voicepeak_json(text)[3]
+
+
+def _voice_remark(slug: str, text: str) -> str:
+    """独り言の文を合成し、音のパスを返す。失敗は例外のまま上げる。"""
+    from .characters import get_character
+    from .tts import synthesize
+
+    char = get_character(slug)
+    _FILLER_AUDIO_DIR.mkdir(parents=True, exist_ok=True)
+    result = synthesize(
+        text,
+        provider=char.tts_provider,
+        voice=char.tts_voice,
+        speaker=char.slug,
+        output_dir=str(_FILLER_AUDIO_DIR),
+        kind="filler",
+    )
+    return result.audio_url.replace("file:///", "").replace("file://", "")
+
+
 def run_filler_loop(slug: str, stop_event: threading.Event, *, user_text: str = "") -> None:
     """
     ハイブリッドフィラー再生（並行 LLM+TTS）。
@@ -895,7 +947,7 @@ def run_filler_loop(slug: str, stop_event: threading.Event, *, user_text: str = 
     作り置きの声（opener、bridge、キャッシュの continue）は、その人の声が地上に届いていない間は鳴らさない
     （should_skip_ready_made）。代わりの音は入れず、待ち方は同じ。途中で直れば、次の一声からまた鳴る。
 
-    フレーズは最後まで再生する（途中中断しない）。
+    フレーズは最後まで再生する（途中中断しない）。鳴らしていない間（準備や合成を待つ間も）は、止めの合図ですぐ終わる。
     LLM フィラーは 1 回のみ（繰り返さない）。
 
     Args:
@@ -904,9 +956,11 @@ def run_filler_loop(slug: str, stop_event: threading.Event, *, user_text: str = 
         user_text: ユーザーの入力テキスト（文脈的フィラー生成に使用）
     """
     from .audio_io import play_audio_file
-    from .characters import get_character
-    from .tts import synthesize
     import time
+
+    def play(path: "str | Path") -> None:
+        play_audio_file(str(path))
+        voice_notices.note_sound_ended()
 
     opener_path, _ = select_filler_path(slug, "opener")
     if opener_path is None:
@@ -923,30 +977,14 @@ def run_filler_loop(slug: str, stop_event: threading.Event, *, user_text: str = 
         # WHY try/finally: ここで例外が出ると filler_ready が立たず、Phase 2 が本応答まで bridge を
         # 繰り返して待ち続ける。どんな失敗でも「準備は終わった」と知らせる。
         try:
-            char = get_character(slug)
             filler_text = _generate_filler_text(slug, user_text=user_text)
 
-            if filler_text and char:
+            if filler_text:
                 logger.info("フィラー continue (LLM): [%s] %r", slug, filler_text)
                 try:
-                    # LLM JSON から pose を抽出 (emotion 対応と同様に tts の parser を再利用)。
-                    # WHY try の中: parser の想定外の失敗に備える (emotion や speed の読めない値は parser が
-                    # 捨てるので、例外にならない)。合成の失敗と同じくキャッシュの continue へ落とす
-                    # (フィラーのスレッドを例外で止めない)。
-                    from .tts import _parse_voicepeak_json
-                    _, _, _, _pose = _parse_voicepeak_json(filler_text)
-                    filler_pose[0] = _pose
-                    out_dir = _FILLER_AUDIO_DIR
-                    out_dir.mkdir(parents=True, exist_ok=True)
-                    tts_result = synthesize(
-                        filler_text,
-                        provider=char.tts_provider,
-                        voice=char.tts_voice,
-                        speaker=char.slug,
-                        output_dir=str(out_dir),
-                        kind="filler",
-                    )
-                    filler_audio[0] = tts_result.audio_url.replace("file:///", "").replace("file://", "")
+                    # 合成の失敗も、文を読むときの想定外の失敗も、キャッシュの continue へ落とす。
+                    filler_pose[0] = _remark_pose(filler_text)
+                    filler_audio[0] = _voice_remark(slug, filler_text)
                 except Exception as exc:
                     logger.warning("フィラー TTS 失敗: [%s] %s", slug, exc)
                     path, _ = select_filler_path(slug, "continue")
@@ -970,7 +1008,7 @@ def run_filler_loop(slug: str, stop_event: threading.Event, *, user_text: str = 
 
     if not should_skip_ready_made(slug, "opener"):
         logger.info("フィラー opener 再生: [%s] %s", slug, opener_path.name)
-        play_audio_file(str(opener_path))
+        play(opener_path)
 
     if stop_event.is_set():
         logger.debug("フィラー終了（opener 後）: %s", slug)
@@ -983,12 +1021,12 @@ def run_filler_loop(slug: str, stop_event: threading.Event, *, user_text: str = 
             # bridge 優先、未生成なら continue で代替 (無音待ちを防ぐ)。
             bridge_path, idx, category = _select_waiting_filler(slug, last_bridge_idx)
             if bridge_path is None:
-                filler_ready.wait(timeout=0.5)
+                _wait_until_ready(filler_ready, stop_event, 0.5)
                 continue
             last_bridge_idx = idx
             if not should_skip_ready_made(slug, category):
                 logger.info("フィラー %s 再生 (待機): [%s] %s", category, slug, bridge_path.name)
-                play_audio_file(str(bridge_path))
+                play(bridge_path)
             # bridge 間に間を空ける（立て続けの再生を防止）。
             # 中間実走 3 回目 (logs/runs/run_loop_20260509_184653.log) で観察された
             # 「ブリッジフレーズがしつこい」(= 3 秒固定で連続再生されて視聴者が
@@ -996,7 +1034,7 @@ def run_filler_loop(slug: str, stop_event: threading.Event, *, user_text: str = 
             # 変更する。lower=4 で「再生直後の即時連発」を防ぎ、upper=8 で
             # 「待ち時間が長すぎる空白」も防ぐ範囲。鳴らさずに飛ばしたときも、同じだけ待つ (空回りしない)。
             if not filler_ready.is_set():
-                filler_ready.wait(timeout=random.uniform(4.0, 8.0))
+                _wait_until_ready(filler_ready, stop_event, random.uniform(4.0, 8.0))
 
     if stop_event.is_set():
         logger.debug("フィラー終了（bridge 後）: %s", slug)
@@ -1012,7 +1050,7 @@ def run_filler_loop(slug: str, stop_event: threading.Event, *, user_text: str = 
             from .obs import set_pose
             set_pose(slug, filler_pose[0])
         time.sleep(0.3)
-        play_audio_file(filler_audio[0])
+        play(filler_audio[0])
 
     if stop_event.is_set():
         logger.debug("フィラー終了（continue 後）: %s", slug)
@@ -1050,7 +1088,7 @@ def run_filler_loop(slug: str, stop_event: threading.Event, *, user_text: str = 
             if should_skip_ready_made(slug, "bridge"):
                 continue  # 回数に数えない。次も、上の 4〜8 秒を待ってから見直す
             logger.info("フィラー bridge 再生 (post-continue): [%s] %s", slug, bridge_path.name)
-            play_audio_file(str(bridge_path))
+            play(bridge_path)
             bridge_play_count += 1
             continue
 
@@ -1062,41 +1100,39 @@ def run_filler_loop(slug: str, stop_event: threading.Event, *, user_text: str = 
         if stop_event.is_set():
             break
 
-        char = get_character(slug)
-        additional_filler_text = _generate_filler_text(slug, user_text=user_text)
-        if additional_filler_text and char:
-            logger.info(
-                "フィラー continue (LLM, additional): [%s] %r",
-                slug, additional_filler_text[:60],
-            )
+        # WHY 別のスレッドで作る: 声のサーバが固まると、合成は時間切れ (長ければ 120 秒) まで戻らない。その間も
+        # 止めの合図で終われるようにする (不調の知らせは、この輪が終わるのを待ってから鳴る)。
+        made = threading.Event()
+        additional: list[tuple[str, str | None]] = []  # できれば (音のパス, 立ち絵) が 1 つ入る
+
+        def _prepare_additional(made: threading.Event = made, additional: list = additional) -> None:
             try:
-                # WHY try の中: parser の想定外の例外でフィラーのループを止めない (emotion や speed の
-                # 読めない値は parser が捨てるので、普段は例外にならない)。
-                from .tts import _parse_voicepeak_json
-                _, _, _, additional_pose = _parse_voicepeak_json(additional_filler_text)
-                out_dir = _FILLER_AUDIO_DIR
-                out_dir.mkdir(parents=True, exist_ok=True)
-                tts_result = synthesize(
-                    additional_filler_text,
-                    provider=char.tts_provider,
-                    voice=char.tts_voice,
-                    speaker=char.slug,
-                    output_dir=str(out_dir),
-                    kind="filler",
-                )
-                additional_audio = tts_result.audio_url.replace("file:///", "").replace("file://", "")
-                if additional_pose:
+                text = _generate_filler_text(slug, user_text=user_text)
+                if text:
+                    logger.info("フィラー continue (LLM, additional): [%s] %r", slug, text[:60])
+                    additional.append((_voice_remark(slug, text), _remark_pose(text)))
+                else:
+                    # LLM 失敗 / 空応答時は無音待機継続 (= bridge 連発を避ける)
+                    logger.debug("追加 LLM フィラー生成失敗、無音待機継続: %s", slug)
+            except Exception as exc:  # noqa: BLE001 - 独り言が増えないだけで、輪を止めない
+                logger.warning("追加 LLM フィラー TTS 失敗 (= 無音待機継続): [%s] %s", slug, exc)
+            finally:
+                made.set()
+
+        threading.Thread(target=_prepare_additional, daemon=True).start()
+        while not made.is_set() and not stop_event.wait(timeout=_STOP_POLL_SEC):
+            pass
+        if stop_event.is_set():
+            break
+        if additional:
+            audio, pose = additional[0]
+            try:
+                if pose:
                     from .obs import set_pose
-                    set_pose(slug, additional_pose)
+                    set_pose(slug, pose)
                 time.sleep(0.3)
-                play_audio_file(additional_audio)
-            except Exception as exc:
-                logger.warning(
-                    "追加 LLM フィラー TTS 失敗 (= 無音待機継続): [%s] %s",
-                    slug, exc,
-                )
-        else:
-            # LLM 失敗 / 空応答時は無音待機継続 (= bridge 連発を避ける)
-            logger.debug("追加 LLM フィラー生成失敗、無音待機継続: %s", slug)
+                play(audio)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("追加 LLM フィラーを鳴らせませんでした (= 無音待機継続): [%s] %s", slug, exc)
 
     logger.debug("フィラー終了: %s", slug)

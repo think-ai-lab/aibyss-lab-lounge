@@ -408,7 +408,7 @@ class TestSenderRecovery:
 
     def test_the_rest_may_come_after_the_deadline_but_not_forever(self, monkeypatch):
         monkeypatch.setattr(run_loop, "_SENDER_RECOVERY_WAIT_SEC", 0.1)
-        monkeypatch.setattr(run_loop, "_SENDER_RECOVERY_REST_SEC", 0.4)
+        monkeypatch.setattr(run_loop, "_SIDE_VOICE_WAIT_SEC", 0.4)
         first, stuck, seen = threading.Event(), threading.Event(), []
 
         def speak(outlet):

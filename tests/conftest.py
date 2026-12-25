@@ -328,13 +328,14 @@ def reset_degradation_state():
 
 @pytest.fixture(autouse=True)
 def reset_voice_paths_state():
-    """声の道 (voice_paths) の状態を、テストの前後で消す。見守りのスレッドが残っていれば止める。
+    """声の道 (voice_paths) の状態と、最後の音の時刻 (voice_notices) を、テストの前後で消す。見守りも止める。
 
     WHY: ターンの番号、印、帳簿はモジュールの状態なので、残ると次のテストの 1 回目の失敗が
-         「2 人目の失敗」になり、判定が変わる。
+         「2 人目の失敗」になり、判定が変わる。最後の音の時刻が残ると、次のテストの知らせが最大 3 秒待つ。
     """
-    from lab_lounge import voice_paths
+    from lab_lounge import voice_notices, voice_paths
     voice_paths.reset()
+    voice_notices._sound_ended_at = float("-inf")
     yield
     voice_paths.reset()
 

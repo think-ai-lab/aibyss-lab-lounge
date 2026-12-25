@@ -29,6 +29,10 @@ _TEXT = json.dumps({"response": _REMARK, "pose": "special_doya"}, ensure_ascii=F
 _OCTAMAID_REMARK = "棚から始めます。"
 _OCTAMAID_TEXT = f"SAY: {_OCTAMAID_REMARK}\nLOG: 状態=進行"
 
+# スタジオのマイクの不調を、最初に知らせる決まった一言。2 回目からの一言。
+_FIRST = "スタジオのマイクが不調です。ミミ様の声が、地上に届いていません。"
+_STILL = "ミミ様の声は、まだ地上に届いていません。"
+
 # LLM が作る知らせ
 _OCTAMAID_SAYS = "ミミ様の声が届いていません。金色がよいとのことです。"
 _ARUKA_SAYS = "オクタメイドの声が届いていません。棚から始めるそうです。"
@@ -171,30 +175,59 @@ class TestStudioDown:
         caplog.set_level(logging.INFO, logger="lab_lounge.voice_paths")
         turn.fail["mimi"] = _NO_SERVER
         done = turn.run()
-        # 話し手の定型句は鳴らない。オクタメイドだけが話す
-        assert turn.voices() == ["octamaid", "octamaid"]
-        assert "".join(text for _, text in turn.chunks()) == _OCTAMAID_SAYS
-        assert turn.kinds == [("mimi", "main"), ("octamaid", "notice")]
-        assert (done["character"], done["speaker"], done["text"]) == ("octamaid", "octamaid", _OCTAMAID_SAYS)
-        assert (done["audio_url"], done["duration_ms"]) == ("file:///tmp/octamaid.wav", 700)
+        # 話し手の定型句は鳴らない。オクタメイドだけが、決まった一言と、話の要点を話す
+        assert set(turn.voices()) == {"octamaid"}
+        assert "".join(text for _, text in turn.chunks()) == _FIRST + _OCTAMAID_SAYS
+        assert turn.kinds == [("mimi", "main"), ("octamaid", "notice"), ("octamaid", "notice")]
+        # tts.done は 1 つで、2 つを合わせた形
+        assert (done["character"], done["speaker"], done["text"]) == ("octamaid", "octamaid", _FIRST + _OCTAMAID_SAYS)
+        assert (done["audio_url"], done["duration_ms"]) == ("file:///tmp/octamaid.wav", 1400)
         # 指示は「マイクが不調」の文で、話の中身は聞こえるはずだった文だけ
         assert turn.prompts[0].startswith("スタジオのマイクが不調で、ミミ様の声が")
         assert turn.prompts[0].endswith(f"ミミ様の発言: {_REMARK}")
         assert _bands() == {"voice_studio_down": "irodori_vd"}
-        assert _scenes(caplog) == [("studio", "tell_studio_down")]
+        assert _scenes(caplog) == [("studio", "say_studio_down")]
+
+    def test_the_first_line_does_not_wait_for_the_model(self, turn):
+        turn.fail["mimi"] = _NO_SERVER
+        turn.run()
+        before = turn.log[:turn.log.index(("llm", "octamaid"))]
+        assert "".join(event[2] for event in before if event[0] == "chunk") == _FIRST
 
     def test_card_keeps_the_text_before_the_notice_is_made(self, turn):
         """話し手のカードは、知らせの LLM を待つ前に、届かなかった文を付けて READY にする。"""
         turn.fail["mimi"] = _NO_SERVER
         turn.run()
-        assert turn.log[:4] == [
-            ("card", "mimi", "talking"), ("card", "mimi", "ready"), ("llm", "octamaid"), ("card", "octamaid", "talking"),
-        ]
+        assert turn.log[:3] == [("card", "mimi", "talking"), ("card", "mimi", "ready"), ("card", "octamaid", "talking")]
         assert turn.manager.get_metadata("mimi") == {"text": _REMARK, "voice": _NOT_HEARD}
         # 知らせる人のカードには、知らせの文が出る
         assert turn.manager.get_metadata("octamaid")["text"] == _OCTAMAID_SAYS
 
-    def test_second_time_nobody_speaks_by_default(self, turn, phrases):
+    def test_second_time_a_short_line_by_default(self, turn, phrases):
+        turn.fail["mimi"] = _NO_SERVER
+        turn.run()
+        for _ in range(2):
+            done = turn.run()
+            assert (turn.chunks(), turn.llm_calls()) == ([("octamaid", _STILL)], [])
+            assert (done["character"], done["text"]) == ("octamaid", _STILL)
+            assert turn.manager.get_metadata("mimi") == {"text": _REMARK, "voice": _NOT_HEARD}
+
+    def test_again_after_saying_it_was_back(self, turn, tmp_path):
+        """「戻りました」と言った後の再発だけ「また」。その次からは「まだ」に戻る。"""
+        turn.fail["mimi"] = _NO_SERVER
+        turn.run()
+        turn.fail.clear()
+        turn.run()
+        voice_notices.play_reserved_recovery("studio", voice_notices.VoiceOutlet(str(tmp_path)))
+        assert _ledger("studio")["played"]
+        turn.fail["mimi"] = _NO_SERVER
+        turn.run()
+        assert turn.chunks() == [("octamaid", "ミミ様の声が、また地上に届いていません。")]
+        turn.run()
+        assert turn.chunks() == [("octamaid", _STILL)]
+
+    def test_silent_the_second_time_when_switched_off(self, turn, phrases, monkeypatch):
+        monkeypatch.setenv("L2_VOICE_STUDIO_REPEAT_NOTICE", "false")
         turn.fail["mimi"] = _NO_SERVER
         turn.run()
         done = turn.run()
@@ -217,7 +250,7 @@ class TestStudioDown:
         assert turn.chunks() == ([("octamaid", line)] if repeats else [])
         assert turn.llm_calls() == []
         assert (done["character"], done["text"]) == (("octamaid", line) if repeats else ("chisame", ""))
-        assert _scenes(caplog) == [("studio", "tell_studio_down")]  # 付くのは 1 回目だけ
+        assert _scenes(caplog) == [("studio", "say_studio_down")]  # 付くのは 1 回目だけ
 
     def test_the_recovery_voice_comes_once_after_the_next_studio_voice(self, turn):
         turn.fail["mimi"] = _NO_SERVER
@@ -247,16 +280,16 @@ class TestStudioDown:
         tts.synthesize("声", provider="voicevox", voice="89", speaker="octamaid", kind="probe", on_chunk_ready=lambda *a: None)
         done = turn.run()
         assert done["character"] == "octamaid"
-        assert turn.prompts[-1].startswith("スタジオのマイクが不調で、ミミ様の声が")
-        assert _scenes(caplog) == [("studio", "tell_studio_down")]
+        assert done["text"] == _FIRST + _OCTAMAID_SAYS
+        assert _scenes(caplog) == [("studio", "say_studio_down")]
 
     def test_a_notice_cut_in_the_middle_counts_as_told(self, turn):
         """知らせが途中で切れても、届き始めているので「知らせた」。tts.done は列に入った所まで、音は空。"""
         turn.fail = {"mimi": _NO_SERVER, "octamaid": _BAD_VOICE}
         turn.cut_after["octamaid"] = 1
         done = turn.run()
-        assert turn.chunks() == [("octamaid", "ミミ様の声が届いていません。")]
-        assert (done["character"], done["speaker"], done["text"]) == ("octamaid", "octamaid", "ミミ様の声が届いていません。")
+        assert turn.chunks() == [("octamaid", "スタジオのマイクが不調です。")]
+        assert (done["character"], done["speaker"], done["text"]) == ("octamaid", "octamaid", "スタジオのマイクが不調です。")
         assert (done["audio_url"], done["duration_ms"]) == ("", 0)
         assert voice_paths.is_told("studio")
 
@@ -264,7 +297,7 @@ class TestStudioDown:
         turn.fail["mimi"] = _NO_SERVER
         turn.reply["octamaid"] = TimeoutError()
         done = turn.run()
-        assert done["text"].startswith("スタジオのマイクが不調です。ミミ様の声が、地上に届いていません。")
+        assert done["text"] == _FIRST + "発言は、ディスプレイに残しています。ルカ、対応をお願いします。"
         assert voice_paths.is_told("studio")
 
     def test_aruka_as_the_speaker(self, turn):
@@ -273,7 +306,7 @@ class TestStudioDown:
             pytest.skip("アルカを登録していない構成")
         turn.fail["aruka"] = _NO_SERVER
         done = turn.run("aruka")
-        assert done["character"] == "octamaid" and turn.voices() == ["octamaid", "octamaid"]
+        assert done["character"] == "octamaid" and set(turn.voices()) == {"octamaid"}
         assert turn.prompts[0].startswith("スタジオのマイクが不調で、アルカの声が")
         assert turn.manager.get_metadata("aruka") == {"text": _REMARK, "voice": _NOT_HEARD}
 
@@ -408,7 +441,7 @@ class TestPhraseIsStillUsed:
     def _no_notice(self, monkeypatch):
         """知らせの口を呼んだら、分かるようにする。"""
         self.called = []
-        for name in ("tell_answer", "tell_studio_down", "tell_voice_missed", "say_studio_still_down", "play_reserved_recovery"):
+        for name in ("tell_answer", "say_studio_down", "tell_studio_remark", "tell_voice_missed", "say_studio_still_down", "play_reserved_recovery"):
             monkeypatch.setattr(voice_notices, name, lambda *a, _name=name, **k: self.called.append(_name))
 
     def test_an_unwatched_voice(self, turn, phrases, monkeypatch):
@@ -583,6 +616,7 @@ class TestThroughTheLoop:
         monkeypatch.setattr(mod, "publish", publish)
         monkeypatch.setattr(mod, "play_audio_file", state.played.append)
         monkeypatch.setattr(mod, "_is_filler_enabled", lambda: False)
+        monkeypatch.setattr(voice_notices, "quiet_left", lambda *a: 0.0)  # 知らせの前の間を、本当に待たない
         monkeypatch.setattr(mod, "_run_playback_worker", functools.partial(mod._run_playback_worker, done_delay_seconds=0.01))
         monkeypatch.setattr(voice_paths, "start_watch", lambda: None)
         monkeypatch.setattr("lab_lounge.pipeline.publish", lambda event: None)

@@ -10,6 +10,7 @@ voice_notices.py — 声が地上に届かないときの、声の知らせ
   - 知らせに使う文を持つ（LLM への指示、話し手へ返す文、決まった言い方）
   - 文に、読む人から見た呼び方を入れる（characters.get_call_name の表）
   - 知らせを LLM で作り、配信に乗せてよいかを確かめ、声にして再生の列へ流す
+  - 知らせの前に置く静けさの長さを決め、最後の音が鳴り終わった時刻を持つ（quiet_before、quiet_left。待つのは再生の側）
   - 復旧の声の予約があれば、取って、鳴らして、始末する（play_reserved_recovery。鳴らす時は、呼ぶ側が決める）
 しないこと:
   - いつ、だれが知らせるかを決めること（voice_paths の判定を読んで、呼ぶ側が決める）
@@ -41,9 +42,11 @@ import logging
 import math
 import os
 import re
+import time
 import unicodedata
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Callable
+from contextvars import ContextVar
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Any, Callable, Protocol
 
 from . import degradation, voice_paths
 from .character_status import CharacterStatus
@@ -134,6 +137,8 @@ ARUKA_ASKED = """\
 {協働の相手}の答え: {答えの中身}"""
 
 # オクタメイドへの指示と、LLM を通さない決まった言い方
+# スタジオのマイクの不調は、先に決まった一言（LINE_STUDIO_DOWN）を言い、続けて話の要点（OCTAMAID_STUDIO_REMARK）を
+# 伝える。全部を 1 回で言う下の文は、オクタメイド自身がスタジオの人に聞いたとき（本人の答えが知らせを兼ねる）だけに使う。
 OCTAMAID_STUDIO_DOWN = """\
 スタジオのマイクが不調で、{話した人}の声が地上に届きませんでした。
 SAY で、次の順に伝えてください。
@@ -143,8 +148,21 @@ SAY で、次の順に伝えてください。
 LOG には状態と確度を書いてください。症状は確定、原因は不明です。
 {話した人}の発言: {発言の中身}"""
 
+OCTAMAID_STUDIO_REMARK = """\
+スタジオのマイクが不調で、{話した人}の声が地上に届きませんでした。そのことは、たったいまあなたが知らせました。
+その続きとして、SAY で、次の順に伝えてください。
+1. {話した人}の発言の要点。「{話した人}の発言を、記録から読みます」のように、だれの発言かが分かる言い方で始め、1〜2 文で読む。足さない。
+2. ルカに対応を求める一言。
+マイクが不調なことと、声が届いていないことは、もう言わないでください。
+LOG には状態と確度を書いてください。症状は確定、原因は不明です。
+{話した人}の発言: {発言の中身}"""
+
 LINE_STUDIO_STILL_DOWN = """\
 SAY: {話した人}の声は、まだ地上に届いていません。
+LOG: 状態=マイク不調 / 確度=確定、原因は不明 (相談)"""
+
+LINE_STUDIO_DOWN_AGAIN = """\
+SAY: {話した人}の声が、また地上に届いていません。
 LOG: 状態=マイク不調 / 確度=確定、原因は不明 (相談)"""
 
 OCTAMAID_VOICE_MISSED = """\
@@ -163,7 +181,11 @@ SAY: スタジオのマイクが、{協働の相手}の声を拾えませんで�
 LOG: 状態={協働の相手}の声を拾えず / 確度=確定、原因は不明 (相談)"""
 
 LINE_STUDIO_DOWN = """\
-SAY: スタジオのマイクが不調です。{話した人}の声が、地上に届いていません。発言は、ディスプレイに残しています。ルカ、対応をお願いします。
+SAY: スタジオのマイクが不調です。{話した人}の声が、地上に届いていません。
+LOG: 状態=マイク不調 / 確度=確定、原因は不明 (相談)"""
+
+LINE_STUDIO_REMARK = """\
+SAY: 発言は、ディスプレイに残しています。ルカ、対応をお願いします。
 LOG: 状態=マイク不調 / 確度=確定、原因は不明 (相談)"""
 
 LINE_VOICE_MISSED = """\
@@ -204,6 +226,45 @@ _OCTAMAID_LABELS = ("SAY:", "LOG:", "MODE:")
 _DEFAULT_TIMEOUT_SEC = 8.0
 
 
+# ─── 知らせの前の静けさ ────────────────────────────────────────────
+
+# 最後の音が鳴り終わってから、知らせを鳴らすまでの、いちばん短い間（秒）。
+# WHY: 声が聞こえたすぐ後に「声が届いていません」と言うと、いま聞こえた声のことに聞こえる。
+QUIET_BEFORE_NOTICE_SEC = 3.0
+# 「マイクが不調です」に続けて、同じ人が話の要点を伝えるときの間（秒）。続きなので短い。
+QUIET_BEFORE_REMARK_SEC = 1.0
+
+# 知らせの最初の一切れを再生の列へ渡す間だけ、その前に置く間（秒）を入れる。run_loop が読んで、鳴らす直前に待つ。
+# WHY 引数にしない: filler.ready_made_kind と同じ（on_tts_chunk の 4 つの引数を変えずに済む）。
+quiet_before: ContextVar[float | None] = ContextVar("quiet_before", default=None)
+
+# 時計。テストが差し替えて、待たずに確かめる。
+_monotonic = time.monotonic
+# 最後の音が鳴り終わった時刻。まだ何も鳴っていなければ -inf。
+_sound_ended_at = -math.inf
+
+
+def now() -> float:
+    """quiet_left に渡す、今の時刻。"""
+    return _monotonic()
+
+
+def note_sound_ended() -> None:
+    """音を 1 つ鳴らし終えた。再生の列と、列を通らずに直接鳴らす声（つなぎの言葉、挙手の一声）の、鳴らす側が呼ぶ。"""
+    global _sound_ended_at
+    _sound_ended_at = _monotonic()
+
+
+def quiet_left(seconds: float, turn_started_at: float) -> float:
+    """知らせの前の間が、あと何秒足りないか。足りていれば 0。
+
+    Args:
+        seconds:         置きたい間
+        turn_started_at: ターンの頭の時刻（now()）。このターンでまだ何も鳴っていなければ、ここから数える
+    """
+    return max(0.0, max(_sound_ended_at, turn_started_at) + seconds - _monotonic())
+
+
 # ─── 声の出し先と、結果 ───────────────────────────────────────────
 
 
@@ -217,6 +278,8 @@ class VoiceOutlet:
         on_pose_ready:  立ち絵の予約の関数 (slug, pose)。最初のチャンクの直前に呼ぶ。None なら予約しない
         status_manager: 話す人のカードを、文つきの TALKING にする先。None なら触らない
         is_cancelled:   取り消されたか（挙手の却下など）を返す関数。None なら取り消しなし
+        may_start:      最初のチャンクができた時に、カードも列も変える前に 1 回だけ呼ぶ関数。待ってもよい。
+                        False を返せば取り消しと同じ。None なら、できしだい流す
     """
 
     output_dir: str
@@ -224,6 +287,7 @@ class VoiceOutlet:
     on_pose_ready: Callable[[str, str], None] | None = None
     status_manager: "CharacterStatusManager | None" = None
     is_cancelled: Callable[[], bool] | None = None
+    may_start: Callable[[], bool] | None = None
 
     def cancelled(self) -> bool:
         """取り消されていれば True。"""
@@ -261,6 +325,18 @@ class NoticeResult:
     def spoken(self) -> bool:
         """声が届き始めたか（1 チャンクでも列に入ったか）。途中で切れたときも True（reason も入る）。"""
         return bool(self.text)
+
+    def followed_by(self, rest: "NoticeResult") -> "NoticeResult":
+        """続けて話した 2 つを、1 つの結果にまとめる（tts.done は 1 ターンに 1 つなので）。話せなかった分は入れない。"""
+        if not rest.spoken:
+            return self
+        tts = rest.tts
+        if self.tts is not None and tts is not None:
+            tts = replace(
+                tts, duration_ms=self.tts.duration_ms + tts.duration_ms,
+                chunk_audio_urls=[*self.tts.chunk_audio_urls, *tts.chunk_audio_urls],
+            )
+        return replace(rest, text=self.text + rest.text, tts=tts)
 
 
 @dataclass(frozen=True)
@@ -411,8 +487,16 @@ def tell_answer(target: str, answer: str, outlet: VoiceOutlet, *, again: bool = 
     return _tell(ARUKA, template, {"協働の相手": target}, answer, outlet, content_name="答えの中身")
 
 
-def tell_studio_down(speaker: str, remark: str, outlet: VoiceOutlet) -> NoticeResult:
-    """スタジオのマイクが不調で話し手の声が届かないことを、オクタメイドが知らせて、発言の要点も伝える（1 回目）。
+def say_studio_down(speaker: str, outlet: VoiceOutlet) -> NoticeResult:
+    """スタジオのマイクが不調で話し手の声が届かないことを、オクタメイドが決まった一言で知らせる（1 回目だけ）。
+
+    LLM を通さないので、話し手の答えができる前にも言える。話の中身は、続けて tell_studio_remark が伝える。
+    """
+    return _say(LINE_STUDIO_DOWN, {"話した人": speaker}, outlet)
+
+
+def tell_studio_remark(speaker: str, remark: str, outlet: VoiceOutlet) -> NoticeResult:
+    """say_studio_down に続けて、オクタメイドが発言の要点を伝え、ルカに対応を求める。起きたことは、もう言わない。
 
     Args:
         speaker: 声が届かなかった話し手の slug
@@ -420,8 +504,8 @@ def tell_studio_down(speaker: str, remark: str, outlet: VoiceOutlet) -> NoticeRe
         outlet:  声の出し先
     """
     return _tell(
-        OCTAMAID, OCTAMAID_STUDIO_DOWN, {"話した人": speaker}, remark, outlet,
-        content_name="発言の中身", fallback=LINE_STUDIO_DOWN,
+        OCTAMAID, OCTAMAID_STUDIO_REMARK, {"話した人": speaker}, remark, outlet,
+        content_name="発言の中身", fallback=LINE_STUDIO_REMARK, quiet=QUIET_BEFORE_REMARK_SEC,
     )
 
 
@@ -441,9 +525,15 @@ def tell_voice_missed(speaker: str, remark: str, outlet: VoiceOutlet, *, again: 
     )
 
 
-def say_studio_still_down(speaker: str, outlet: VoiceOutlet) -> NoticeResult:
-    """スタジオのマイクの不調が続いていることを、オクタメイドが決まった一言で言う（鳴らすかは呼ぶ側が決める）。"""
-    return _say(LINE_STUDIO_STILL_DOWN, {"話した人": speaker}, outlet)
+def say_studio_still_down(speaker: str, outlet: VoiceOutlet, *, again: bool = False) -> NoticeResult:
+    """スタジオのマイクの不調が続いていることを、オクタメイドが決まった一言で言う（鳴らすかは呼ぶ側が決める）。
+
+    Args:
+        speaker: 声が届かなかった話し手の slug
+        outlet:  声の出し先
+        again:   「戻りました」と言った後に、また壊れたなら True（「まだ」ではなく「また」と言う）
+    """
+    return _say(LINE_STUDIO_DOWN_AGAIN if again else LINE_STUDIO_STILL_DOWN, {"話した人": speaker}, outlet)
 
 
 def say_target_missed(target: str, relayer: str, outlet: VoiceOutlet) -> NoticeResult:
@@ -470,7 +560,7 @@ def say_recovery(path: str, outlet: VoiceOutlet) -> NoticeResult:
         KeyError: 知らない道
     """
     line = {voice_paths.STUDIO: LINE_STUDIO_RECOVERED, voice_paths.SENDER: LINE_SENDER_RECOVERED}[path]
-    return _say(line, {}, outlet, kind="recovery")
+    return _say(line, {}, outlet, kind="recovery", quiet=None)
 
 
 def play_reserved_recovery(path: str, outlet: VoiceOutlet) -> NoticeResult | None:
@@ -508,12 +598,39 @@ def play_reserved_recovery(path: str, outlet: VoiceOutlet) -> NoticeResult | Non
         settle(path)
 
 
+# ─── 答えを待つ間の知らせ ──────────────────────────────────────────
+
+
+class WaitingNotice(Protocol):
+    """答えを待つ間に「スタジオのマイクが不調です」と言う役（run_loop が作る）。"""
+
+    def settle(self) -> NoticeResult | None:
+        """まだ作り始めていなければ、やめさせる。作っている途中なら、列に入るまで待つ。言ったなら、その結果を返す。"""
+
+
+# このターンの、答えを待つ間の知らせ役。いなければ None。
+waiting_notice: ContextVar[WaitingNotice | None] = ContextVar("waiting_notice", default=None)
+
+
+def settle_waiting_notice() -> NoticeResult | None:
+    """答えを待つ間の知らせを片づける。話し手の声が届かなかったと分かって、次に何を言うかを決める前に呼ぶ。
+
+    WHY: 片づけずに決めると、同じ知らせを 2 回言ったり、続きの要点が先に並んだりする。
+
+    Returns:
+        このターンで、答えを待つ間に言った知らせ。言っていなければ None
+    """
+    notice = waiting_notice.get()
+    return notice.settle() if notice is not None else None
+
+
 # ─── 作る、確かめる ───────────────────────────────────────────────
 
 
 def _tell(
     speaker: str, template: str, people: dict[str, str], content: str, outlet: VoiceOutlet, *,
     content_name: str | None = None, fallback: str | None = None, banned: tuple[str, ...] = _BANNED_WORDS,
+    quiet: float = QUIET_BEFORE_NOTICE_SEC,
 ) -> NoticeResult:
     """LLM で知らせを作り、確かめて、声にする。
 
@@ -525,6 +642,7 @@ def _tell(
         content_name: 話の中身を入れる {…} の名前
         fallback:     LLM で作れないときの、決まった言い方。None なら話さない
         banned:       言わせない言葉
+        quiet:        知らせの前に置く間（秒）
     """
     discarded = None
     try:
@@ -541,17 +659,20 @@ def _tell(
             script, source = _fixed_script(fallback, people), "fixed"
     except _NotSpoken as stop:
         return _finish(NoticeResult(speaker, reason=stop.kind, discarded=discarded))
-    return _finish(_speak(character, script, outlet, kind="notice", source=source, discarded=discarded))
+    return _finish(_speak(character, script, outlet, kind="notice", source=source, quiet=quiet, discarded=discarded))
 
 
-def _say(line: str, people: dict[str, str], outlet: VoiceOutlet, *, kind: str = "notice") -> NoticeResult:
+def _say(
+    line: str, people: dict[str, str], outlet: VoiceOutlet, *,
+    kind: str = "notice", quiet: float | None = QUIET_BEFORE_NOTICE_SEC,
+) -> NoticeResult:
     """オクタメイドの決まった言い方を、LLM を通さずに声にする。"""
     try:
         character = _ready_speaker(OCTAMAID, outlet)
         script = _fixed_script(line, people)
     except _NotSpoken as stop:
         return _finish(NoticeResult(OCTAMAID, source="fixed", reason=stop.kind))
-    return _finish(_speak(character, script, outlet, kind=kind, source="fixed"))
+    return _finish(_speak(character, script, outlet, kind=kind, source="fixed", quiet=quiet))
 
 
 def _ready_speaker(slug: str, outlet: VoiceOutlet) -> CharacterConfig:
@@ -678,9 +799,9 @@ def _notice_timeout_sec() -> float:
 
 def _speak(
     character: CharacterConfig, script: _Script, outlet: VoiceOutlet, *,
-    kind: str, source: str, discarded: str | None = None,
+    kind: str, source: str, quiet: float | None, discarded: str | None = None,
 ) -> NoticeResult:
-    """1 本を合成し、できたチャンクから再生の列へ流す。
+    """1 本を合成し、できたチャンクから再生の列へ流す。quiet は、最初の一切れの前に置く間（秒。None なら置かない）。
 
     カードを TALKING にするのは、最初のチャンクを列に入れる直前。READY へ戻すのは、ふだんは再生の側
     （is_last のチャンクを鳴らし終えたとき）。最後のチャンクが列に入らなかったときだけ、ここで戻す。
@@ -693,7 +814,8 @@ def _speak(
 
     def on_chunk(url: str, chunk_text: str, is_last: bool, _speaker: str) -> None:
         # 合成は途中で止められないので、列に入れる直前に毎回見る。
-        if state["cancelled"] or outlet.cancelled():
+        may_start = outlet.may_start if not state["talking"] else None
+        if state["cancelled"] or outlet.cancelled() or (may_start is not None and not may_start()):
             state["cancelled"] = True
             return
         if not state["talking"]:
@@ -702,7 +824,11 @@ def _speak(
                 _quietly(slug, "pose", outlet.on_pose_ready, slug, script.pose)
             _set_status(outlet, slug, CharacterStatus.TALKING, {"pose": script.pose, "text": script.text})
         if outlet.on_tts_chunk is not None:
-            outlet.on_tts_chunk(url, chunk_text, is_last, slug)
+            mark = quiet_before.set(None if queued else quiet)
+            try:
+                outlet.on_tts_chunk(url, chunk_text, is_last, slug)
+            finally:
+                quiet_before.reset(mark)
         queued.append(chunk_text)
         state["last"] = state["last"] or is_last
 
