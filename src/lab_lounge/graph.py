@@ -2189,7 +2189,7 @@ def _tts_node(state: PipelineGraphState) -> dict:
         鳴らす (同じ TTS をもう一度待たない)。WAV が無ければ音なしで続ける (ログと帯だけ)
       - 帯は、見張る声なら合成の入口が voice_paths に渡して出し、見張らない声 (VOICEPEAK など) だけ、ここで
         tts_error に数える
-    スタジオの声が作れて、「戻りました」の予約があれば、話し手の最後のチャンクの後にオクタメイドが一度だけ知らせる。
+    不調が直ったことは、ここでは言わない。そのターンの声が全部鳴り終わってから run_loop が鳴らす。
     以前は _tts_node に try が無く、合成の例外がターンを「Pipeline 失敗」で落とした。
 
     tts.done は 1 ターンに 1 つで、実際に話した人のもの:
@@ -2269,8 +2269,7 @@ def _tts_node(state: PipelineGraphState) -> dict:
             done_character, tts_meta, spoken_text = _speak_degraded_line(state, degraded, allow_synthesis=True)
         else:
             # WHY 分ける: tts_error は 1 本なので、片方の声が作れると、もう片方の不調の帯まで消えていた。
-            path = voice_paths.path_of(state["tts_provider"])
-            watched_voice = path is not None
+            watched_voice = voice_paths.path_of(state["tts_provider"]) is not None
             on_chunk = state["on_tts_chunk_ready"]
             queued: list[str] = []  # 再生の列に入ったチャンクの文 (途中で切れたとき、聞こえた所までを知るため)
             try:
@@ -2312,9 +2311,6 @@ def _tts_node(state: PipelineGraphState) -> dict:
                 if not watched_voice:
                     degradation.record_ok("tts_error")
                 tts_meta = _tts_meta_of(_tts_result)
-                if on_chunk is not None and path == voice_paths.STUDIO:
-                    # 話し手のチャンクは、もう全部列に入っている。その後に並ぶ。tts.done は話し手のまま。
-                    voice_notices.play_reserved_recovery(path, _voice_outlet(state))
     else:
         tts_meta = dict(speaker=state["tts_speaker"])
 
@@ -2376,7 +2372,7 @@ def _repeats_studio_notice() -> bool:
 
 
 def _voice_outlet(state: PipelineGraphState) -> voice_notices.VoiceOutlet:
-    """知らせと復旧の声の出し先。話し手の本文と同じ列、同じ立ち絵の予約、同じカードを使う。"""
+    """知らせの声の出し先。話し手の本文と同じ列、同じ立ち絵の予約、同じカードを使う。"""
     return voice_notices.VoiceOutlet(
         output_dir=state["tts_output_dir"],
         on_tts_chunk=state["on_tts_chunk_ready"],

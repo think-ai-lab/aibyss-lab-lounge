@@ -38,7 +38,6 @@ _OCTAMAID_SAYS = "ミミ様の声が届いていません。金色がよいと�
 _ARUKA_SAYS = "オクタメイドの声が届いていません。棚から始めるそうです。"
 _NOT_HEARD, _CUT_OFF = "届いていません", "途中で切れました"
 
-_RECOVERED = "スタジオのマイクが戻りました。"
 
 
 @pytest.fixture
@@ -252,22 +251,16 @@ class TestStudioDown:
         assert (done["character"], done["text"]) == (("octamaid", line) if repeats else ("chisame", ""))
         assert _scenes(caplog) == [("studio", "say_studio_down")]  # 付くのは 1 回目だけ
 
-    def test_the_recovery_voice_comes_once_after_the_next_studio_voice(self, turn):
+    def test_the_recovery_voice_is_left_to_the_loop(self, turn):
+        """「戻りました」は、そのターンの声が全部鳴り終わってから run_loop が鳴らす。ここでは予約を残すだけ。"""
         turn.fail["mimi"] = _NO_SERVER
         turn.run()
         turn.run()
         turn.fail.clear()
         done = turn.run()
-        assert turn.chunks() == [
-            ("mimi", "金色がよいですわ。"), ("mimi", "海に合いますもの。"), ("octamaid", _RECOVERED),
-        ]
-        assert turn.kinds == [("mimi", "main"), ("octamaid", "recovery")]
-        # tts.done は話し手のまま
+        assert turn.chunks() == [("mimi", "金色がよいですわ。"), ("mimi", "海に合いますもの。")]
         assert (done["character"], done["text"], done["audio_url"]) == ("mimi", _TEXT, "file:///tmp/mimi.wav")
-        assert _bands() == {}
-        assert _ledger("studio")["played"] and not _ledger("studio")["reserved"]
-        turn.run()
-        assert turn.voices() == ["mimi", "mimi"]  # 1 つの不調で 1 回だけ
+        assert _bands() == {} and voice_paths.recovery_reserved("studio")
 
     def test_an_untold_first_time_is_told_again_from_the_start(self, turn, caplog):
         """知らせる人の声が作れなかったら「知らせた」を付けない。次の失敗でも、1 回目の文になる。"""
@@ -504,47 +497,22 @@ def _reserve_recovery(path: str = "studio") -> None:
     assert voice_paths.recovery_reserved(path)
 
 
-class TestStudioRecovery:
-    def test_nothing_without_a_reservation(self, turn):
-        turn.run()
-        assert turn.voices() == ["mimi", "mimi"]
-
-    def test_after_a_recovery_found_by_the_probe(self, turn):
-        _reserve_recovery()
-        turn.run("chisame")
-        assert turn.voices() == ["chisame", "chisame", "octamaid"]
-        assert _ledger("studio")["played"]
-
-    def test_octamaid_does_not_take_it_when_she_is_the_speaker(self, turn):
-        """スタジオの声が、まだ列に入っていないため。どちらの道の予約も残る。"""
-        _reserve_recovery("studio")
-        _reserve_recovery("sender")
-        turn.run("octamaid")
-        assert turn.voices() == ["octamaid"]
-        assert voice_paths.recovery_reserved("studio") and voice_paths.recovery_reserved("sender")
-
-    def test_dropped_when_the_sender_is_down(self, turn):
-        turn.fail["octamaid"] = _BAD_VOICE
-        turn.reply["aruka"] = TimeoutError()
-        turn.run("octamaid")
-        assert voice_paths.is_down("sender")
-        _reserve_recovery()
-        done = turn.run()
-        assert turn.voices() == ["mimi", "mimi"] and done["character"] == "mimi"
-        assert turn.kinds == [("mimi", "main")]  # 送り出しが不調と分かっているので、試さない
-        ledger = _ledger("studio")
-        assert (ledger["reserved"], ledger["claimed"], ledger["played"]) == (False, False, False)
-
-    def test_dropped_when_the_line_cannot_be_voiced(self, turn):
-        _reserve_recovery()
-        turn.fail["octamaid"] = _BAD_VOICE
-        assert turn.run()["character"] == "mimi"
-        ledger = _ledger("studio")
-        assert (ledger["reserved"], ledger["claimed"], ledger["played"]) == (False, False, False)
-
-
 class TestPlayReservedRecovery:
     """予約を取ってから始末するまで（voice_notices.play_reserved_recovery）。"""
+
+    @pytest.mark.parametrize("down", [True, False], ids=["送り出しも不調", "その場で作れない"])
+    def test_dropped_when_octamaid_cannot_be_heard(self, turn, tmp_path, down):
+        turn.fail["octamaid"] = _BAD_VOICE
+        turn.reply["aruka"] = TimeoutError()
+        if down:
+            turn.run("octamaid")
+        assert voice_paths.is_down("sender") is down
+        turn.kinds.clear()
+        _reserve_recovery()
+        assert not voice_notices.play_reserved_recovery("studio", voice_notices.VoiceOutlet(str(tmp_path))).spoken
+        assert turn.kinds == ([] if down else [("octamaid", "recovery")])  # 不調と分かっていれば、試さない
+        ledger = _ledger("studio")
+        assert (ledger["reserved"], ledger["claimed"], ledger["played"]) == (False, False, False)
 
     def test_carried_over_when_cancelled(self, turn, tmp_path):
         _reserve_recovery()

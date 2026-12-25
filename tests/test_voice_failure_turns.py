@@ -576,3 +576,181 @@ class TestNothingToSay:
         if broken:
             _broken_before("mimi", told=True)
         assert show.run("mimi") == ([] if broken else ["degraded"])
+
+
+# ─── 「戻りました」 ───────────────────────────────────────────────
+
+
+_STUDIO_BACK = ["octamaid:スタジオのマイクが戻りました。"]
+_SENDER_BACK = ["octamaid:送り出しが戻りました。", "octamaid:オクタメイドの声は、地上に届いています。"]
+_INTRO = ["mimi:聞かせて。"]
+
+
+def _back(slug: str) -> None:
+    """その人の声の道の不調を知らせた後に、直った形にする（「戻りました」の予約が立つ）。"""
+    _broken_before(slug, told=True)
+    _heals(slug)
+    assert voice_paths.recovery_reserved(voice_paths.path_of(get_character(slug).tts_provider))
+
+
+class TestRecovered:
+    @pytest.mark.parametrize("slugs, expected", [
+        (["mimi"], [*_STUDIO_BACK]),
+        (["octamaid"], [*_SENDER_BACK]),
+        (["mimi", "octamaid"], [*_SENDER_BACK, *_STUDIO_BACK]),
+    ])
+    def test_after_the_answer_and_only_once(self, show, slugs, expected):
+        for slug in slugs:
+            _back(slug)
+        assert show.run("mimi", "mimi") == [*_ANSWER, *expected, *_ANSWER]
+
+    def test_a_turn_of_octamaid(self, show):
+        """送り出しはターンの初め。スタジオのマイクは、スタジオの人の声が届いていないので、次へ残る。"""
+        _back("octamaid"), _back("mimi")
+        show.think = lambda: "SAY: まとめます。"
+        assert show.run("octamaid") == [*_SENDER_BACK, "octamaid:まとめます。"]
+        assert voice_paths.recovery_reserved("studio")
+
+    def test_a_turn_of_octamaid_that_asked_someone(self, show):
+        """スタジオの人が答えたので、オクタメイドの締めの声のあとに言う。"""
+        _back("mimi")
+        show.think = lambda: show.ask("mimi") and "SAY: まとめます。"
+        heard = show.run("octamaid")
+        assert heard[-3:] == ["mimi:棚からですね。", "octamaid:まとめます。", *_STUDIO_BACK]
+
+    def test_the_studio_is_said_after_the_whole_collaboration(self, show):
+        """導入セリフと相手の答えの間にも、相手の答えと締めの声の間にも割り込まない。"""
+        _back("mimi")
+        show.think = lambda: show.ask("chisame") and "まとめますわ。"
+        assert show.run("mimi") == [*_INTRO, "bridge", "chisame:棚からですね。", *_ANSWER, *_STUDIO_BACK]
+
+    def test_just_before_octamaid_answers(self, show):
+        """相手のつなぎの代わり。2 回目の協働では、いつものつなぎに戻る。"""
+        _back("octamaid")
+        show.think = lambda: (show.ask("octamaid"), show.ask("octamaid")) and "まとめますわ。"
+        assert show.run("mimi") == [
+            *_INTRO, *_SENDER_BACK, "octamaid:棚から始めます。", *_INTRO, "bridge", "octamaid:棚から始めます。", *_ANSWER,
+        ]
+
+    def test_octamaid_did_not_answer(self, show, monkeypatch):
+        """オクタメイドに聞いたのに答えが無いときは、ふつうのターンと同じで、最後に言う。"""
+        def broken(**kwargs):
+            raise RuntimeError("壊れた")
+
+        monkeypatch.setattr(collab, "_run_collaboration_agent", broken)
+        _back("octamaid")
+        show.think = lambda: show.ask("octamaid") and "まとめますわ。"
+        assert show.run("mimi") == [*_INTRO, *_ANSWER, *_SENDER_BACK]
+
+    def test_broken_again_while_the_introduction_is_played(self, show):
+        """作り終わった「戻りました」も、言う前にもう一度見る。答えの声でまた直ったので、締めの声のあとに言う。"""
+        _back("octamaid")
+        made = threading.Event()
+        show.at_synth["octamaid"] = made.set
+
+        def introduce():
+            assert made.wait(timeout=5)
+            _breaks("octamaid")
+
+        show.at_play[_INTRO[0]] = introduce
+        show.think = lambda: show.ask("octamaid") and "まとめますわ。"
+        heard = [voice for voice in show.run("mimi") if voice != "bridge"]  # つなぎは、鳴る時に直っていれば鳴る
+        assert heard == [*_INTRO, "octamaid:棚から始めます。", *_ANSWER, *_SENDER_BACK]
+
+    @pytest.mark.parametrize("slug, line", [("mimi", _STUDIO_BACK), ("octamaid", _SENDER_BACK)])
+    def test_broken_again_while_the_answer_is_played(self, show, slug, line):
+        """長い答えの間に、また壊れた。直っていないのに「戻りました」と言わない。"""
+        _back(slug)
+        show.at_play[_ANSWER[0]] = lambda: time.sleep(0.2) or _breaks(slug)
+        assert show.run("mimi") == _ANSWER
+
+    @pytest.mark.parametrize("slug", ["mimi", "octamaid"])
+    def test_broken_again_while_the_line_is_being_made(self, show, slug):
+        """「戻りました」を作っている間に、また壊れた。"""
+        _back(slug)
+        show.at_synth["octamaid"] = lambda: _breaks(slug)
+        assert show.run("mimi") == _ANSWER
+
+    def test_the_second_line_is_decided_after_the_first(self, show):
+        """両方の予約。送り出しの声が鳴っている間に、スタジオのマイクがまた壊れた。"""
+        _back("mimi"), _back("octamaid")
+        show.at_play[_SENDER_BACK[-1]] = lambda: time.sleep(0.2) or _breaks("mimi")
+        assert show.run("mimi") == [*_ANSWER, *_SENDER_BACK]
+
+    def test_left_to_the_next_turn_after_an_exception(self, show, monkeypatch):
+        _back("mimi"), _back("octamaid")
+        real, first = run_loop.run_pipeline, iter([True])
+
+        def once_broken(*args, **kwargs):
+            if next(first, False):
+                kwargs["on_tts_chunk_ready"]("mimi:途中まで。", "途中まで。", True, "mimi")
+                raise RuntimeError("壊れた")
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(run_loop, "run_pipeline", once_broken)
+        heard = show.run("mimi", "mimi")
+        assert heard[0] == "mimi:途中まで。"
+        assert heard[-4:] == [*_ANSWER, *_SENDER_BACK, *_STUDIO_BACK]
+        assert not {*_SENDER_BACK, *_STUDIO_BACK} & {*heard[:-4]}
+
+    def test_a_voice_without_chunks_leaves_it(self, show):
+        """本編は終わりの印の後に鳴る。その前には言わず、次のターンへ残す。"""
+        _back("mimi")
+        show.silent = {"mimi"}
+        assert show.run("mimi") == _ANSWER
+        assert voice_paths.recovery_reserved("studio")
+
+    def test_not_when_only_a_ready_made_voice_was_heard(self, show):
+        """定型句は作り置きなので、スタジオの声が届いた証しにならない。"""
+        _back("mimi")
+        show.think = lambda: ""
+        assert show.run("mimi") == ["degraded"]
+        assert voice_paths.recovery_reserved("studio")
+
+    def test_when_only_the_notice_was_heard(self, show):
+        """本人の声が無くても、答えを待つ間の知らせが鳴ったターンなら、そのあとに言う。"""
+        _back("octamaid")
+        show.think = lambda: (_breaks("mimi"), _until(lambda: _DOWN[-1] in show.heard)) and ""
+        assert show.run("mimi") == [*_DOWN, *_SENDER_BACK]
+
+    def test_the_usual_filler_when_it_could_not_be_said(self, show, monkeypatch):
+        monkeypatch.setattr(voice_notices, "say_recovery", lambda path, outlet: voice_notices.NoticeResult("octamaid", reason="cancelled"))
+        _back("octamaid")
+        show.think = lambda: show.ask("octamaid") and "まとめますわ。"
+        assert show.run("mimi") == [*_INTRO, "bridge", "octamaid:棚から始めます。", *_ANSWER]
+
+    def test_the_queue_was_thrown_away_while_waiting(self, show, monkeypatch):
+        """挙手の片づけが、「ここまで鳴り終わった」の目印まで捨てると、ターンが終わらなくなる。"""
+        queues, real = [], run_loop._run_playback_worker
+        monkeypatch.setattr(run_loop, "_run_playback_worker", lambda q, **kwargs: queues.append(q) or real(q, **kwargs))
+
+        def drained():
+            queues[0].put({"_drain": True})
+            _until(lambda: any("_reached" in task for task in list(queues[0].queue)))
+
+        show.at_play[_ANSWER[0]] = drained
+        assert show.run("mimi") == _ANSWER
+
+    def test_the_card_of_octamaid(self, show):
+        _back("mimi")
+        show.run("mimi")
+        assert [status for slug, status in show.cards if slug == "octamaid"] == ["talking", "ready"]
+
+    def test_too_late_is_carried_over(self, show, monkeypatch):
+        monkeypatch.setattr(run_loop, "_RECOVERY_WAIT_SEC", 0.1)
+        _back("octamaid")
+        ready = threading.Event()
+        show.at_synth["octamaid"] = lambda: ready.wait(timeout=5)
+        assert show.run("mimi") == _ANSWER
+        ready.set()
+        _until(lambda: voice_paths.recovery_reserved("sender"))
+        assert show.run("mimi") == [*_ANSWER, *_SENDER_BACK]
+
+    def test_nobody_waits_in_a_queue_that_is_closed(self, show):
+        """ターンが終わった後に、時間切れの道具のスレッドが「戻りました」を言おうとした。待ち続けず、予約も使わない。"""
+        kept = []
+        show.think = lambda: kept.append(voice_notices.wait_until_played.get()) or "まとめますわ。"
+        show.run("mimi")
+        started = time.monotonic()
+        assert kept[0]() is False
+        assert time.monotonic() - started < 1

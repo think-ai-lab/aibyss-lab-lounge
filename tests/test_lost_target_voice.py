@@ -28,7 +28,7 @@ _COMMON = {"stream_id": _IDS[0], "session_id": _SESSION, "trace_id": _IDS[2]}
 _REMARK = "棚から始めます。灯りも足します。"  # 協働の相手の答え（2 文 = 2 チャンク）
 _INTRO, _FINAL = "聞かせてくださいな。", "まとめますわ。"
 _ARUKA_SAYS = "オクタメイドの声が届いていません。ミミ様、お願いします。"
-_RECOVERED = "スタジオのマイクが戻りました。"
+_SENDER_RECOVERED = [("octamaid", "送り出しが戻りました。"), ("octamaid", "オクタメイドの声は、地上に届いています。")]
 _NOT_HEARD, _CUT_OFF = "届いていません", "途中で切れました"
 
 _NO_SERVER = ConnectionError("つながらない")  # 1 回で道の不調になる
@@ -534,70 +534,33 @@ class TestTellInBackground:
 # ─── 復旧の声 ─────────────────────────────────────────────────────
 
 
-class TestStudioRecovery:
+class TestRecovery:
     @pytest.fixture
     def recovered(self, talk):
-        """スタジオのマイクの不調を知らせた後に、直った形（次に作れた声の後で「戻りました」が鳴る）。"""
-        talk.reply["octamaid"] = "SAY: ミミ様の声が届いていません。\nLOG: 状態=不明"
-        talk.fail["mimi"] = _NO_SERVER
-        talk.turn("mimi")
-        talk.finish()
-        assert voice_paths.is_told("studio")
+        """オクタメイドの送り出しの不調を知らせた後に、直った形。"""
+        talk.fail["octamaid"] = _NO_SERVER
+        talk.once("mimi", "octamaid")
+        assert voice_paths.is_told("sender")
         talk.fail.clear()
+        tts.synthesize("声。", provider="voicevox", voice="x", speaker="octamaid", kind="probe", on_chunk_ready=lambda *a: None)
+        assert voice_paths.recovery_reserved("sender")
         return talk
 
-    def test_after_the_intro_and_only_once(self, recovered):
-        assert recovered.once("mimi", "chisame") == "usual"
+    def test_just_before_octamaid_answers_and_only_once(self, recovered):
+        assert recovered.once("mimi", "octamaid") == "usual"
         assert recovered.chunks() == [
-            ("mimi", _INTRO), ("octamaid", _RECOVERED), *_sentences("chisame", _REMARK), ("mimi", _FINAL),
+            ("mimi", _INTRO), *_SENDER_RECOVERED, *_sentences("octamaid", _REMARK), ("mimi", _FINAL),
         ]
+        recovered.once("mimi", "octamaid")
+        assert [slug for slug, _ in recovered.chunks()] == ["mimi", "octamaid", "octamaid", "mimi"]
 
-    def test_after_the_answer_when_octamaid_asked(self, recovered):
-        """直ったと分かっていても、送り出しの声 (オクタメイドの導入セリフ) の後では鳴らさず、スタジオの人の声の後に並べる。"""
-        tts.synthesize("声。", provider="irodori_vd", voice="x", speaker="mimi", kind="probe", on_chunk_ready=lambda *a: None)
-        assert voice_paths.recovery_reserved("studio")
-        assert recovered.once("octamaid", "chisame") == "usual"
-        assert recovered.chunks() == [
-            ("octamaid", _INTRO), *_sentences("chisame", _REMARK), ("octamaid", _RECOVERED), ("octamaid", _FINAL),
-        ]
+    def test_left_when_someone_else_answers(self, recovered):
+        recovered.once("mimi", "chisame")
+        assert recovered.chunks() == [("mimi", _INTRO), *_sentences("chisame", _REMARK), ("mimi", _FINAL)]
+        assert voice_paths.recovery_reserved("sender")
 
-    @pytest.mark.parametrize("caller", ["octamaid", "mimi"])
-    def test_octamaids_card_while_the_rest_is_played(self, recovered, monkeypatch, caller):
-        """話し手がオクタメイドなら、復旧の声が鳴り終わってもカードは灰色にならず、締めの声まで TALKING のまま。
-
-        ほかの人が話し手なら、オクタメイドは復旧の声だけの役なので、鳴り終わったら READY に戻る。
-        """
-        import queue
-        from unittest.mock import MagicMock
-
-        from lab_lounge import run_loop
-
-        monkeypatch.setattr(run_loop.time, "sleep", lambda seconds: None)
-        monkeypatch.setattr(run_loop.threading, "Timer", MagicMock())
-        recovered.once(caller, "chisame")
-        q, seen = queue.Queue(), []
-        for task in [*recovered.queue, None]:
-            q.put(task)
-        run_loop._run_playback_worker(
-            q, publish_bubble_fn=MagicMock(), cleanup_audio_fn=MagicMock(), status_manager=recovered.manager,
-            play_audio_fn=lambda url: seen.append(recovered.manager.get_status("octamaid")),
-        )
-        assert _RECOVERED in [text for _, text in recovered.chunks()]
-        # 締めの声が鳴り始めた時
-        assert seen[-1] is (CharacterStatus.TALKING if caller == "octamaid" else CharacterStatus.READY)
-        assert recovered.manager.get_status("octamaid") is CharacterStatus.READY
-
-    def test_a_card_of_octamaid_as_the_caller_is_not_touched(self, recovered):
-        """復旧の声を作る時も、話し手のカードに触らない（考え中や、道具を呼んでいる印のまま）。"""
-        recovered.turn("octamaid")
-        recovered.manager.set_status("octamaid", CharacterStatus.THINKING)
-        recovered.ask("chisame")
-        collab.wait_bg_tts_complete(_SESSION, timeout=5)
-        assert ("octamaid", _RECOVERED) in recovered.chunks()
-        assert recovered.manager.get_status("octamaid") is CharacterStatus.THINKING
-
-    def test_octamaids_card_when_octamaid_is_the_target(self, recovered, monkeypatch):
-        """相手がオクタメイド。導入セリフの後に復旧の声が挟まっても、カードは本人の答えが終わるまで READY にならない。"""
+    def test_the_card_of_octamaid(self, recovered, monkeypatch):
+        """復旧の声では、作る時も鳴り終わった時も、カードに触らない。答えの声で初めて TALKING になる。"""
         import queue
         from unittest.mock import MagicMock
 
@@ -607,11 +570,7 @@ class TestStudioRecovery:
         monkeypatch.setattr(run_loop.threading, "Timer", MagicMock())
         cards = []
         recovered.manager.subscribe(lambda slug, new, old, metadata: cards.append((slug, new)))
-        assert recovered.once("mimi", "octamaid") == "usual"
-        assert recovered.chunks() == [
-            ("mimi", _INTRO), ("octamaid", _RECOVERED), *_sentences("octamaid", _REMARK), ("mimi", _FINAL),
-        ]
-        # 作る時: 復旧の声では TALKING にならず、考え中から、答えの声で初めて TALKING になる
+        recovered.once("mimi", "octamaid")
         assert [new for slug, new in cards if slug == "octamaid"] == [CharacterStatus.THINKING, CharacterStatus.TALKING]
         q, seen = queue.Queue(), []
         for task in [*recovered.queue, None]:
@@ -620,21 +579,33 @@ class TestStudioRecovery:
             q, publish_bubble_fn=MagicMock(), cleanup_audio_fn=MagicMock(), status_manager=recovered.manager,
             play_audio_fn=lambda url: seen.append(recovered.manager.get_status("octamaid")),
         )
-        # 鳴らす時: 復旧の声と答えの 2 文の間は TALKING のまま。話し手の締めの声の時には READY
-        assert seen[1:] == [CharacterStatus.TALKING] * 3 + [CharacterStatus.READY]
+        # 復旧の声と答えの間は TALKING のまま。話し手の締めの声の時には READY
+        assert seen[1:] == [CharacterStatus.TALKING] * (len(seen) - 2) + [CharacterStatus.READY]
 
     def test_carried_over_when_rejected(self, recovered):
         """却下の後は鳴らさず、次のターンへ持ち越す。"""
-        recovered.before["chisame"] = lambda: collab.cancel_bg_tts(_SESSION)
-        recovered.turn("octamaid")
-        recovered.ask("chisame")
+        recovered.before["octamaid"] = lambda: collab.cancel_bg_tts(_SESSION)
+        recovered.turn("mimi")
+        recovered.ask("octamaid")
         collab.wait_bg_tts_complete(_SESSION, timeout=5)
-        assert recovered.chunks() == [("octamaid", _INTRO)]
-        assert voice_paths.recovery_reserved("studio")
+        assert recovered.chunks() == [("mimi", _INTRO)]
+        assert voice_paths.recovery_reserved("sender")
+
+    def test_rejected_while_waiting_for_the_introduction(self, recovered):
+        """「戻りました」を作り終えて、導入セリフが鳴り終わるのを待っている間に、却下された。"""
+        token = voice_notices.wait_until_played.set(lambda: collab.cancel_bg_tts(_SESSION) or True)
+        try:
+            recovered.turn("mimi")
+            recovered.ask("octamaid")
+            collab.wait_bg_tts_complete(_SESSION, timeout=5)
+        finally:
+            voice_notices.wait_until_played.reset(token)
+        assert recovered.chunks() == [("mimi", _INTRO)]
+        assert voice_paths.recovery_reserved("sender")
 
     def test_not_in_the_preflight(self, recovered):
         recovered.turn("mimi", tell_lost_voice=False)
-        recovered.ask("chisame")
+        recovered.ask("octamaid")
         collab.wait_bg_tts_complete(_SESSION, timeout=5)
-        assert ("octamaid", _RECOVERED) not in recovered.chunks()
-        assert voice_paths.recovery_reserved("studio")
+        assert not {*_SENDER_RECOVERED} & {*recovered.chunks()}
+        assert voice_paths.recovery_reserved("sender")

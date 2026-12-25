@@ -566,7 +566,8 @@ def say_recovery(path: str, outlet: VoiceOutlet) -> NoticeResult:
 def play_reserved_recovery(path: str, outlet: VoiceOutlet) -> NoticeResult | None:
     """復旧の声の予約があれば、取って、鳴らして、始末する。無ければ何もしない。
 
-    直った道の声が再生の列に入った直後に呼ぶ（その声の後に並ぶ）。例外は外へ出さない。
+    いつ鳴らすかは、呼ぶ側が決める（ターンの最初と最後は run_loop、オクタメイドが答える直前は ask_character）。
+    例外は外へ出さない。
 
     始末（voice_paths の予約）:
       - 話せた:       鳴らした（1 つの不調で 1 回だけ）
@@ -610,6 +611,11 @@ class WaitingNotice(Protocol):
 
 # このターンの、答えを待つ間の知らせ役。いなければ None。
 waiting_notice: ContextVar[WaitingNotice | None] = ContextVar("waiting_notice", default=None)
+
+
+# 再生の列に入っている声が、全部鳴り終わるまで待つ関数（run_loop が渡す）。返すのは、待てたか（ターンが
+# 終わっていれば False）。渡されていなければ None。
+wait_until_played: ContextVar[Callable[[], bool] | None] = ContextVar("wait_until_played", default=None)
 
 
 def settle_waiting_notice() -> NoticeResult | None:
