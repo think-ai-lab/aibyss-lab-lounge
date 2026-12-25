@@ -2301,6 +2301,53 @@ class TestCollaborationTextsUseCallNames:
         assert "ダイオウイカですね" in text
 
 
+class TestAskLimit:
+    """聞けるのは 1 ターンに 2 回まで。3 回目からは、協働先を呼ばずにすぐ返す。"""
+
+    _COMMON = {"stream_id": "s1", "session_id": "ss-limit", "trace_id": "t1"}
+
+    @pytest.fixture()
+    def ask(self):
+        """協働先の LLM と導入セリフを偽物にして、mimi から聞く関数。ask.calls は (導入セリフ, 協働先の LLM) を呼んだ回数。"""
+        set_ask_character_context(caller_slug="mimi", common=dict(self._COMMON))
+        with patch(_COLLAB, return_value="答え") as agent, \
+                patch("lab_lounge.mcp_servers.ask_character._generate_intro", return_value="導入") as intro:
+            def run(target="chisame"):
+                return _ask_character_impl(target, "質問です")
+
+            run.calls = lambda: (intro.call_count, agent.call_count)
+            yield run
+
+    def test_third_ask_returns_at_once(self, ask, caplog):
+        assert "答え" in ask() and "答え" in ask("sakura")
+        with patch("lab_lounge.mcp_servers.ask_character.wait_bg_tts_complete") as wait, \
+                caplog.at_level(logging.WARNING, logger="lab_lounge.mcp_servers.ask_character"):
+            for _ in range(3):
+                assert ask("octamaid") == "もう聞けません。ここまでの答えでまとめてください"
+        assert ask.calls() == (2, 2)
+        wait.assert_not_called()  # 前の協働先の合成も待たない
+        assert len([r for r in caplog.records if "1 ターンに 2 回まで" in r.getMessage()]) == 3
+
+    def test_next_turn_starts_over(self, ask):
+        for _ in range(3):
+            ask()
+        set_ask_character_context(caller_slug="mimi", common=dict(self._COMMON))
+        assert "答え" in ask()
+
+    def test_refused_targets_are_not_counted(self, ask):
+        """自分自身、知らない相手、声の無い相手を指定した呼び出しは、回数に入れない。"""
+        for target in ("mimi", "nosuch", "ruka"):
+            assert ask(target).startswith("エラー")
+        assert "答え" in ask() and "答え" in ask()
+
+    def test_same_number_as_the_tool_description(self):
+        """道具の説明に書いた回数と、止める回数がずれない。"""
+        from lab_lounge.graph import _ask_character_description
+        from lab_lounge.mcp_servers.ask_character import _MAX_ASKS_PER_TURN
+
+        assert f"1 応答で最大 {_MAX_ASKS_PER_TURN} 回まで" in _ask_character_description("mimi")
+
+
 class TestMCPServer:
     """MCP サーバーインスタンスの生成を検証する。"""
 

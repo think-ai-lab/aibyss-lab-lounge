@@ -136,6 +136,12 @@ _COLLAB_JOIN_TIMEOUT_SEC = 120.0
 # テストでは短くする。
 _TARGET_FIRST_CHUNK_WAIT_SEC = 30.0
 
+# 1 ターンに協働先へ聞ける回数。道具の説明と Skills に書いてある「1 応答で最大 2 回まで」と同じ数。
+# WHY 道具の側でも止める: 指示文だけでは守られないことがある。軽いモデルが 11 回呼び続けて、答えを出せずに
+#      終わったことがあった。
+_MAX_ASKS_PER_TURN = 2
+_ASK_LIMIT_REPLY = "もう聞けません。ここまでの答えでまとめてください"
+
 
 def _collab_response_problem(response_text: str | None) -> str | None:
     """協働先の応答が、声にできない理由を返す。声にできるなら None を返す。
@@ -428,6 +434,9 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
 
     応答は得られたのに、協働先の声が最初から作れなかったときは、決まった役が知らせ、caller には代わりに伝える
     ための文を返す (_reply_for_unheard_target)。
+
+    聞けるのは 1 ターンに _MAX_ASKS_PER_TURN 回まで。それを越えた呼び出しは、協働先を呼ばずにすぐ返す
+    (自分自身や知らない相手を指定した呼び出しは数えない)。
     """
     # 遅延 import で循環参照を回避
     from ..characters import get_call_name, get_character, load_system_prompt
@@ -479,6 +488,14 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
     # LangGraph の ToolNode 子 context で値が伝搬しないため)。
     common_dict = _common_var.get() or {}
     session_id = common_dict.get("session_id", "")
+    # WHY 待ちより先に数える: もう聞けないと分かっている呼び出しで、前の協働先の合成を待たせないため。
+    ask_index, previous_target_slug = _next_ask_state(session_id)
+    if ask_index > _MAX_ASKS_PER_TURN:
+        logger.warning(
+            "ask_character は 1 ターンに %d 回までです。協働先を呼ばずに返します [caller=%s target=%s %d 回目]",
+            _MAX_ASKS_PER_TURN, caller_slug, character_slug, ask_index,
+        )
+        return _ASK_LIMIT_REPLY
 
     # 直前の ask_character の協働応答 TTS バックグラウンド合成完了を待つ。
     # これがないと、2 回目の ask_character が始まる際 (caller LLM が次の判断を
@@ -498,8 +515,6 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
     # ここでメインスレッドの dict から取得して closure 経由で渡す。
     with _ask_state_lock:
         cancel_flag = _bg_cancel_flags.get(session_id)
-
-    ask_index, previous_target_slug = _next_ask_state(session_id)
 
     logger.info(
         "ask_character 実行: caller=%s target=%s ask_index=%d previous=%s question=%r",
