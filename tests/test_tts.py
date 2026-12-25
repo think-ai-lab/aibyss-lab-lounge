@@ -388,6 +388,9 @@ class TestParseVoicepeakJson:
         '{"response": "LOG: 状態=進行\nSAY: 棚から始めます。", "pose": "neutral',  # 途中で切れ、改行がそのまま入った JSON
         '```json\n{"response": "\nSAY: 棚から始めます。\nLOG: 状態=進',
         "エラー: 失敗しました\nSAY: 棚から始めます。",
+        # 頭に空白や改行があっても同じ
+        ' \n{"response": "LOG: 状態=進行\nSAY: 棚から始めます。", "pose": "neutral',
+        "\n エラー: 失敗しました\nSAY: 棚から始めます。",
         '{"emotion": {"happy": 50}, "speed": 100}',  # response が無い
     ])
     def test_what_cannot_be_voiced_is_still_recognized(self, text):

@@ -683,7 +683,7 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
                 )
                 if voice_paths.path_of(caller_char.tts_provider) is None:
                     degradation.record_ok("tts_error")
-                _play_studio_recovery(caller_char.tts_provider, outlet, speaker_slug)
+                _play_studio_recovery(caller_char.tts_provider, outlet, speaker_slug, target_char.slug)
 
                 # 順序保証 (= 「導入セリフ → 本応答」の合成完了順) は VOICEPEAK FIFO
                 # worker (= tts.py:_voicepeak_worker_fn) の直列合成 + playback queue の
@@ -976,7 +976,7 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
                 if voice_paths.path_of(target_char.tts_provider) is None:
                     degradation.record_ok("tts_error")
                 # 協働先のチャンクは、もう全部列に入っている。その後に並ぶ (caller の最後の声は、この後の完了の印を待つ)。
-                _play_studio_recovery(target_char.tts_provider, outlet, speaker_slug)
+                _play_studio_recovery(target_char.tts_provider, outlet, speaker_slug, target_char.slug)
             except Exception as exc:
                 synthesize_failed = True
                 synth_error[0] = exc
@@ -1206,7 +1206,7 @@ def _format_collab_voice_failed_for_caller(
 
 
 def _play_studio_recovery(
-    tts_provider: str, outlet: voice_notices.VoiceOutlet | None, caller_slug: str | None,
+    tts_provider: str, outlet: voice_notices.VoiceOutlet | None, caller_slug: str | None, target_slug: str,
 ) -> None:
     """スタジオの人の声が作れた直後に呼ぶ。「マイクが戻りました」の予約があれば、その声の後に鳴らす。
 
@@ -1214,13 +1214,14 @@ def _play_studio_recovery(
         tts_provider: いま作れた声の TTS エンジン (スタジオの声でなければ何もしない)
         outlet:       声の出し先。None なら作らない (点検)
         caller_slug:  このターンの話し手 (協働を頼んだキャラ)
+        target_slug:  協働の相手
 
-    WHY 話し手がオクタメイドなら is_last の印を外す: 復旧の声もオクタメイドが話す。印を付けると、鳴り終わった時に
-         再生の側がカードを READY にし、続く本人の締めの声の間、ずっと灰色になる。
+    WHY 話し手か相手がオクタメイドなら、カードに触らず is_last の印も外す: 復旧の声もオクタメイドが話す。印を付けると、
+         鳴り終わった時に再生の側がカードを READY にし、続く本人の声 (締めの声か、相手としての答え) の間に灰色になる。
     """
     if outlet is None or voice_paths.path_of(tts_provider) != voice_paths.STUDIO:
         return
-    if caller_slug == voice_notices.OCTAMAID:
+    if voice_notices.OCTAMAID in (caller_slug, target_slug):
         put = outlet.on_tts_chunk
         outlet = dataclasses.replace(
             outlet, status_manager=None,

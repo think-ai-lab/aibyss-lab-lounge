@@ -67,6 +67,7 @@ def loop(monkeypatch, tmp_path):
     loop.run(*slugs)     呼びかけて、その数だけターンを回す
     loop.heard           鳴らした (slug, 文) の順。つなぎの言葉は _FILLER（始めた時に 1 回だけ記録する）
     loop.cards           カードの知らせ (slug, 状態) の順
+    loop.places          合成した (slug, 音声の置き場所) の順
     loop.at_synth        声の slug → 合成を始める時に呼ぶ関数
     loop.at_play         声の slug → 鳴らす時に呼ぶ関数
     loop.at_think        LLM を呼ぶ時に呼ぶ関数
@@ -78,10 +79,11 @@ def loop(monkeypatch, tmp_path):
     monkeypatch.setenv("L2_USE_REAL_TTS", "true")
     monkeypatch.setenv("L2_TTS_OUTPUT_DIR", str(tmp_path))
     state = SimpleNamespace(
-        heard=[], cards=[], poses=[], at_synth={}, at_play={}, at_think=lambda: None, fail={}, silent_provider=set(), wakes=[],
+        heard=[], cards=[], poses=[], at_synth={}, at_play={}, at_think=lambda: None, fail={}, silent_provider=set(), wakes=[], places=[],
     )
 
     def provider(text, *, voice, output_dir, speaker="", on_chunk_ready=None, **kwargs):
+        state.places.append((speaker, output_dir))
         state.at_synth.get(speaker, lambda: None)()
         if speaker in state.fail:
             raise type(state.fail[speaker])(*state.fail[speaker].args)
@@ -169,6 +171,28 @@ class TestThroughTheLoop:
         loop.at_think = lambda: _until(lambda: _FILLER in loop.heard)
         assert loop.run("mimi") == [*_RECOVERY, _FILLER, ("mimi", _ANSWER)]
         assert loop.run("mimi") == [_FILLER, ("mimi", _ANSWER)]
+
+    def test_made_in_the_same_place_as_the_answer(self, loop, tmp_path):
+        _break_and_fix("sender", "octamaid")
+        loop.places.clear()
+        loop.run("mimi")
+        assert sorted(loop.places) == [("mimi", str(tmp_path)), ("octamaid", str(tmp_path))]
+
+    def test_too_late_in_a_turn_of_octamaid(self, loop, monkeypatch):
+        """オクタメイドを呼んだターンで間に合わなくても、失敗には数えず、次のターンの最初に鳴る。"""
+        from lab_lounge import degradation
+
+        monkeypatch.setattr(run_loop, "_SENDER_RECOVERY_WAIT_SEC", 0.2)
+        _break_and_fix("sender", "octamaid")
+        ready, first = threading.Event(), iter([True])
+        # 止めるのは最初の 1 回（復旧の声）だけ。本編も同じ人の声なので
+        loop.at_synth["octamaid"] = lambda: next(first, False) and _wait(ready)
+        loop.at_think = lambda: _until(lambda: _FILLER in loop.heard)
+        assert loop.run("octamaid") == [_FILLER, ("octamaid", _ANSWER)]
+        ready.set()
+        _until(lambda: voice_paths.recovery_reserved("sender"))
+        assert degradation.snapshot() == {}
+        assert loop.run("octamaid") == [*_RECOVERY, _FILLER, ("octamaid", _ANSWER)]
 
     def test_nothing_to_say_when_the_trouble_was_never_told(self, loop):
         _break_and_fix("sender", "octamaid", told=False)
@@ -352,6 +376,27 @@ class TestSenderRecovery:
         _wait(done)
         assert chunks.empty()
         assert manager.get_status("octamaid") is CharacterStatus.READY
+
+    def test_a_dropped_chunk_in_a_turn_of_octamaid(self, monkeypatch):
+        """話し手がオクタメイドなら、カードの管理役は無い。捨てる時も例外にしない（例外は、声の失敗に数えられる）。"""
+        monkeypatch.setattr(run_loop, "_SENDER_RECOVERY_WAIT_SEC", 0.1)
+        late, results = threading.Event(), []
+
+        def speak(outlet):
+            _wait(late)
+            try:
+                outlet.on_tts_chunk("a", "戻りました。", True, "octamaid")
+                results.append(None)
+            except Exception as exc:  # noqa: BLE001 - 何が出ても、下の assert で見せる
+                results.append(exc)
+
+        recovery, chunks, manager = self._start(monkeypatch, speak, speaker_hint="octamaid")
+        manager.set_status("octamaid", CharacterStatus.THINKING)
+        assert recovery.wait_queued() is False
+        late.set()
+        _until(lambda: results)
+        assert results == [None] and chunks.empty()
+        assert manager.get_status("octamaid") is CharacterStatus.THINKING
 
     def test_the_maker_gives_up_by_itself(self, monkeypatch):
         """だれも待っていなくても (LLM が長く考えていて、フィラーも無い)、間に合わなければ鳴らさない。"""

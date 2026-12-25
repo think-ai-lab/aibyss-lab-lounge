@@ -594,6 +594,33 @@ class TestStudioRecovery:
         assert ("octamaid", _RECOVERED) in recovered.chunks()
         assert recovered.manager.get_status("octamaid") is CharacterStatus.THINKING
 
+    def test_octamaids_card_when_octamaid_is_the_target(self, recovered, monkeypatch):
+        """相手がオクタメイド。導入セリフの後に復旧の声が挟まっても、カードは本人の答えが終わるまで READY にならない。"""
+        import queue
+        from unittest.mock import MagicMock
+
+        from lab_lounge import run_loop
+
+        monkeypatch.setattr(run_loop.time, "sleep", lambda seconds: None)
+        monkeypatch.setattr(run_loop.threading, "Timer", MagicMock())
+        cards = []
+        recovered.manager.subscribe(lambda slug, new, old, metadata: cards.append((slug, new)))
+        assert recovered.once("mimi", "octamaid") == "usual"
+        assert recovered.chunks() == [
+            ("mimi", _INTRO), ("octamaid", _RECOVERED), *_sentences("octamaid", _REMARK), ("mimi", _FINAL),
+        ]
+        # 作る時: 復旧の声では TALKING にならず、考え中から、答えの声で初めて TALKING になる
+        assert [new for slug, new in cards if slug == "octamaid"] == [CharacterStatus.THINKING, CharacterStatus.TALKING]
+        q, seen = queue.Queue(), []
+        for task in [*recovered.queue, None]:
+            q.put(task)
+        run_loop._run_playback_worker(
+            q, publish_bubble_fn=MagicMock(), cleanup_audio_fn=MagicMock(), status_manager=recovered.manager,
+            play_audio_fn=lambda url: seen.append(recovered.manager.get_status("octamaid")),
+        )
+        # 鳴らす時: 復旧の声と答えの 2 文の間は TALKING のまま。話し手の締めの声の時には READY
+        assert seen[1:] == [CharacterStatus.TALKING] * 3 + [CharacterStatus.READY]
+
     def test_carried_over_when_rejected(self, recovered):
         """却下の後は鳴らさず、次のターンへ持ち越す。"""
         recovered.before["chisame"] = lambda: collab.cancel_bg_tts(_SESSION)
