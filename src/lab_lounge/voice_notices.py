@@ -10,9 +10,10 @@ voice_notices.py — 声が地上に届かないときの、声の知らせ
   - 知らせに使う文を持つ（LLM への指示、話し手へ返す文、決まった言い方）
   - 文に、読む人から見た呼び方を入れる（characters.get_call_name の表）
   - 知らせを LLM で作り、配信に乗せてよいかを確かめ、声にして再生の列へ流す
+  - 復旧の声の予約があれば、取って、鳴らして、始末する（play_reserved_recovery。鳴らす時は、呼ぶ側が決める）
 しないこと:
   - いつ、だれが知らせるかを決めること（voice_paths の判定を読んで、呼ぶ側が決める）
-  - 「知らせた」と帳簿に付けること、復旧の声の予約を取ること（voice_paths.mark_told や claim_recovery は、呼ぶ側）
+  - 「知らせた」と帳簿に付けること（voice_paths.mark_told は、呼ぶ側）
   - 背景のスレッドを立てること（呼ばれたスレッドの中で、順に作って流す）
 
 使い方::
@@ -454,7 +455,7 @@ def say_target_missed(target: str, relayer: str, outlet: VoiceOutlet) -> NoticeR
 def say_recovery(path: str, outlet: VoiceOutlet) -> NoticeResult:
     """声の道が直ったことを、オクタメイドが決まった言い方で知らせる。
 
-    予約を取る（voice_paths.claim_recovery）のと、鳴らした後の始末（mark_recovery_played など）は、呼ぶ側がする。
+    予約は見ない。予約を取って始末までするのは play_reserved_recovery。
 
     Args:
         path:   直った道（voice_paths.STUDIO か SENDER）
@@ -465,6 +466,41 @@ def say_recovery(path: str, outlet: VoiceOutlet) -> NoticeResult:
     """
     line = {voice_paths.STUDIO: LINE_STUDIO_RECOVERED, voice_paths.SENDER: LINE_SENDER_RECOVERED}[path]
     return _say(line, {}, outlet, kind="recovery")
+
+
+def play_reserved_recovery(path: str, outlet: VoiceOutlet) -> NoticeResult | None:
+    """復旧の声の予約があれば、取って、鳴らして、始末する。無ければ何もしない。
+
+    直った道の声が再生の列に入った直後に呼ぶ（その声の後に並ぶ）。例外は外へ出さない。
+
+    始末（voice_paths の予約）:
+      - 話せた:       鳴らした（1 つの不調で 1 回だけ）
+      - 取り消された: 次のターンへ持ち越す
+      - それ以外:     捨てる（送り出しが使えないなど。次に回復した時に予約し直される）
+
+    Args:
+        path:   直った道（voice_paths.STUDIO か SENDER）
+        outlet: 声の出し先
+
+    Returns:
+        鳴らそうとした結果。予約が無かったか、思わぬ例外なら None
+    """
+    if not voice_paths.claim_recovery(path):
+        return None
+    settle = voice_paths.drop_recovery
+    try:
+        result = say_recovery(path, outlet)
+        if result.spoken:
+            settle = voice_paths.mark_recovery_played
+        elif result.reason == "cancelled":
+            settle = voice_paths.release_recovery
+        return result
+    except Exception as exc:  # noqa: BLE001 - 復旧の声が鳴らないだけで、届いた話のターンを落とさない
+        logger.warning("VOICE NOTICE speaker=%s recovery_exception=%s", OCTAMAID, type(exc).__name__)
+        return None
+    finally:
+        # 取った予約を、どの道でも必ず始末する。残すと、次の予約が立たなくなる。
+        settle(path)
 
 
 # ─── 作る、確かめる ───────────────────────────────────────────────

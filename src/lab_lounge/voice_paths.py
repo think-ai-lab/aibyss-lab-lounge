@@ -370,7 +370,7 @@ def mark_told(unit: str, *, scene: str = "-") -> bool:
 
     Args:
         unit:  VoiceFailure.unit（"studio"、"sender"、"voice:<slug>"）
-        scene: ログに残す場面の名前（例 "B1"）
+        scene: ログに残す場面の名前。知らせに使った関数の名前を入れる（例 "tell_studio_down"）
 
     Returns:
         今回はじめて「知らせた」になったら True。もう知らせてあったら False

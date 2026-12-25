@@ -39,6 +39,8 @@ run_loop.py — ウェイクワード → 録音 → STT → Pipeline → TTS �
     - STT 失敗 → 警告ログ → 次のループへ
     - LLM / TTS 失敗 → キャラの定型句 (data/filler_phrases の [degraded]) で会話を続ける。
       ターンが例外で終わっても (Pipeline 失敗)、定型句を鳴らしてから次のループへ
+    - 話し手の声だけが届かない (irodori と VOICEVOX の失敗) → 定型句は鳴らさず、決まった役が声で知らせる。
+      届かなかった文は、話し手のカードに、次に考え始めるまで残す (graph._tts_node、voice_notices.py)
     - 劣化 (失敗の連続) は system.degraded として V2 の /status の赤い帯に出す (degradation.py)
     - 声の道 (スタジオのマイクと、オクタメイドの送り出し) は、本物の TTS のときだけ別のスレッドで見守る
       (voice_paths.py)。応答が無ければ帯を出し、直ったかは短い試し合成で確かめる

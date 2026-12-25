@@ -938,10 +938,11 @@ class TestDegradedTurn:
         assert update["tts_meta"]["audio_url"] == url
 
     def test_synthesis_failure_plays_the_cached_line(self, tmp_path, cache_dir, published, caplog):
-        """本文の合成が失敗したら、定型句の WAV を合成せずに鳴らす (ターンを落とさない)。
+        """声の道の判定が無い失敗なら、定型句の WAV を合成せずに鳴らす (ターンを落とさない)。
 
-        mimi は見張る声 (irodori) なので、tts_error には数えない。声の道の帯 (voice_studio_*) は合成の入口が出すので、
-        入口を差し替えたここでは出ない (test_voice_paths_wiring.py が見る)。
+        判定は合成の入口 (tts.synthesize) が例外に載せる。ここでは入口そのものを差し替えるので、判定が無い形になる。
+        判定がある失敗 (irodori と VOICEVOX) は、定型句を鳴らさずに知らせる (test_lost_voice.py が見る)。
+        mimi は見張る声なので、tts_error には数えない。
         """
         from lab_lounge import degradation
 

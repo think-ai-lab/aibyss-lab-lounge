@@ -1830,11 +1830,12 @@ class TestStaticFindings:
         preflight._check_stream(report, "dev")
         assert _status(report, "stream").status == "WARN"
 
-    def test_misspelled_flag_warns(self, isolated):
-        os.environ["L2_USE_REAL_LLM"] = "ture"
+    @pytest.mark.parametrize("name", ["L2_USE_REAL_LLM", "L2_VOICE_STUDIO_REPEAT_NOTICE"])
+    def test_misspelled_flag_warns(self, isolated, name):
+        os.environ[name] = "ture"
         report = preflight.Report()
         preflight._check_flags(report)
-        assert _status(report, "flag/L2_USE_REAL_LLM").status == "WARN"
+        assert _status(report, f"flag/{name}").status == "WARN"
 
     def test_c2_retriever_value_graph_does_not_accept_warns(self, isolated):
         os.environ["L2_USE_C2_RETRIEVER"] = "1"
