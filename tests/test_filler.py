@@ -3,6 +3,7 @@ test_filler.py — フィラー音声のテスト
 """
 
 import logging
+import re
 import sys
 import threading
 from pathlib import Path
@@ -884,6 +885,33 @@ class TestBuildFillerPrompt:
         prompt = _build_filler_prompt("mimi")
         assert '"emotion"' not in prompt
         assert "テキストのみ出力" in prompt
+
+    @pytest.mark.parametrize("json_form", [False, True])
+    def test_everyone_knows_how_to_call_the_others(self, monkeypatch, json_form):
+        """話すキャラ全員の指示に、その人の表の呼び方（ほかの話すキャラとルカ）が、決まった形で 1 行入る。
+
+        WHY: 表が無いと、質問の文に出てきた呼び方（ルカの言う「ちさめさん」）を、そのまま使うことがある。
+        """
+        import dataclasses
+
+        from lab_lounge.characters import CHARACTER_REGISTRY, get_all_characters, get_call_name
+        from lab_lounge.filler import _build_filler_prompt
+
+        speakers = [char.slug for char in get_all_characters() if char.speaks]
+        for slug in speakers:
+            if json_form:
+                keyed = dataclasses.replace(CHARACTER_REGISTRY[slug], voicepeak_emotion_keys=("happy",))
+                monkeypatch.setitem(CHARACTER_REGISTRY, slug, keyed)
+            lines = _build_filler_prompt(slug).splitlines()
+            (names,) = [line for line in lines if line.startswith("名前は出さなくてかまいません。")]
+            expected = {get_call_name(slug, other) for other in [*speakers, "ruka"] if other != slug}
+            assert set(re.findall("「(.+?)」", names)) == expected
+            # 出力の形の指示は、いちばん最後のまま
+            assert lines[-1] == ("JSON のみ出力。" if json_form else "30文字以内。テキストのみ出力。JSON不要。")
+
+    def test_an_unknown_slug_gets_the_default(self):
+        from lab_lounge.filler import _FILLER_DEFAULT_PROMPT, _build_filler_prompt
+        assert _build_filler_prompt("nobody") == _FILLER_DEFAULT_PROMPT
 
 
 # ─── TestHandraiseSection (Phase 0.5-A フェーズ 2) ─────────────────

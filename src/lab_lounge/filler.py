@@ -653,6 +653,9 @@ _FILLER_PROMPTS: dict[str, str] = {
     ),
 }
 
+# 上と下の指示の最後の行。呼び方の行は、この前に入れる。JSON で返すキャラでは、この行を JSON の指示に替える。
+_FILLER_PLAIN_TAIL = "30文字以内。テキストのみ出力。JSON不要。"
+
 _FILLER_DEFAULT_PROMPT = (
     "あなたはAITuberです。今、視聴者の質問について考え中です。\n"
     "考えをまとめている最中の自然な独り言を 1 文だけ生成してください。\n"
@@ -660,8 +663,22 @@ _FILLER_DEFAULT_PROMPT = (
 )
 
 
+def _call_names_line(slug: str) -> str:
+    """独り言に人の名前が出るときの、決まった呼び方の行を作る（話し手から見た、ほかの話すキャラ全員とルカ）。
+
+    WHY: 入れないと、質問の文に出てきた呼び方（ルカの言う「ちさめさん」など）を、そのまま使うことがある。
+    """
+    from .characters import get_all_characters, get_call_name
+
+    others = [char.slug for char in get_all_characters() if (char.speaks or char.slug == "ruka") and char.slug != slug]
+    names = "".join(f"「{get_call_name(slug, other)}」" for other in others)
+    return f"名前は出さなくてかまいません。出すときだけ、質問の中の呼び方ではなく、次の呼び方をそのまま使ってください: {names}"
+
+
 def _build_filler_prompt(slug: str) -> str:
     """キャラクター設定からフィラー用システムプロンプトを構築する。
+
+    どのキャラにも、決まった呼び方の行を入れる（_call_names_line）。登録にない slug は、既定の指示のまま。
 
     voicepeak_emotion_keys が設定されているキャラクターの場合、
     JSON 形式 (response + emotion) の出力を指示するプロンプトを返す。
@@ -675,12 +692,12 @@ def _build_filler_prompt(slug: str) -> str:
         return _FILLER_DEFAULT_PROMPT
 
     base = _FILLER_PROMPTS.get(slug, _FILLER_DEFAULT_PROMPT)
+    base = base.removesuffix(_FILLER_PLAIN_TAIL) + _call_names_line(slug)
 
     if not char.voicepeak_emotion_keys:
-        return base  # emotion 非対応 → プレーンテキストのまま
+        return f"{base}\n{_FILLER_PLAIN_TAIL}"  # emotion 非対応 → プレーンテキストのまま
 
-    # JSON 形式指示に切り替え: 旧指示を除去して JSON フォーマットを追加
-    base = base.replace("30文字以内。テキストのみ出力。JSON不要。", "").rstrip()
+    # emotion 対応 → 最後の行の代わりに、JSON の形の指示を付ける
     emotion_template = ", ".join(f'"{k}": 0' for k in char.voicepeak_emotion_keys)
     return (
         base + "\n"
