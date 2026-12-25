@@ -148,6 +148,7 @@ cp .env.example .env   # 既定値のまま動作する。秘匿値（API キー
 | `L2_VOICE_RELAPSE_WINDOW_SEC` | `180` | 声の道が直ってから、この秒数以内にまた壊れたら「同じ不調の続き」とみなす。`0` で、毎回新しい不調とみなす |
 | `L2_VOICE_NOTICE_TIMEOUT_SEC` | `8` | 声の不調の知らせを LLM で作るときの時間切れ（秒）。再試行はしない |
 | `L2_VOICE_STUDIO_REPEAT_NOTICE` | `false` | `true` で、スタジオのマイクの不調を一度知らせた後も、話し手の声が届かないたびにオクタメイドが一言だけ言う。`false` なら、続きは帯とカードだけで見せる |
+| `L2_PREFLIGHT_SYNTH_TIMEOUT_SEC` | `180` | `preflight --static` が、1 人の声を作るのを待つ上限（秒）。点検の間だけ、irodori と VOICEVOX の時間切れをこの値にする（起動直後の最初の合成は長くかかりうるため） |
 | `L2_IRODORI_VOICES_JSON` / `L2_IRODORI_READINGS_JSON` | `reference_voices/voices.json` / `…/readings.json` | irodori 設定の正典 / 読み辞書（読みが欠損でも動作） |
 | `L2_USE_REAL_STT` | `false` | `true` で real STT を呼ぶ |
 | `L2_STT_PROVIDER` | `faster-whisper` | STT プロバイダ（`openai` / `faster-whisper` / `sherpa-onnx`） |
@@ -338,7 +339,8 @@ uv run --frozen --all-extras --no-sync python -m lab_lounge.run_loop --wake-back
 L2 は配信を止めないために LLM の失敗を握りつぶして別の経路へ落とすので、SDK やモデルが壊れても声は出続け、挙手や協働だけが無音で消える。`preflight` は本番と同じ関数をフォールバックの内側で直接呼び、`None` や例外をそのまま FAIL にする。
 
 ```powershell
-# 課金なし。実効モデル、キーの有無、uv.lock との版の一致、SDK の import、配信文脈の鮮度、OBS などを確かめる
+# 課金なし。実効モデル、キーの有無、uv.lock との版の一致、SDK の import、配信文脈の鮮度、OBS などを確かめる。
+# 本物の TTS なら、手元のエンジンで 1 人 1 回ずつ声も作る（数秒から十数秒の見込み。音は鳴らさない）
 uv run --frozen --all-extras --no-sync python -m lab_lounge.preflight --static --profile dev
 
 # 少額の課金あり。本応答、router、filler、Tavily、埋め込み、C2 の検索、記憶の検索、協働を実際に 1 回ずつ流す
@@ -370,6 +372,8 @@ uv run --frozen --all-extras --no-sync python -m lab_lounge.preflight --paid --p
 最後の行の `判定:` は同じ結果を言葉で示す（例: `判定: 合格 (exit 0)`）。課金の前に止まったときも、引数の誤りで止まったときも出る。流していない経路があると `判定: 合格 (exit 0)。ただし配信前の合格には使えません: characters` のように添える。
 
 引数の省略形（`--all` や `--pa`）は受け付けない。`--all` が `--allow-prod` として通ると、本番ストリームの拒否が外れてしまうため。
+
+**`--static` が作る声（`tts-synth/<キャラ>`）**: `L2_USE_REAL_TTS` が真なら、irodori と VOICEVOX を使うキャラの声を、本番と同じ関数で短い決まった文から 1 回ずつ作る。手元のエンジンなので課金はなく、音声は一時フォルダに作って捨てる。行は `[PASS ] tts-synth/mimi: 2.1 秒` のように出る。設定の形が正しいこと（`tts-config/<キャラ>`）と、声が実際に出ることは別なので、行も別にしている。起動直後の遅い 1 回目を点検が引き受けるので、配信の最初の発話も待たされにくい。`run_dev.ps1` と `run_prod.ps1` もこの点検を流すので、irodori サイドカーと VOICEVOX は先に起動しておく。`--paid` では流さない（1 ターンを通しで流すときに声を作るため）。
 
 **`--paid` の前提**: Redis、`L2_ENABLE_TOOLS` と `L2_ENABLE_RAG` と `L2_USE_C2_RETRIEVER` がすべて有効なら C2（`GET /health` が 200 を返すこと。ポートが開いているだけでは足りない）、必須キャラの TTS エンジン（irodori を使うキャラがいれば `aibyss.ps1 start -Irodori`、VOICEVOX）。`L2_USE_REAL_LLM` と `L2_USE_REAL_TTS` が真でないと、課金する前に止まる。`--no-pipeline` は Redis と TTS を前提にしないので、`L2_USE_REAL_TTS` を問わず、`tts/*` と `tts-config/*` の行は記録だけで合否に数えない。
 
@@ -416,6 +420,7 @@ PASS 36 / FAIL 1 / WARN 2 / SKIP 1 / 本応答の tokens in=52310 out=840
 **トラブルシュート**:
 - `deps/uv.lock` が FAIL: extra を選んだ `uv sync` や素の `uv sync` で、残りの extras が消えている。`uv sync --frozen --all-extras` で直る
 - `tts-config/<キャラ>` が FAIL: `L2_IRODORI_VOICES_JSON` の `voices.json` がないか、voice が未登録か、参照音声がないか、JSON の形が違う。既定の場所と `.env.example` の値は作者の環境のものなので、自分の `voices.json` を指す。全文は `logs/preflight/` に残る。LLM の経路だけ確かめるなら `--no-pipeline` で流せる
+- `tts-synth/<キャラ>` が FAIL: 声を実際に作れなかった。「つながりません」なら、エンジンを先に起動する（irodori は `aibyss-workspace/scripts/aibyss.ps1 start -Irodori`、VOICEVOX は `docker start aibyss-voicevox`）。同じエンジンを使う残りの人は、試さずに同じ理由で FAIL になる。「HTTP 500」のように 1 人だけが落ちるなら、その声の参照音声や `voices.json` の中身を疑う。「秒以内に声を作れませんでした」なら、エンジンが固まっていないかを見て、重いだけなら `L2_PREFLIGHT_SYNTH_TIMEOUT_SEC` を延ばす。全文は `logs/preflight/` に残る。アルカだけは `[FAIL*]` で合否に数えないが、オクタメイドの送り出しが不調になったときに、声で知らせる役が欠ける
 - 終了コード 2 で `aibyss:events へ書き込むので止めました`: `--profile dev` なら `.env.dev` がないか `REDIS_STREAM_KEY` の誤り。`--allow-prod` は本番の正史へ書くので、dev の点検で付けない
 - `stream_context` が FAIL: `current.md` が UTF-8 以外で書かれている（PowerShell 5 の `>` など）。本番も起動時に同じ理由で落ちるので、UTF-8 で書き直す
 - `obs` が WARN で「形が不正です」: `L2_OBS_WS_URL` の形が不正（port が数字でないなど）。本番は OBS 連携を無効にして起動を続ける（立ち絵が動かず、V2 の `/status` に「OBS 未接続」の帯が出る）。`ws://host:port` の形に直す

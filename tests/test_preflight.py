@@ -70,6 +70,20 @@ def _no_network(monkeypatch):
     monkeypatch.setattr(socket.socket, "connect", refuse)
 
 
+# 差し替える前の、声を実際に作る関数。声の点検そのもののテスト（TestVoiceSynthesis）だけが使う。
+_REAL_MAKE_VOICE = preflight._make_voice
+
+
+@pytest.fixture(autouse=True)
+def _no_voice(monkeypatch):
+    """--static の声の点検を、声を作らずに「作れた」にする。
+
+    WHY: 上の _no_network でも本物のエンジンには届かないが、つながらない声が FAIL になり、終了コードを見る
+         ほかのテストが、見たいことと関係なく赤くなる。
+    """
+    monkeypatch.setattr(preflight, "_make_voice", lambda character: 700)
+
+
 @pytest.fixture
 def isolated(monkeypatch, tmp_path):
     """実 .env と実サービスから切り離した環境を作り、一時ディレクトリを repo_root として返す。
@@ -2190,8 +2204,8 @@ class TestMainWiring:
 class TestRunStaticWiring:
     @pytest.mark.parametrize("name", [
         "_check_versions", "_check_imports", "_check_keys", "_check_flags", "_check_env_quoting", "_check_numeric_env",
-        "_check_real_modes", "_check_personas", "_check_tts_config", "_check_readings", "_check_notice_providers",
-        "_check_filler_cache",
+        "_check_real_modes", "_check_personas", "_check_tts_config", "_check_readings", "_check_tts_synth",
+        "_check_notice_providers", "_check_filler_cache",
         "_check_kb_index", "_check_endpoints", "_check_stream", "_check_run_script_refusals", "_check_event_schema",
         "_check_stream_context", "_check_obs",
     ])
@@ -2245,6 +2259,147 @@ def _production_sources() -> dict[Path, str]:
     return sources
 
 
+class TestVoiceSynthesis:
+    """--static の声の点検。合成の入口（tts.synthesize）は本物を通し、provider だけを差し替える。"""
+
+    _TIMEOUTS = ("L2_TTS_IRODORI_TIMEOUT_SEC", "L2_TTS_VOICEVOX_QUERY_TIMEOUT_SEC", "L2_TTS_VOICEVOX_SYNTH_TIMEOUT_SEC")
+
+    @pytest.fixture
+    def engines(self, isolated, voices, monkeypatch):
+        """偽の irodori と VOICEVOX。
+
+        engines.fail      声の slug → 投げる例外
+        engines.duration  声の slug → 音声の長さ（ミリ秒）。無ければ 700
+        engines.calls     合成した (slug, 渡された引数, その時の時間切れの設定)
+        """
+        from lab_lounge import tts
+
+        monkeypatch.setattr(preflight, "_make_voice", _REAL_MAKE_VOICE)
+        os.environ["L2_USE_REAL_TTS"] = "true"
+        state = SimpleNamespace(fail={}, duration={}, calls=[])
+
+        def provider(text, *, voice, output_dir, speaker, on_chunk_ready, **kwargs):
+            timeouts = [os.environ.get(name) for name in self._TIMEOUTS]
+            state.calls.append((speaker, {"text": text, "voice": voice, "output_dir": output_dir, **kwargs}, timeouts))
+            (Path(output_dir) / "voice.wav").write_bytes(b"x")
+            if speaker in state.fail:
+                raise state.fail[speaker]
+            return tts.TTSResult("file:///x.wav", state.duration.get(speaker, 700), voice, "wav", 24000, speaker)
+
+        for name in ("irodori_vd", "voicevox"):
+            monkeypatch.setitem(tts._PROVIDERS, name, provider)
+        return state
+
+    def _run(self, root, *, characters=None, **kwargs):
+        """点検を流して、声の行だけを {slug: Check} で返す。"""
+        report = preflight.Report()
+        preflight.run_static(report, root, "dev", characters or get_all_characters(), set(), **kwargs)
+        return {c.name.removeprefix("tts-synth/"): c for c in report.checks if c.name.startswith("tts-synth")}
+
+    def _exit_code(self, checks) -> int:
+        report = preflight.Report()
+        report.checks = list(checks.values())
+        return report.exit_code()
+
+    def test_everyone_who_speaks_is_heard_once(self, isolated, engines):
+        checks = self._run(isolated)
+        assert {slug: check.status for slug, check in checks.items()} == dict.fromkeys(
+            ("mimi", "chisame", "sakura", "octamaid", "aruka"), "PASS",
+        )
+        assert sorted(slug for slug, *_ in engines.calls) == ["aruka", "chisame", "mimi", "octamaid", "sakura"]
+        assert all(re.fullmatch(r"\d+\.\d 秒", check.detail) for check in checks.values())
+
+    def test_uses_the_same_voice_as_production_and_leaves_no_file(self, isolated, engines):
+        from lab_lounge import voice_paths
+
+        with patch.object(voice_paths, "Attempt", wraps=voice_paths.Attempt) as attempt:
+            self._run(isolated, characters=[get_character("mimi")])
+        [(slug, call, _)] = engines.calls
+        assert (slug, call["voice"], call["text"]) == ("mimi", get_character("mimi").tts_voice, preflight._SYNTH_TEXT)
+        assert attempt.call_args.kwargs["kind"] == "preflight"  # 声の不調の数に入れない
+        assert not Path(call["output_dir"]).exists()
+
+    def test_a_missing_voice_is_only_the_config_row(self, isolated, engines, voices):
+        table = json.loads(voices.read_text(encoding="utf-8"))
+        del table["voices"][get_character("chisame").tts_voice]
+        voices.write_text(json.dumps(table), encoding="utf-8")
+        report = preflight.Report()
+        preflight.run_static(report, isolated, "dev", get_all_characters(), set())
+        assert _status(report, "tts-config/chisame").status == "FAIL"
+        names = [c.name for c in report.checks]
+        assert "tts-synth/chisame" not in names and "tts-synth/sakura" in names
+        assert "chisame" not in [slug for slug, *_ in engines.calls]
+
+    def test_one_broken_voice_does_not_stop_the_others(self, isolated, engines, capture, tmp_path, capsys):
+        capture.problem_log = tmp_path / "problem.log"
+        engines.fail["mimi"] = RuntimeError(f"irodori サイドカー HTTP 500: {BODY}")
+        checks = self._run(isolated, capture=capture)
+        assert (checks["mimi"].status, checks["mimi"].detail) == (
+            "FAIL", "声を作れません (RuntimeError: irodori サイドカー HTTP 500)",
+        )
+        assert [slug for slug, check in checks.items() if check.status == "FAIL"] == ["mimi"]
+        assert self._exit_code(checks) == preflight.EXIT_FAILED
+        assert BODY not in capsys.readouterr().out
+        assert "tts-synth/mimi" in capture.problem_log.read_text(encoding="utf-8")
+
+    @pytest.mark.parametrize("down, engine, others", [
+        (("mimi", "chisame", "sakura", "aruka"), "irodori サイドカー", ("octamaid",)),
+        (("octamaid",), "VOICEVOX", ("mimi", "chisame", "sakura", "aruka")),
+    ])
+    def test_an_engine_that_is_not_running_is_tried_once(self, isolated, engines, capsys, down, engine, others):
+        engines.fail = {slug: ConnectionRefusedError("host.example:18080 refused") for slug in down}
+        checks = self._run(isolated)
+        for slug in down:
+            assert checks[slug].status == "FAIL"
+            assert checks[slug].detail.startswith(f"{engine}につながりません。先に起動してください")
+        assert {checks[slug].status for slug in others} == {"PASS"}
+        assert len([slug for slug, *_ in engines.calls if slug in down]) == 1
+        assert "host.example" not in capsys.readouterr().out
+
+    def test_too_slow_tells_how_long_it_waited(self, isolated, engines):
+        os.environ["L2_PREFLIGHT_SYNTH_TIMEOUT_SEC"] = "90"
+        engines.fail["mimi"] = TimeoutError("timed out")
+        checks = self._run(isolated)
+        assert checks["mimi"].detail == "90 秒以内に声を作れませんでした"
+        assert checks["chisame"].status == "PASS"  # 遅いのは 1 人だけかもしれないので、残りの人も試す
+
+    def test_silence_is_fail(self, isolated, engines):
+        engines.duration["octamaid"] = 0
+        checks = self._run(isolated)
+        assert (checks["octamaid"].status, checks["octamaid"].detail) == ("FAIL", "音声の長さが 0 です")
+
+    @pytest.mark.parametrize("break_it", [
+        lambda engines: engines.fail.update(aruka=RuntimeError("HTTP 500")),
+        lambda engines: engines.duration.update(aruka=0),
+    ], ids=["例外", "長さ 0"])
+    def test_only_aruka_missing_does_not_stop_the_stream(self, isolated, engines, break_it):
+        break_it(engines)
+        checks = self._run(isolated)
+        assert (checks["aruka"].status, checks["aruka"].required) == ("FAIL", False)
+        assert checks["aruka"].detail.endswith("送り出しの不調を、声で知らせる役が欠けます")
+        assert self._exit_code(checks) == preflight.EXIT_OK
+
+    def test_not_run_before_paid_or_with_dummy_tts(self, isolated, engines):
+        assert self._run(isolated, paid=True) == {}
+        os.environ["L2_USE_REAL_TTS"] = "false"
+        assert self._run(isolated) == {}
+        assert engines.calls == []
+
+    def test_voices_that_are_not_watched_are_left_out(self, isolated, engines):
+        edge = dataclasses.replace(get_character("aruka"), tts_provider="edge_tts", tts_voice="x")
+        assert self._run(isolated, characters=[edge, get_character("ruka")]) == {}
+
+    @pytest.mark.parametrize("value, used", [(None, "180.0"), ("45", "45.0"), ("0", "180.0"), ("nan", "180.0"), ("x", "180.0")])
+    def test_the_timeout_is_replaced_only_during_the_check(self, isolated, engines, value, used):
+        if value is not None:
+            os.environ["L2_PREFLIGHT_SYNTH_TIMEOUT_SEC"] = value
+        os.environ["L2_TTS_IRODORI_TIMEOUT_SEC"] = "7"  # 1 つは指定あり、残りは指定なし
+        engines.fail["mimi"] = RuntimeError("壊れた")
+        self._run(isolated)
+        assert {tuple(timeouts) for *_, timeouts in engines.calls} == {(used, used, used)}
+        assert [os.environ.get(name) for name in self._TIMEOUTS] == ["7", None, None]
+
+
 class TestNumericEnvCoverage:
     """壊れた数値は本番を例外で止める。読む経路が今の設定で有効なら FAIL、無効なら WARN にする。"""
 
@@ -2260,10 +2415,12 @@ class TestNumericEnvCoverage:
         assert sum(text.count("_get_handraise_responding_padding_sec") for text in sources.values()) == 1
         # 一度変数へ受けてから int() するので、上の正規表現では見つからない。
         split_read = {"L2_TTS_IRODORI_SEED"}
+        # 点検そのものが読む。本番の経路には出てこない。
+        preflight_only = {"L2_PREFLIGHT_SYNTH_TIMEOUT_SEC"}
         table = {name: parse.__name__ for name, parse in preflight._NUMERIC_ENV}
-        assert set(table) == (set(found) - unread) | split_read
+        assert set(table) == (set(found) - unread) | split_read | preflight_only
         assert {name: kinds for name, kinds in found.items() if name not in unread} == {
-            name: {kind} for name, kind in table.items() if name not in split_read
+            name: {kind} for name, kind in table.items() if name not in split_read | preflight_only
         }
 
     @pytest.mark.parametrize("name,env", [
@@ -2289,6 +2446,7 @@ class TestNumericEnvCoverage:
         ("L2_VOICE_HEALTH_INTERVAL_SEC", _REAL_TTS),  # 声の道の見守りが 1 周ごとに読む
         ("L2_VOICE_RELAPSE_WINDOW_SEC", _REAL_TTS),
         ("L2_VOICE_NOTICE_TIMEOUT_SEC", {**_REAL_TTS, "L2_USE_REAL_LLM": "true"}),  # 声の知らせを LLM で作るときに読む
+        ("L2_PREFLIGHT_SYNTH_TIMEOUT_SEC", _REAL_TTS),  # --static の声の点検が読む
         ("L2_RECORD_SECONDS", {}),  # run_loop の起動で読む
         ("L2_WAKE_TIMEOUT", {}),
         ("L2_SILENCE_THRESHOLD", {"L2_VAD_BACKEND": "webrtc"}),  # .env.example の説明と違い、VAD によらず float() する
@@ -2335,6 +2493,7 @@ class TestNumericEnvCoverage:
         ("L2_VOICE_RELAPSE_WINDOW_SEC", {}),
         ("L2_VOICE_NOTICE_TIMEOUT_SEC", _REAL_TTS),  # ダミー LLM では知らせを作らない
         ("L2_VOICE_NOTICE_TIMEOUT_SEC", {"L2_USE_REAL_LLM": "true"}),  # ダミー TTS では声が失敗しない
+        ("L2_PREFLIGHT_SYNTH_TIMEOUT_SEC", {}),  # ダミー TTS では声を作らない
         ("L2_VOICEPEAK_MAX_RETRIES", {}),
         ("L2_VOICEPEAK_OUTPUT_RETRY_MAX_ATTEMPTS", {}),
         ("L2_VAD_AGGRESSIVENESS", {"L2_VAD_BACKEND": "rms"}),
