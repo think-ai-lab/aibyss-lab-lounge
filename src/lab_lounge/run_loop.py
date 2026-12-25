@@ -599,6 +599,8 @@ def _run_playback_worker(
     動作:
     1. task dict 受信時:
        - キャラクターが変わったら set_pose_fn で立ち絵切替 (再生直前、正確なタイミング)
+       - 前に話していた人の最後のチャンクに is_last の印が無く (声が途中で切れた)、立ち絵が neutral で
+         ないままなら、その人を done_delay_seconds 秒後に neutral へ戻す
        - publish_bubble_fn(character, "speaking", chunk_text) を呼ぶ
        - play_audio_fn(url) で再生（ブロッキング）
        - cleanup_audio_fn(url) で後始末
@@ -775,6 +777,15 @@ def _run_playback_worker(
         character = task["character"]
         if prev_played_character is not None and character != prev_played_character:
             time.sleep(0.5)
+            # 声が途中で切れた協働の相手には is_last のチャンクが来ないので、話す人が替わったここで戻す。
+            # WHY 立ち絵も見る: 導入セリフと、相手のつなぎの言葉も is_last の印が無い。どちらも neutral のまま
+            # 話すので、余分な切り替えを送らない。
+            if (
+                not prev_played_is_last
+                and current_pose_character == prev_played_character
+                and current_pose != "neutral"
+            ):
+                _return_to_neutral_later(prev_played_character)
 
         # Phase 3: 再生直前にキャラクターが変わったら立ち絵切替 + HUD 通知
         # task["pose"] の値:

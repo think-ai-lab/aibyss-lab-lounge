@@ -3205,6 +3205,8 @@ class TestCollabWiring:
         assert kwargs["caller_slug"] == "sakura"
         assert kwargs["common"]["stream_id"] == "preflight-x"
         assert kwargs["tts_output_dir"] == "./preflight-audio"
+        # 鳴らす先が無いので、声の不調の知らせ (有料の LLM) は作らせない。
+        assert kwargs["tell_lost_voice"] is False
         env.wait.assert_called_once_with(kwargs["common"]["session_id"])
         # 打ち切ったときに本番と同じく協働先の TTS を止めるため、session_id を渡す。
         assert env.seen["session_id"] == kwargs["common"]["session_id"]

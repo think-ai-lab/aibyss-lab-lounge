@@ -2367,10 +2367,6 @@ def _noting_queued(on_chunk: Any, queued: list[str]) -> Any:
 
 # ─── 話し手の声が届かないとき ─────────────────────────────────────
 
-# カードに残す印。V2 の /status は、metadata の項目をそのまま描く。
-_CARD_NOT_HEARD = "届いていません"
-_CARD_CUT_OFF = "途中で切れました"
-
 
 def _repeats_studio_notice() -> bool:
     """スタジオのマイクの不調を知らせた後も、話し手の声が届かないたびに一言を言うか (既定は言わない)。"""
@@ -2406,7 +2402,7 @@ def _after_lost_voice(
     # WHY 知らせより先: 知らせの文を LLM で作る間 (数秒) も、ルカがカードを見て読み上げられるように。
     # suppress_bubble_answering を見るのは、TALKING にするときと条件をそろえるため。
     if status_manager is not None and slug and not state.get("suppress_bubble_answering"):
-        card = {"voice": _CARD_CUT_OFF if cut_off else _CARD_NOT_HEARD}
+        card = {"voice": voice_notices.CARD_CUT_OFF if cut_off else voice_notices.CARD_NOT_HEARD}
         if response_text:
             card["text"] = response_text
         status_manager.set_status(slug, CharacterStatus.READY, metadata=card)

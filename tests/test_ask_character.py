@@ -481,7 +481,9 @@ class TestCollaborationFailure:
 
 
 class TestCollaborationVoiceFailure:
-    """協働先の声 (TTS) が作れなかったとき: 声の道の帯を出し、caller には「視聴者に届いていない」と伝える。
+    """協働先の声 (TTS) が作れなかったとき: 声の道の帯を出し、caller には「届いていない」と伝える。
+
+    だれが知らせ、どの文を返すかの場合分けは test_lost_target_voice.py。
 
     いつもの戻り値は「この応答はすでに協働先の声で視聴者に再生されています」と伝える。声が最初から作れなかった
     のにそう伝えると、caller が視聴者の聞いていない発言を受けて話してしまう。
@@ -529,7 +531,7 @@ class TestCollaborationVoiceFailure:
         def fake(text, **kwargs):
             on_chunk = kwargs.get("on_chunk_ready")
             speaker = kwargs.get("speaker")
-            mode = intro if speaker == "mimi" else target
+            mode = {"mimi": intro, "chisame": target}.get(speaker, "ok")  # 知らせる人の声は作れる
             if mode == "fail":
                 raise RuntimeError("TTS が止まっている")
             if mode == "hold":
@@ -561,16 +563,18 @@ class TestCollaborationVoiceFailure:
         return [c for c in stage.chunks.call_args_list if c.args[0] == f"file:///tmp/{slug}.wav"]
 
     def test_voice_that_never_started_is_counted_and_the_caller_is_told(self, stage):
-        """一切れも作れなかったら、帯に数え、caller には「視聴者に届いていない」と中身を返す。"""
+        """一切れも作れなかったら、帯に数え、caller には「地上に届いていない」と中身を返す。知らせるのはオクタメイド。"""
         fake, _ = self._fake_synthesize(target="fail")
-        result = self._ask(fake)
+        with patch.dict("lab_lounge.tts._PROVIDERS", {"voicevox": fake}):
+            result = self._ask(fake)
 
-        assert "視聴者には聞こえていません" in result
-        assert "すでに" not in result            # 「もう再生された」とは言わない
+        assert "その声は地上のアビスメイトとルカには届いていません" in result
+        assert "オクタメイドがそのことを知らせました" in result
+        assert "再生されています" not in result   # 「もう再生された」とは言わない
         assert "ダイオウイカですね" in result      # 中身は渡す (caller が自分の言葉で紹介できるように)
         assert "{" not in result                 # 生の JSON は渡さない
         # 相手の名前は caller (mimi) の呼び方の表から引く (フルネームではない)
-        assert f"【{get_call_name('mimi', 'chisame')}の考え（声は視聴者に届いていません）】" in result
+        assert result.startswith(f"{get_call_name('mimi', 'chisame')}は、スタジオであなたに答えました。")
         assert "波心ちさめ" not in result
         assert self._voice_chunks(stage, "chisame") == []
         # ちさめさんの声だけの不調 (ミミ様の導入は作れた)。見張る声なので tts_error には数えない

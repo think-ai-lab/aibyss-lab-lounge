@@ -1663,6 +1663,26 @@ class TestPlaybackAfterALostVoice:
     def test_nothing_was_played(self, monkeypatch):
         assert self._play(monkeypatch, []) == []
 
+    def test_pose_returns_when_someone_else_speaks_after_a_cut_voice(self, monkeypatch):
+        """協働の相手の声が途中で切れ、話し手が続ける形。相手の立ち絵を、話し手が話し始める時から数えて戻す。"""
+        poses = self._play(monkeypatch, [
+            ("chisame", False, "special_doya"), ("chisame", False, None), ("mimi", True, "special_overdrive"),
+        ])
+        assert poses == [
+            (None, "chisame", "special_doya"), (5.0, "chisame", "neutral"),
+            (None, "mimi", "special_overdrive"), (5.0, "mimi", "neutral"),
+        ]
+
+    def test_intro_and_bridge_send_no_extra_pose(self, monkeypatch):
+        """導入セリフと相手のつなぎの言葉は、いつも is_last の印が無く、立ち絵は neutral。余分に戻さない。"""
+        poses = self._play(monkeypatch, [
+            ("mimi", False, None), ("chisame", False, None), ("chisame", True, "special_doya"), ("mimi", True, None),
+        ])
+        assert poses == [
+            (None, "mimi", "neutral"), (None, "chisame", "neutral"), (None, "chisame", "special_doya"),
+            (5.0, "chisame", "neutral"), (None, "mimi", "neutral"), (5.0, "mimi", "neutral"),
+        ]
+
     def test_last_chunk_does_not_erase_the_text_on_a_ready_card(self, monkeypatch):
         """導入の一言（その人の is_last）が、届かなかった文を残した後に鳴り終わっても、文は消えない。"""
         manager = CharacterStatusManager()
