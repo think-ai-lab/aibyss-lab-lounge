@@ -294,3 +294,29 @@ class TestCallNames:
             system_prompt_file="x.txt",
         )
         assert cfg.call_names == {}
+
+
+@pytest.mark.parametrize("speaker", [s for s, c in CHARACTER_REGISTRY.items() if c.speaks])
+class TestSpeakerSettingsAreComplete:
+    """話すキャラには、登録のほかに置く設定もそろっている。
+
+    WHY: キャラを足したとき、characters.py の外にある設定は、忘れてもエラーにならず、声が別人になるか黙る。
+         登録から回すので、次に足すキャラも、書き忘れるとここで赤くなる。
+    """
+
+    def test_filler_prompt_is_in_the_characters_voice(self, speaker):
+        """無いと、名前も口調もない既定の指示で、つなぎの言葉を作ってしまう。"""
+        from lab_lounge.filler import _FILLER_PROMPTS
+
+        assert _FILLER_PROMPTS.get(speaker, "").strip()
+
+    def test_has_a_line_for_handing_the_topic_over(self, speaker):
+        """無いと、導入セリフを LLM で作れなかったときに、黙って相手の答えへ進む。"""
+        from lab_lounge.pipeline import _load_bubble_messages
+
+        assert _load_bubble_messages().get(speaker, {}).get("ask_character", "").strip()
+
+    def test_filler_model_is_written_unless_openai(self, speaker):
+        """無いと、導入セリフが OpenAI の既定のモデル名を、自分の提供元へ送って必ず失敗する。"""
+        config = CHARACTER_REGISTRY[speaker]
+        assert config.filler_model or config.llm_provider == "openai"

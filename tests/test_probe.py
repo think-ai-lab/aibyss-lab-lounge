@@ -588,8 +588,10 @@ class TestAgentCommandLine:
         monkeypatch.setattr(graph, "_is_tools_enabled", lambda: True)
         monkeypatch.setattr(probe, "resolve_stream_context", lambda *args, **kwargs: (None, {}))
         monkeypatch.setattr(probe, "agent_meta", stop)
+        # WHY --utterances: 既定の発話は git に入れていないので、clone しただけの環境には無い。
         args = probe.build_parser().parse_args(
-            ["agent", "--profile", "dev", "--label", "x", "--max-usd", "1", "--out-dir", str(tmp_path), *extra])
+            ["agent", "--profile", "dev", "--label", "x", "--max-usd", "1", "--out-dir", str(tmp_path),
+             "--utterances", str(_utterances(tmp_path)), *extra])
         with pytest.raises(Stop):
             probe._cmd_agent(args)
         assert seen == [expected]

@@ -5,6 +5,7 @@ LLM と TTS の provider は、必ず差し替える（_guard_llm と providers�
 声の道の状態（voice_paths）は本物を通す。
 """
 
+import dataclasses
 import json
 import logging
 import re
@@ -362,7 +363,35 @@ class TestFixedLines:
 # ─── 言わせない言葉 ───────────────────────────────────────────────
 
 
+# 言わせない言葉。WHY 実装の一覧を読まずに書き写す: 実装の一覧を回すと、語が消えてもテストごと減って気づけない。
+_NEVER_SAID = (
+    "エラー", "エンジン", "TTS", "VOICEVOX", "irodori", "LLM", "API", "サーバー", "コンテナ", "プロセス",
+    "再起動", "ヘルスチェック", "HUD", "ack", "echo", "正常", "戻りました",
+)
+# 一人の声だけが拾えなかったときに、足して禁じる言葉。
+_NEVER_SAID_FOR_ONE_VOICE = ("不調", "止まった")
+
+
 class TestBannedWords:
+    @pytest.mark.parametrize("word", _NEVER_SAID)
+    def test_each_word_silences_aruka(self, model, providers, stage, word):
+        model.reply = json.dumps({"response": f"いま、{word}、だそうです。"}, ensure_ascii=False)
+        result = vn.tell_voice_unheard("octamaid", "mimi", stage.outlet)
+        assert (result.spoken, result.reason, providers.calls) == (False, "banned_word", [])
+
+    @pytest.mark.parametrize("word", _NEVER_SAID + _NEVER_SAID_FOR_ONE_VOICE)
+    def test_each_word_is_replaced_when_one_voice_is_missed(self, model, providers, stage, word):
+        model.reply = f"SAY: いま、{word}、とのことです。\nLOG: 状態=拾えず"
+        result = vn.tell_voice_missed("mimi", "はい。", stage.outlet)
+        assert (result.source, result.discarded) == ("fixed", "banned_word")
+
+    def test_the_same_sentence_without_the_word_is_spoken(self, model, providers, stage):
+        """上の 2 つが、言葉のせいで捨てられていること（文の形のせいではないこと）。"""
+        model.reply = json.dumps({"response": "いま、はい、だそうです。"}, ensure_ascii=False)
+        assert vn.tell_voice_unheard("octamaid", "mimi", stage.outlet).spoken
+        model.reply = "SAY: いま、はい、とのことです。\nLOG: 状態=拾えず"
+        assert vn.tell_voice_missed("mimi", "はい。", stage.outlet).source == "llm"
+
     @pytest.mark.parametrize("text,hit", [
         ("エラーです", True), ("ｴﾗｰです", True), ("ＡＰＩが返しません", True), ("apiが返しません", True),
         ("VoiceVoxの声", True), ("いまackは来ています", True), ("声は正常です", True), ("声が戻りました", True),
@@ -434,6 +463,26 @@ class TestStops:
         assert stage.manager.get_status("aruka") == CharacterStatus.READY
         # 帯は、声の道の側が出す
         assert set(degradation.snapshot()) == {"voice_studio_missed"}
+
+    def test_unwatched_voice_is_counted_as_a_tts_error(self, model, providers, stage, monkeypatch):
+        """声の道で見張らない声（VOICEPEAK など）は、失敗の帯をここで出し、次に声を作れたら消す。"""
+        aruka = dataclasses.replace(CHARACTER_REGISTRY["aruka"], tts_provider="voicepeak")
+        monkeypatch.setitem(CHARACTER_REGISTRY, "aruka", aruka)
+        providers.fail_at = 0
+        assert vn.tell_voice_unheard("octamaid", "mimi", stage.outlet).reason == "synth_failed"
+        streaks = degradation.snapshot()
+        assert set(streaks) == {"tts_error"}
+        assert (streaks["tts_error"]["count"], streaks["tts_error"]["model"]) == (1, "voicepeak")
+
+        providers.fail_at = None
+        assert vn.tell_voice_unheard("octamaid", "mimi", stage.outlet).reason is None
+        assert degradation.snapshot() == {}
+
+    def test_watched_voice_leaves_the_band_of_another_voice(self, model, providers, stage):
+        """見張る声が作れても、見張らない声の帯は消さない（別の声なので、直ったとは言えない）。"""
+        degradation.record_failure("tts_error", model="voicepeak")
+        assert vn.tell_voice_unheard("octamaid", "mimi", stage.outlet).reason is None
+        assert "tts_error" in degradation.snapshot()
 
     def test_broken_display_does_not_stop_the_voice(self, model, providers, stage, caplog):
         def broken(*args, **kwargs):
