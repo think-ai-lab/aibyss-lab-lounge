@@ -2247,6 +2247,7 @@ class TestNumericEnvCoverage:
         ("L2_TTS_VOICEVOX_SYNTH_TIMEOUT_SEC", _REAL_TTS),
         ("L2_VOICE_HEALTH_INTERVAL_SEC", _REAL_TTS),  # 声の道の見守りが 1 周ごとに読む
         ("L2_VOICE_RELAPSE_WINDOW_SEC", _REAL_TTS),
+        ("L2_VOICE_NOTICE_TIMEOUT_SEC", {**_REAL_TTS, "L2_USE_REAL_LLM": "true"}),  # 声の知らせを LLM で作るときに読む
         ("L2_RECORD_SECONDS", {}),  # run_loop の起動で読む
         ("L2_WAKE_TIMEOUT", {}),
         ("L2_SILENCE_THRESHOLD", {"L2_VAD_BACKEND": "webrtc"}),  # .env.example の説明と違い、VAD によらず float() する
@@ -2291,6 +2292,8 @@ class TestNumericEnvCoverage:
         ("L2_TTS_VOICEVOX_SYNTH_TIMEOUT_SEC", {}),
         ("L2_VOICE_HEALTH_INTERVAL_SEC", {}),  # ダミー TTS では見守らない
         ("L2_VOICE_RELAPSE_WINDOW_SEC", {}),
+        ("L2_VOICE_NOTICE_TIMEOUT_SEC", _REAL_TTS),  # ダミー LLM では知らせを作らない
+        ("L2_VOICE_NOTICE_TIMEOUT_SEC", {"L2_USE_REAL_LLM": "true"}),  # ダミー TTS では声が失敗しない
         ("L2_VOICEPEAK_MAX_RETRIES", {}),
         ("L2_VOICEPEAK_OUTPUT_RETRY_MAX_ATTEMPTS", {}),
         ("L2_VAD_AGGRESSIVENESS", {"L2_VAD_BACKEND": "rms"}),

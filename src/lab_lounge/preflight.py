@@ -215,6 +215,8 @@ _NUMERIC_ENV = (
     # 声の道の見守りと、不調の帳簿で読む（voice_paths.py）。壊れた値でも止まらず既定に戻すので、書いた値が効かない。
     ("L2_VOICE_HEALTH_INTERVAL_SEC", float),
     ("L2_VOICE_RELAPSE_WINDOW_SEC", float),
+    # 声の知らせを LLM で作るときに読む（voice_notices.py）。壊れた値は、上の 2 つと同じく既定に戻る。
+    ("L2_VOICE_NOTICE_TIMEOUT_SEC", float),
     # VOICEPEAK の合成で読む。次の 2 つはワーカーのスレッドの中なので、例外で死ぬと合成の呼び出しが永久に待つ。
     ("L2_VOICEPEAK_RETRY_WAIT_SEC", float),
     ("L2_VOICEPEAK_MAX_RETRIES", int),
@@ -1243,10 +1245,13 @@ def _numeric_env_use(name: str, characters: list[Any] | None) -> tuple[bool, boo
         return _tts_engine_use("irodori_vd", characters)
     if name in ("L2_TTS_VOICEVOX_QUERY_TIMEOUT_SEC", "L2_TTS_VOICEVOX_SYNTH_TIMEOUT_SEC"):
         return _tts_engine_use("voicevox", characters)
-    if name in ("L2_VOICE_HEALTH_INTERVAL_SEC", "L2_VOICE_RELAPSE_WINDOW_SEC"):
-        # 見張る道（irodori と VOICEVOX）を、本物の TTS で使うときだけ読む。
+    if name in ("L2_VOICE_HEALTH_INTERVAL_SEC", "L2_VOICE_RELAPSE_WINDOW_SEC", "L2_VOICE_NOTICE_TIMEOUT_SEC"):
+        # 見張る道（irodori と VOICEVOX）を、本物の TTS で使うときだけ読む。知らせは、本物の LLM のときだけ作る。
         uses = [_tts_engine_use(provider, characters) for provider in ("irodori_vd", "voicevox")]
-        return any(used for used, _ in uses), any(required for _, required in uses)
+        watched = any(used for used, _ in uses)
+        if name == "L2_VOICE_NOTICE_TIMEOUT_SEC":
+            watched = watched and real_llm
+        return watched, any(required for _, required in uses)
     if name.startswith("L2_VOICEPEAK_"):
         return _tts_engine_use("voicepeak", characters)
     if name == "L2_VAD_AGGRESSIVENESS":
