@@ -2046,6 +2046,7 @@ def _generation_node(state: PipelineGraphState) -> dict:
             caller_slug=state["character_slug"],
             on_pose_ready=state.get("on_pose_ready"),
             status_manager=_gen_status_manager,
+            stream_context=state.get("stream_context"),
         )
 
         _run_meta = build_run_metadata(

@@ -2168,27 +2168,33 @@ class TestCollaborationTextsUseCallNames:
     @pytest.mark.parametrize("caller,target,wanted", [
         pytest.param(
             "aruka", "sakura",
-            ["ルカさんからの元の質問: 「質問です」", "これを受けてアルカさんがあなたにこう語りかけました:", "アルカさんに対して回答してください。"],
+            ["あなたは今、アルカさんから話を振られて答える役です。", "そのあとアルカさんが話を続けます。",
+             "ルカさんとの会話の中で、アルカさんがあなたに聞いたこと: 「質問です」",
+             "アルカさんは、あなたにこう語りかけました:\n「導入セリフ」", "アルカさんに対して回答してください。"],
             id="aruka→sakura (さくらは、アルカをアルカさん、ルカをルカさんと呼ぶ)",
         ),
         pytest.param(
             "sakura", "aruka",
-            ["ルカからの元の質問: 「質問です」", "これを受けてさくらさんがあなたにこう語りかけました:", "さくらさんに対して回答してください。"],
+            ["あなたは今、さくらさんから話を振られて答える役です。", "ルカとの会話の中で、さくらさんがあなたに聞いたこと: 「質問です」",
+             "さくらさんは、あなたにこう語りかけました:", "さくらさんに対して回答してください。"],
             id="sakura→aruka (アルカは、さくらをさくらさんと呼ぶ)",
         ),
         pytest.param(
             "mimi", "octamaid",
-            ["ルカからの元の質問: 「質問です」", "これを受けてミミ様があなたにこう語りかけました:", "ミミ様に対して回答してください。"],
+            ["あなたは今、ミミ様から話を振られて答える役です。", "ルカとの会話の中で、ミミ様があなたに聞いたこと: 「質問です」",
+             "ミミ様は、あなたにこう語りかけました:", "ミミ様に対して回答してください。"],
             id="mimi→octamaid (オクタメイドは、ミミをミミ様と呼ぶ)",
         ),
         pytest.param(
             "mimi", "sakura",
-            ["ルカさんからの元の質問: 「質問です」", "これを受けてミミさんがあなたにこう語りかけました:", "ミミさんに対して回答してください。"],
+            ["あなたは今、ミミさんから話を振られて答える役です。", "ルカさんとの会話の中で、ミミさんがあなたに聞いたこと: 「質問です」",
+             "ミミさんは、あなたにこう語りかけました:", "ミミさんに対して回答してください。"],
             id="mimi→sakura (さくらは、ミミをミミさんと呼ぶ)",
         ),
         pytest.param(
             "mimi", "chisame",
-            ["ルカからの元の質問: 「質問です」", "これを受けてミミがあなたにこう語りかけました:", "ミミに対して回答してください。"],
+            ["あなたは今、ミミから話を振られて答える役です。", "ルカとの会話の中で、ミミがあなたに聞いたこと: 「質問です」",
+             "ミミは、あなたにこう語りかけました:", "ミミに対して回答してください。"],
             id="mimi→chisame (ちさめは、ミミを呼び捨て)",
         ),
     ])
@@ -2210,10 +2216,32 @@ class TestCollaborationTextsUseCallNames:
         pytest.param("", "mimi", "ルカからの質問です。ルカに対して回答してください。\n質問: 質問です", id="話し手が分からない→mimi"),
     ])
     def test_plain_question_to_the_partner_uses_the_partners_call_names(self, caller, target, expected):
-        """導入セリフが無い (話し手が分からない、または導入セリフが空) ときの、質問の頭の一文。"""
+        """導入セリフが無い (話し手が分からない、または導入セリフが空) ときの文。役割の一文と空行の後は、質問だけ。"""
         _skip_unless_registered(caller, target)
         question, _ = self._run(caller, target, intro="")
-        assert question == expected
+        name = get_call_name(target, caller or "ruka")
+        assert question == (
+            f"あなたは今、{name}から話を振られて答える役です。"
+            f"あなたの答えは、そのままあなたの声で視聴者に流れ、そのあと{name}が話を続けます。\n\n{expected}"
+        )
+
+    @pytest.mark.parametrize("caller,target", _speaking_pairs(with_unknown_caller=False))
+    @pytest.mark.parametrize("intro", [
+        pytest.param('{"emotion": {"happy": 50}, "speed": 100, "pose": "neutral", "response": "聞かせてくださいな。"}', id="JSON"),
+        pytest.param('```json\n{"response": "SAY: 聞かせてくださいな。\\nLOG: 状態=確認中"}\n```', id="JSON の中の SAY と LOG"),
+        pytest.param("SAY: 聞かせてくださいな。\nLOG: 状態=確認中", id="JSON でない SAY と LOG"),
+    ])
+    def test_the_partner_reads_only_the_voiced_intro(self, caller, target, intro):
+        """協働先に渡すのは、視聴者が聞く文だけ。JSON の字も、画面用の LOG も入らない。名前は協働先から見た呼び方。全組で見る。"""
+        question, _ = self._run(caller, target, intro=intro, tag="voiced")
+        speaker, ruka = get_call_name(target, caller), get_call_name(target, "ruka")
+        assert question == (
+            f"あなたは今、{speaker}から話を振られて答える役です。"
+            f"あなたの答えは、そのままあなたの声で視聴者に流れ、そのあと{speaker}が話を続けます。\n\n"
+            f"{ruka}との会話の中で、{speaker}があなたに聞いたこと: 「質問です」\n\n"
+            f"{speaker}は、あなたにこう語りかけました:\n「聞かせてくださいな。」\n\n"
+            f"{speaker}に対して回答してください。"
+        )
 
     @pytest.mark.parametrize("caller,target,wanted,unwanted", [
         pytest.param(
@@ -2346,6 +2374,89 @@ class TestAskLimit:
         from lab_lounge.mcp_servers.ask_character import _MAX_ASKS_PER_TURN
 
         assert f"1 応答で最大 {_MAX_ASKS_PER_TURN} 回まで" in _ask_character_description("mimi")
+
+
+class TestPartnerSystemPrompt:
+    """協働先の設定文は、設定文 → 配信文脈 → 日付 → Skills の順。Skills の手前まで、本人が話し手のときと同じ。"""
+
+    _MEMO = "## 今日の予定\n- 架空のゲーム (3 章の結末は言わない)"
+
+    @pytest.fixture(autouse=True)
+    def _today(self, monkeypatch):
+        from datetime import datetime
+
+        fixed = datetime(2027, 1, 9, 21, 0)
+        monkeypatch.setattr(
+            "lab_lounge.mcp_servers.ask_character.datetime", SimpleNamespace(now=lambda: fixed),
+        )
+        self.now = fixed
+
+    @staticmethod
+    def _prompt(target="chisame", **context) -> str:
+        """協働先の Agent に渡る設定文。"""
+        set_ask_character_context(
+            caller_slug="mimi" if target != "mimi" else "sakura",
+            common={"stream_id": "s1", "session_id": "ss-partner-prompt", "trace_id": "t1"}, **context,
+        )
+        with patch(_COLLAB, return_value="答え") as agent, \
+                patch("lab_lounge.mcp_servers.ask_character._generate_intro", return_value=""):
+            _ask_character_impl(target, "質問です")
+        return agent.call_args.kwargs["combined_prompt"]
+
+    @pytest.mark.parametrize("memo", [_MEMO, None, ""])
+    @pytest.mark.parametrize("target", ["mimi", "chisame", "sakura", "octamaid", "aruka"])
+    def test_same_as_the_speakers_prompt_up_to_the_skills(self, target, memo):
+        from lab_lounge.characters import load_system_prompt
+        from lab_lounge.graph import _compose_system_prompt
+        from lab_lounge.skill_loader import build_skills_prompt
+
+        _skip_unless_registered(target)
+        as_speaker = _compose_system_prompt(load_system_prompt(get_character(target)), memo, now=self.now)
+        prompt = self._prompt(target, stream_context=memo)
+        assert prompt == f"{as_speaker}\n\n{build_skills_prompt(target, as_partner=True)}"
+        assert "現在は2027年1月9日です。" in prompt
+        assert ("## 本日の配信" in prompt) == bool(memo)
+        assert "ask_character" not in prompt
+
+    def test_the_memo_of_the_last_turn_does_not_stay(self):
+        assert "架空のゲーム" in self._prompt(stream_context=self._MEMO)
+        assert "架空のゲーム" not in self._prompt()
+
+    def test_reset_clears_the_memo_and_the_preflight_switch(self):
+        from lab_lounge.mcp_servers.ask_character import _stream_context_var, _tell_lost_voice_var
+
+        set_ask_character_context(caller_slug="mimi", stream_context=self._MEMO, tell_lost_voice=False)
+        reset_ask_character_context()
+        assert (_stream_context_var.get(), _tell_lost_voice_var.get()) == (None, True)
+
+    def test_the_memo_is_not_logged(self, caplog):
+        caplog.set_level(logging.INFO)
+        self._prompt(stream_context=self._MEMO)
+        assert "架空のゲーム" not in caplog.text
+
+    def test_run_pipeline_hands_the_memo_to_the_partner(self, monkeypatch):
+        """起動の時に読んだ配信文脈が、run_pipeline から協働先の設定文まで、途中で落ちずに届く。"""
+        from lab_lounge import graph
+        from lab_lounge.llm import LLMResult
+        from lab_lounge.pipeline import run_pipeline
+
+        monkeypatch.setenv("L2_USE_REAL_LLM", "true")
+        monkeypatch.setattr("lab_lounge.pipeline.publish", lambda event: None)
+        monkeypatch.setattr("lab_lounge.bus.publish", lambda event: None)
+
+        def caller_agent(*args, **kwargs):
+            _ask_character_impl("chisame", "質問です")
+            return LLMResult("まとめ", "m", 1, 1, 1, "stop")
+
+        monkeypatch.setattr(graph, "run_graph", caller_agent)
+        ids = [f"{n}{n}{n}{n}{n}{n}{n}{n}-2222-4333-8444-555555555555" for n in range(1, 4)]
+        with patch(_COLLAB, return_value="答え") as agent, \
+                patch("lab_lounge.mcp_servers.ask_character._generate_intro", return_value=""):
+            run_pipeline(
+                "聞いてみて", stream_id=ids[0], session_id=ids[1], trace_id=ids[2], speaker_hint="mimi",
+                stream_context=self._MEMO,
+            )
+        assert f"## 本日の配信\n\n{self._MEMO}\n" in agent.call_args.kwargs["combined_prompt"]
 
 
 class TestMCPServer:

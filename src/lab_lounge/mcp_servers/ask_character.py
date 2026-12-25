@@ -31,6 +31,7 @@ import logging
 import os
 import threading
 import time
+from datetime import datetime
 from typing import Any, Callable
 
 from .. import degradation, voice_notices, voice_paths
@@ -84,6 +85,10 @@ _status_manager_var: contextvars.ContextVar[Any] = contextvars.ContextVar(
 # WHY: 点検は音を鳴らす先が無く、本物の LLM を使う。知らせを作ると、点検のたびに余分な課金になる。
 _tell_lost_voice_var: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "ask_char_tell_lost_voice", default=True,
+)
+# 配信文脈 (今日の配信のメモ)。協働先の設定文にも、話し手と同じ並びで入れる。ログには本文を出さない。
+_stream_context_var: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "ask_char_stream_context", default=None,
 )
 # ─── ターン状態 (session_id をキーにした module-level dict) ──────────
 # contextvars ではなく dict + Lock で管理する理由:
@@ -326,6 +331,7 @@ def set_ask_character_context(
     on_pose_ready: Callable | None = None,
     status_manager: Any = None,
     tell_lost_voice: bool = True,
+    stream_context: str | None = None,
 ) -> None:
     """Agent 実行前にコンテキストをセットする。graph.py の _generation_node から呼ばれる。
 
@@ -338,6 +344,7 @@ def set_ask_character_context(
                        ステータス反映に使う CharacterStatusManager。None なら
                        ステータス反映 no-op (= 後方互換、Phase 0.5-B-α 以前と同じ)。
         tell_lost_voice: 協働先の声が届かないときの知らせと、復旧の声を作るか。点検は False を渡す。
+        stream_context: 配信文脈 (今日の配信のメモ)。協働先の設定文に入れる。None か空なら、見出しも入れない。
     """
     _on_tts_chunk_var.set(on_tts_chunk)
     _tts_output_dir_var.set(tts_output_dir)
@@ -346,6 +353,7 @@ def set_ask_character_context(
     _on_pose_ready_var.set(on_pose_ready)
     _status_manager_var.set(status_manager)
     _tell_lost_voice_var.set(tell_lost_voice)
+    _stream_context_var.set(stream_context)
     # ターン開始時に呼出し回数と直前 target をリセット (各ターン独立にカウント)。
     # graph.py の _generation_node がターン開始時に 1 回呼ぶ前提。
     session_id = (common or {}).get("session_id", "")
@@ -369,6 +377,7 @@ def reset_ask_character_context() -> None:
     _on_pose_ready_var.set(None)
     _status_manager_var.set(None)
     _tell_lost_voice_var.set(True)
+    _stream_context_var.set(None)
     with _ask_state_lock:
         _ask_counts.clear()
         _previous_targets.clear()
@@ -440,6 +449,7 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
     """
     # 遅延 import で循環参照を回避
     from ..characters import get_call_name, get_character, load_system_prompt
+    from ..graph import _compose_system_prompt
     from ..skill_loader import build_skills_prompt
 
     caller_slug = _caller_slug_var.get()
@@ -522,13 +532,6 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
         question[:80],
     )
 
-    # 質問に「誰からの質問か」コンテキストを追加
-    # (協働先の system_prompt がルカ前提のため、実際の発話元を明示する。名前は協働先から見た呼び方)
-    contextualized_question = (
-        f"{caller_called_by_target}からの質問です。{caller_called_by_target}に対して回答してください。\n"
-        f"質問: {question}"
-    )
-
     # 2. モデル決定
     model_override = os.environ.get("L2_ASK_CHARACTER_MODEL_OVERRIDE", "")
     if model_override:
@@ -541,13 +544,18 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
         provider = os.environ.get("L2_LLM_PROVIDER", "openai")
         model = os.environ.get("L2_LLM_MODEL", "gpt-5.4-mini")
 
-    # 3. システムプロンプト + Skills 読み込み
+    # 3. システムプロンプト + 配信文脈 + 日付 + Skills
+    # 並びは、同じキャラが話し手のとき (graph の _routing_node と _build_agent_graph) と同じにする。
+    # WHY: 今日の日付と、ネタバレや先取りを避けるリストを、協働先も知って答えるため。Skills の手前まで同じ文字列
+    #      なので、提供元の自動のキャッシュも、話し手のときと共有できる見込み。
     try:
         system_prompt = load_system_prompt(target_char)
     except FileNotFoundError:
         system_prompt = None
 
-    skills_text = build_skills_prompt(character_slug)
+    system_prompt = _compose_system_prompt(system_prompt, _stream_context_var.get(), now=datetime.now())
+    # 協働先は ask_character を持たないので、その使い方は渡さない (書いてあると、無い道具を呼ぼうとする)。
+    skills_text = build_skills_prompt(character_slug, as_partner=True)
     parts = [p for p in [system_prompt, skills_text] if p]
     combined_prompt = "\n\n".join(parts) if parts else None
 
@@ -586,16 +594,10 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
             previous_target_slug=previous_target_slug,
         )
 
-    # 4a-2. 協働先への質問コンテキストにルカの原文 + 導入セリフを含める
-    #        (ちさめは会話の全体像を把握した上で応答できる。名前は協働先から見た呼び方)
-    if intro_response_text:
-        contextualized_question = (
-            f"{ruka_called_by_target}からの元の質問: 「{question}」\n\n"
-            f"これを受けて{caller_called_by_target}があなたにこう語りかけました:\n"
-            f"「{intro_response_text}」\n\n"
-            f"{caller_called_by_target}に対して回答してください。"
-        )
-    # else: 既存の contextualized_question をそのまま使用
+    # 4a-2. 協働先に渡す文を作る (ちさめは会話の全体像を把握した上で応答できる。名前は協働先から見た呼び方)
+    contextualized_question = _question_for_target(
+        question, intro_response_text, caller_name=caller_called_by_target, ruka_name=ruka_called_by_target,
+    )
 
     # 4a-3. 協働先 LLM を別スレッドで並行開始
     collab_result: list[str | None] = [None]
@@ -1079,6 +1081,38 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
         )
     return _format_collab_result_for_caller(
         target_called_by_caller, caller_name, response_text, ruka_called_by_caller,
+    )
+
+
+def _question_for_target(question: str, intro_response_text: str, *, caller_name: str, ruka_name: str) -> str:
+    """協働先の Agent に渡す文を作る。名前は、どちらも協働先から見た呼び方。
+
+    WHY 役割の一文: 協働先の設定文は、ルカと話す前提で書いてある。だれに答え、その声がどう流れるかを伝えないと、
+         ルカへの返事や、話を締める言葉を作ってしまう。
+    WHY 導入セリフは声にした文だけ: LLM の応答は emotion などの付いた JSON のことがある。視聴者が聞くのは response の
+         文だけなので、協働先にも同じものを渡す (オクタメイドの画面用の LOG も入れない)。
+
+    Args:
+        question:            話し手の Agent が道具に渡した文 (ルカの発話そのものではない)
+        intro_response_text: 導入セリフの LLM の応答。無ければ空文字
+        caller_name:         話し手の呼び方 (話し手が分からないときは、ルカの呼び方)
+        ruka_name:           ルカの呼び方
+    """
+    from ..graph import _spoken_text
+    from ..tts import _extract_say_lines
+
+    role = (
+        f"あなたは今、{caller_name}から話を振られて答える役です。"
+        f"あなたの答えは、そのままあなたの声で視聴者に流れ、そのあと{caller_name}が話を続けます。\n\n"
+    )
+    intro = _extract_say_lines(_spoken_text(intro_response_text)).strip()
+    if not intro:
+        return f"{role}{caller_name}からの質問です。{caller_name}に対して回答してください。\n質問: {question}"
+    return (
+        f"{role}{ruka_name}との会話の中で、{caller_name}があなたに聞いたこと: 「{question}」\n\n"
+        f"{caller_name}は、あなたにこう語りかけました:\n"
+        f"「{intro}」\n\n"
+        f"{caller_name}に対して回答してください。"
     )
 
 

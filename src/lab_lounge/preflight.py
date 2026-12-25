@@ -2674,6 +2674,7 @@ def check_collab(
         tts_output_dir=os.environ.get("L2_TTS_OUTPUT_DIR", "./data/audio"),
         common=common,
         caller_slug=caller.slug,
+        stream_context=stream_context,
         tell_lost_voice=False,  # 鳴らす先が無いので、声の不調の知らせ (LLM を使う) を作らせない
     )
     try:

@@ -3205,7 +3205,8 @@ class TestCollabWiring:
         assert kwargs["caller_slug"] == "sakura"
         assert kwargs["common"]["stream_id"] == "preflight-x"
         assert kwargs["tts_output_dir"] == "./preflight-audio"
-        # 鳴らす先が無いので、声の不調の知らせ (有料の LLM) は作らせない。
+        # 協働先にも本番と同じ配信文脈を渡す。鳴らす先が無いので、声の不調の知らせ (有料の LLM) は作らせない。
+        assert kwargs["stream_context"] == "CTX"
         assert kwargs["tell_lost_voice"] is False
         env.wait.assert_called_once_with(kwargs["common"]["session_id"])
         # 打ち切ったときに本番と同じく協働先の TTS を止めるため、session_id を渡す。

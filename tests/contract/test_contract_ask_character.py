@@ -27,6 +27,7 @@ from lab_lounge.mcp_servers.ask_character import set_ask_character_context
 _CALLER = "mimi"
 _TARGET = "sakura"
 _QUESTION = "どう思う？"
+_MEMO = "架空の配信のメモ"
 
 
 def _model_of(slug: str) -> tuple[str, str]:
@@ -43,7 +44,7 @@ def _start_round_trip(env, *, target_scene: str = "ok", **target_params) -> obje
     caller = get_character(_CALLER)
     caller_provider, caller_model = _model_of(_CALLER)
     target_provider, _ = _model_of(_TARGET)
-    set_ask_character_context(caller_slug=_CALLER, common=env.common, **env_tts(env))
+    set_ask_character_context(caller_slug=_CALLER, common=env.common, stream_context=_MEMO, **env_tts(env))
     env.llm.script(caller_model, [
         ("tool_call", {"name": "ask_character_tool", "args": {"character_slug": _TARGET, "question": _QUESTION}}),
     ])
@@ -98,6 +99,10 @@ def test_round_trip_reaches_target_and_back(agent_env):
     # 協働先は自分の provider で呼ばれ、導入セリフを含む質問を受け、道具は ask_character を除いた一覧。
     (collab,) = agent_env.llm.requests_for(target_provider, target_model)
     assert "ミミの導入" in str(collab.body["messages"][-1]["content"])
+    # 配信文脈と日付は、道具のスレッドを越えて、協働先の設定文に届く。協働の道具の使い方は届かない。
+    system = str(collab.body["system"])
+    assert _MEMO in system and "## 現在日時" in system
+    assert "ask_character" not in system
     assert [t["name"] for t in collab.body["tools"]] == ["web_search_tool"]
     # 協働先の並列の禁止は、create_react_agent が bind し直さないので要求に残っている。
     assert collab.body["tool_choice"] == {"type": "auto", "disable_parallel_tool_use": True}
