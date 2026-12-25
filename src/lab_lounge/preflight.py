@@ -75,7 +75,7 @@ from uuid import uuid4
 
 from dotenv import dotenv_values
 
-from . import degradation
+from . import degradation, voice_paths
 
 EXIT_OK = 0
 EXIT_FAILED = 1
@@ -212,6 +212,9 @@ _NUMERIC_ENV = (
     # VOICEVOX の合成で読む（audio_query と synthesis の時間切れ。octamaid の合成のたびに読む）。
     ("L2_TTS_VOICEVOX_QUERY_TIMEOUT_SEC", float),
     ("L2_TTS_VOICEVOX_SYNTH_TIMEOUT_SEC", float),
+    # 声の道の見守りと、不調の帳簿で読む（voice_paths.py）。壊れた値でも止まらず既定に戻すので、書いた値が効かない。
+    ("L2_VOICE_HEALTH_INTERVAL_SEC", float),
+    ("L2_VOICE_RELAPSE_WINDOW_SEC", float),
     # VOICEPEAK の合成で読む。次の 2 つはワーカーのスレッドの中なので、例外で死ぬと合成の呼び出しが永久に待つ。
     ("L2_VOICEPEAK_RETRY_WAIT_SEC", float),
     ("L2_VOICEPEAK_MAX_RETRIES", int),
@@ -1240,6 +1243,10 @@ def _numeric_env_use(name: str, characters: list[Any] | None) -> tuple[bool, boo
         return _tts_engine_use("irodori_vd", characters)
     if name in ("L2_TTS_VOICEVOX_QUERY_TIMEOUT_SEC", "L2_TTS_VOICEVOX_SYNTH_TIMEOUT_SEC"):
         return _tts_engine_use("voicevox", characters)
+    if name in ("L2_VOICE_HEALTH_INTERVAL_SEC", "L2_VOICE_RELAPSE_WINDOW_SEC"):
+        # 見張る道（irodori と VOICEVOX）を、本物の TTS で使うときだけ読む。
+        uses = [_tts_engine_use(provider, characters) for provider in ("irodori_vd", "voicevox")]
+        return any(used for used, _ in uses), any(required for _, required in uses)
     if name.startswith("L2_VOICEPEAK_"):
         return _tts_engine_use("voicepeak", characters)
     if name == "L2_VAD_AGGRESSIVENESS":
@@ -2502,6 +2509,8 @@ def check_pipeline(
 
     mark = capture.mark()
     degraded_before = degradation.snapshot()
+    # 声の失敗は、ターンの番号があるときだけ数えられ、帯に出る。進めないと、点検が声の失敗を見落とす。
+    voice_paths.begin_turn()
     started = time.monotonic()
     try:
         result = _with_deadline(
@@ -2631,6 +2640,7 @@ def check_collab(
 
     mark = capture.mark()
     degraded_before = degradation.snapshot()
+    voice_paths.begin_turn()  # check_pipeline と同じ理由
     started = time.monotonic()
     set_ask_character_context(
         on_tts_chunk=collect_chunk,

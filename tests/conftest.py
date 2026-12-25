@@ -13,7 +13,7 @@ conftest.py — テストを実環境から切り離す共通設定
 
 ほかに、次のものもここで用意する:
   - AIBYSS_SCHEMA_PATH を兄弟の aibyss-workspace から解決し、validator のキャッシュをテストごとに捨てる
-  - bus、degradation（劣化の数え方）、OBS モジュールの状態をテストごとに捨てる
+  - bus、degradation（劣化の数え方）、voice_paths（声の道の状態）、OBS モジュールの状態をテストごとに捨てる
 """
 
 import asyncio
@@ -324,6 +324,19 @@ def reset_degradation_state():
     degradation.reset()
     yield
     degradation.reset()
+
+
+@pytest.fixture(autouse=True)
+def reset_voice_paths_state():
+    """声の道 (voice_paths) の状態を、テストの前後で消す。見守りのスレッドが残っていれば止める。
+
+    WHY: ターンの番号、印、帳簿はモジュールの状態なので、残ると次のテストの 1 回目の失敗が
+         「2 人目の失敗」になり、判定が変わる。
+    """
+    from lab_lounge import voice_paths
+    voice_paths.reset()
+    yield
+    voice_paths.reset()
 
 
 @pytest.fixture(autouse=True)

@@ -6,7 +6,7 @@ edge-tts / mutagen がインストールされていなくても動作する。
 """
 
 import pytest
-from unittest.mock import MagicMock
+from unittest.mock import ANY, MagicMock
 
 import lab_lounge.tts as tts_mod
 from lab_lounge.tts import TTSResult, synthesize
@@ -40,7 +40,7 @@ class TestSynthesize:
             mp.setitem(tts_mod._PROVIDERS, "edge_tts", mock_fn)
             result = synthesize("テスト", provider="edge_tts", voice="ja-JP-NanamiNeural")
         mock_fn.assert_called_once_with(
-            "テスト", voice="ja-JP-NanamiNeural", output_dir="./data/audio"
+            "テスト", voice="ja-JP-NanamiNeural", output_dir="./data/audio", on_chunk_ready=ANY
         )
         assert result == FAKE_TTS_RESULT
 
@@ -50,7 +50,7 @@ class TestSynthesize:
         with pytest.MonkeyPatch.context() as mp:
             mp.setitem(tts_mod._PROVIDERS, "voicevox", mock_fn)
             result = synthesize("テスト", provider="voicevox", voice="3")
-        mock_fn.assert_called_once_with("テスト", voice="3", output_dir="./data/audio")
+        mock_fn.assert_called_once_with("テスト", voice="3", output_dir="./data/audio", on_chunk_ready=ANY)
         assert result == FAKE_TTS_RESULT
 
     def test_returns_tts_result_instance(self):
@@ -109,7 +109,7 @@ class TestSynthesize:
             mp.setitem(tts_mod._PROVIDERS, "edge_tts", mock_fn)
             synthesize("テスト", provider="edge_tts", voice="ja-JP-NanamiNeural", output_dir="/custom/audio")
         mock_fn.assert_called_once_with(
-            "テスト", voice="ja-JP-NanamiNeural", output_dir="/custom/audio"
+            "テスト", voice="ja-JP-NanamiNeural", output_dir="/custom/audio", on_chunk_ready=ANY
         )
 
     def test_kwargs_forwarded_to_provider(self):
@@ -125,6 +125,7 @@ class TestSynthesize:
             voice="ja-JP-NanamiNeural",
             output_dir="./data/audio",
             speaker="Nanami",
+            on_chunk_ready=ANY,  # チャンクの数を数える包み（声の道の判定に使う）。いつも渡す
         )
 
     def test_edge_tts_import_error_without_package(self):

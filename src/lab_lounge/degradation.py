@@ -47,7 +47,7 @@ logger = logging.getLogger(__name__)
 # system.degraded の type。V2 はこの type だけを /status の帯に使う。
 EVENT_TYPE = "system.degraded"
 
-# 劣化の種類（payload.kind）。V2 と WS の例（specs/examples/system.degraded*.json）と同じ 10 種。
+# 劣化の種類（payload.kind）。V2 が受け取る種類と同じ 13 種。V2 は、知らない種類を捨てる。
 KINDS: tuple[str, ...] = (
     "router_none",       # router の LLM（宛先・意図・承認の判定）が答えを返さなかった
     "filler_none",       # filler の LLM（待ち時間の独り言）が答えを返さなかった
@@ -55,10 +55,14 @@ KINDS: tuple[str, ...] = (
     "collab_error",      # 協働（ask_character）の相手が答えられなかった
     "empty_response",    # 話す本文が空のまま生成が終わった
     "refusal",           # モデルが応答を拒んだ
-    "tts_error",         # 音声合成に失敗した
+    "tts_error",         # 音声合成に失敗した（voice_paths が見張らない声だけ。VOICEPEAK など）
     "pipeline_error",    # ターンが例外で終わった（run_loop の最後の砦）
     "publish_fail",      # Redis への publish に失敗した
     "obs_disconnected",  # OBS に繋がらない
+    # 声の道の 3 種。出し入れするのは voice_paths だけ（ほかの所から record_* を呼ばない）。
+    "voice_studio_down",    # スタジオのマイク（irodori）が不調。model は irodori_vd
+    "voice_sender_down",    # オクタメイドの送り出し（VOICEVOX）が不調。model は voicevox
+    "voice_studio_missed",  # スタジオのマイクが、一人の声だけ拾えない。model は声のキー（キャラの slug）
 )
 _KIND_SET = frozenset(KINDS)
 

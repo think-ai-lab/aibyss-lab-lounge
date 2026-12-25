@@ -6,6 +6,7 @@ tts.py — TTS アダプタ
   - provider 切替しやすい構造にする（llm.py と同構造）
   - synthesize() は TTSResult を返す
   - pipeline.py から呼ばれる
+  - 合成 1 回ごとの成功と失敗を voice_paths へ渡す（声の道の状態と帯は、そちらが決める）
 
 【対応 provider】
   "edge_tts"  : Microsoft Edge TTS (edge-tts パッケージ必要)
@@ -35,6 +36,8 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from . import voice_paths
 
 logger = logging.getLogger(__name__)
 
@@ -119,6 +122,14 @@ def _mp3_duration_ms(filepath: Path) -> int | None:
 
 
 # ─── VOICEVOX adapter ────────────────────────────────────────────
+
+def _voicevox_url() -> str:
+    """VOICEVOX Engine の土台の URL を返す (L2_TTS_VOICEVOX_URL で上書き可)。合成と、声の道の見守りが使う。
+
+    末尾の / は落とさない (付いていると合成は //audio_query へ送る。起動の点検が WARN で知らせる)。
+    """
+    return os.environ.get("L2_TTS_VOICEVOX_URL", "http://127.0.0.1:15021")
+
 
 def _generate_voicevox_single_file(
     text: str,
@@ -210,7 +221,7 @@ def _call_voicevox(
         on_chunk_ready:  チャンク生成完了時コールバック
             (audio_url: str, chunk_text: str, is_last: bool, speaker: str) -> None
     """
-    voicevox_url = os.environ.get("L2_TTS_VOICEVOX_URL", "http://127.0.0.1:15021")
+    voicevox_url = _voicevox_url()
     try:
         speaker_id = int(voice)
     except ValueError as exc:
@@ -1526,6 +1537,17 @@ def provider_uses_emotion_json(provider: str) -> bool:
     return provider in _EMOTION_JSON_PROVIDERS
 
 
+def _spoken_chars(text: str) -> int:
+    """読み上げる文字数を返す（ログ用）。JSON の応答なら、本文だけを数える。
+
+    読めなければ、渡された文字列の長さ（ログのための値なので、ここで合成を止めない）。
+    """
+    try:
+        return len(_parse_voicepeak_json(text)[0])
+    except Exception:  # noqa: BLE001
+        return len(text)
+
+
 # ─── 公開 API ────────────────────────────────────────────────────
 
 def synthesize(
@@ -1534,41 +1556,63 @@ def synthesize(
     provider: str = "voicevox",
     voice: str,
     output_dir: str = "./data/audio",
+    kind: str = "other",
+    on_chunk_ready=None,
     **kwargs,
 ) -> TTSResult:
     """
-    テキストを音声合成して TTSResult を返す。
+    テキストを音声合成して TTSResult を返す。すべての声が通る、ただ 1 つの入口。
+
+    成功と失敗は voice_paths へ渡す（声の道の判定、帯、VOICE SYNTH のログ）。失敗は、もとの例外のまま上げる。
+    見張る道（irodori_vd と voicevox）の失敗なら、voice_paths.failure_of(exc) で判定を読める。
 
     Args:
-        text:       合成するテキスト
-        provider:   TTS プロバイダ（"edge_tts" or "voicevox"）
-        voice:      音声識別子（provider 依存。edge_tts は "ja-JP-NanamiNeural" など）
-        output_dir: 音声ファイルの保存先ディレクトリ
-        **kwargs:   provider 固有のオプション（speaker 等）
+        text:           合成するテキスト
+        provider:       TTS プロバイダ（"edge_tts" or "voicevox"）
+        voice:          音声識別子（provider 依存。edge_tts は "ja-JP-NanamiNeural" など）
+        output_dir:     音声ファイルの保存先ディレクトリ
+        kind:           合成の用途（voice_paths.KINDS）。"main" は話し手の本編、"filler" はフィラーなど
+        on_chunk_ready: チャンクができるたびに呼ぶ関数。チャンクの数を数える包みを付けて provider へ渡す
+                        （None でも包みは渡す。途中で切れたのか、最初から作れなかったのかを見分けるため）
+        **kwargs:       provider 固有のオプション。speaker はキャラの slug で、声の道が「だれの声か」を見分ける
+                        キーにもなる（無ければ voice を使う）
 
     Returns:
         TTSResult
 
     Raises:
-        ValueError:  未対応 provider、または voice が不正
-        ImportError: provider のパッケージが未インストール (edge_tts のみ)
+        ValueError:           未対応 provider、または voice が不正
+        ImportError:          provider のパッケージが未インストール (edge_tts のみ)
+        VoicePathUnavailable: 見守りで応答の無い道。合成は試していない
     """
-    fn = _PROVIDERS.get(provider)
-    if fn is None:
-        supported = ", ".join(f'"{p}"' for p in _PROVIDERS)
-        raise ValueError(
-            f"未対応の provider: {provider!r}。対応プロバイダ: {supported}"
-        )
-
-    # 並行 / バックグラウンド合成中に「誰の何を合成中か」を即座に追えるよう、
-    # speaker と text 先頭をログに含める。
-    speaker_for_log = kwargs.get("speaker") or "(unknown)"
-    text_preview = text if len(text) <= 40 else text[:40] + "…"
-    logger.info(
-        "TTS 開始: speaker=%s provider=%s voice=%s text_len=%d text=%r",
-        speaker_for_log, provider, voice, len(text), text_preview,
+    attempt = voice_paths.Attempt(
+        provider=provider, voice=kwargs.get("speaker") or voice, kind=kind, chars=_spoken_chars(text),
     )
-    result: TTSResult = fn(text, voice=voice, output_dir=output_dir, **kwargs)
+    try:
+        fn = _PROVIDERS.get(provider)
+        if fn is None:
+            supported = ", ".join(f'"{p}"' for p in _PROVIDERS)
+            raise ValueError(
+                f"未対応の provider: {provider!r}。対応プロバイダ: {supported}"
+            )
+        attempt.check_available()
+
+        # 並行 / バックグラウンド合成中に「誰の何を合成中か」を即座に追えるよう、
+        # speaker と text 先頭をログに含める。
+        speaker_for_log = kwargs.get("speaker") or "(unknown)"
+        text_preview = text if len(text) <= 40 else text[:40] + "…"
+        logger.info(
+            "TTS 開始: speaker=%s provider=%s voice=%s text_len=%d text=%r",
+            speaker_for_log, provider, voice, len(text), text_preview,
+        )
+        result: TTSResult = fn(
+            text, voice=voice, output_dir=output_dir,
+            on_chunk_ready=attempt.counting(on_chunk_ready), **kwargs,
+        )
+    except Exception as exc:
+        attempt.failed(exc)
+        raise
+    attempt.succeeded()
     # audio_url は file:///T:/Users/... のような絶対パスになるため、配信中の
     # コンソール表示でユーザーディレクトリが漏れないようファイル名のみログ
     audio_filename = result.audio_url.rsplit("/", 1)[-1] if result.audio_url else ""

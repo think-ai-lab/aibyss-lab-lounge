@@ -144,6 +144,8 @@ cp .env.example .env   # 既定値のまま動作する。秘匿値（API キー
 | `L2_USE_REAL_TTS` | `false` | `true` で real TTS を呼ぶ |
 | `L2_TTS_PROVIDER` | `voicevox` | 既定 TTS プロバイダ（`edge_tts` / `voicevox` / `voicepeak` / `irodori_vd`）。キャラ単位は `characters.py` で定義 |
 | `L2_TTS_IRODORI_URL` | `http://127.0.0.1:18080` | irodori サイドカーの URL（[`sidecar/`](sidecar/README.md)） |
+| `L2_VOICE_HEALTH_INTERVAL_SEC` | `5` | 声の道（irodori サイドカーと VOICEVOX）が応答しているかを見る間隔（秒）。`L2_USE_REAL_TTS=true` のときだけ動く |
+| `L2_VOICE_RELAPSE_WINDOW_SEC` | `180` | 声の道が直ってから、この秒数以内にまた壊れたら「同じ不調の続き」とみなす。`0` で、毎回新しい不調とみなす |
 | `L2_IRODORI_VOICES_JSON` / `L2_IRODORI_READINGS_JSON` | `reference_voices/voices.json` / `…/readings.json` | irodori 設定の正典 / 読み辞書（読みが欠損でも動作） |
 | `L2_USE_REAL_STT` | `false` | `true` で real STT を呼ぶ |
 | `L2_STT_PROVIDER` | `faster-whisper` | STT プロバイダ（`openai` / `faster-whisper` / `sherpa-onnx`） |
@@ -707,6 +709,7 @@ aibyss-lab-lounge/
     events.py             # Event Envelope ビルダー + スキーマ検証
     bus.py                # Redis Streams publisher (XADD)
     degradation.py        # 劣化（LLM / TTS / Redis などの失敗の連続）を数え、system.degraded で V2 の /status に知らせる
+    voice_paths.py        # 声の道（irodori と VOICEVOX）の状態。不調と回復の判定、見守り、直ったかを試す合成、声の帯
     pipeline.py           # utterance/llm/tts を順に発行
     graph.py              # LangGraph（simple node ｜ ReAct agent）
     llm.py / stt.py / tts.py    # LLM / STT / TTS アダプタ（複数プロバイダ）

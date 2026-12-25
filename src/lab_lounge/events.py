@@ -541,9 +541,9 @@ def build_system_degraded(
     V2 は種類ごとに最新の状態を持ち、count 0 か 180 秒の更新の無さで帯を消す。OBS の吹き出しには出さない。
 
     Args:
-        kind:   劣化の種類（degradation.KINDS の 10 種のどれか）
+        kind:   劣化の種類（degradation.KINDS の 13 種のどれか）
         count:  連続の回数（0 以上の int）。**0 は回復**
-        model:  失敗した呼び出しのモデル ID。英数字と ``.-_:/`` だけの 64 字までに整え、合わなければ null
+        model:  失敗した呼び出しのモデル ID（声の道の 3 種では、TTS の provider か声のキー）。英数字と ``.-_:/`` だけの 64 字までに整え、合わなければ null
         status: HTTP の status（100〜599 の int）。それ以外は null
 
     payload は上の 4 項目だけ（例外の本文は入れない。C2 の正史に残るため）::
@@ -551,7 +551,7 @@ def build_system_degraded(
         {"kind": "router_none", "count": 3, "model": "claude-haiku-4-5", "status": 429}
 
     Raises:
-        ValueError: kind が 10 種のどれでもない、または count が 0 以上の int でない
+        ValueError: kind が 13 種のどれでもない、または count が 0 以上の int でない
                     （呼び出し側の誤り。degradation.py は正しい値しか渡さない）
     """
     if kind not in _DEGRADED_KINDS:
