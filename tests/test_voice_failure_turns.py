@@ -257,6 +257,45 @@ class TestFirstNotice:
         show.think = lambda: (_breaks("mimi"), _until(lambda: _DOWN[0] in show.heard)) and "まとめますわ。"
         assert show.run("mimi") == [*_DOWN, *_REMARK]
 
+    def test_only_once_when_both_start_together(self, show):
+        """待つ間の知らせが作り始める前に、本編が失敗した。後から作り始めて、同じ一言を先に言ってしまわない。"""
+        calls = []
+        show.fail["mimi"] = _NO_SERVER
+        # 1 回目の合成（本編が失敗した側の一言）だけを遅くする
+        show.at_synth["octamaid"] = lambda: calls.append(1) or (len(calls) == 1 and time.sleep(0.5))
+        # 間は、もう空いている。言うと決めれば、すぐに言える
+        show.think = lambda: time.sleep(voice_notices.QUIET_BEFORE_NOTICE_SEC + 0.1) or "まとめますわ。"
+        assert show.run("mimi") == [*_DOWN, *_REMARK]
+
+    def test_no_pause_in_the_middle(self, show, monkeypatch):
+        """間を置くのは、一言の前だけ。"""
+        monkeypatch.setattr(voice_notices, "QUIET_BEFORE_NOTICE_SEC", 0.5)
+        show.think = lambda: self._until_told(show) or "まとめますわ。"
+        show.run("mimi")
+        assert show.pauses[_DOWN[1]] == 0
+
+    def test_a_frozen_octamaid_does_not_hold_the_turn(self, show, monkeypatch):
+        """知らせの合成が固まったら、上限で見切って、答えの側の知らせへ進む。"""
+        monkeypatch.setattr(run_loop, "_SIDE_VOICE_WAIT_SEC", 0.2)
+        calls, release, took = [], threading.Event(), []
+        show.fail["mimi"] = _NO_SERVER
+        show.at_synth["octamaid"] = lambda: calls.append(1) or (len(calls) == 1 and release.wait(timeout=6))
+        show.think = lambda: (_breaks("mimi"), _until(lambda: calls)) and "まとめますわ。"
+        started = time.monotonic()
+        heard = show.run("mimi")
+        took.append(time.monotonic() - started)
+        release.set()
+        # 固まっていた分が、後のテストの最中に動かないように、終わるまで待つ
+        _until(lambda: not any(thread.name == "waiting-notice" for thread in threading.enumerate()))
+        assert heard == [*_DOWN, *_REMARK] and took[0] < 4
+
+    def test_the_path_is_back_but_this_voice_is_not(self, show, monkeypatch):
+        """一言のあとに道は直ったが、本人の声だけが作れなかった。起きたことは言い直さず、要点へ進む。"""
+        monkeypatch.setattr(voice_notices, "tell_voice_missed", lambda *args, **kwargs: pytest.fail("言い直した"))
+        show.fail["mimi"] = _BAD_VOICE
+        show.think = lambda: (self._until_told(show), _heals("chisame")) and "まとめますわ。"
+        assert show.run("mimi")[:3] == [*_DOWN, *_REMARK]
+
     def test_nobody_waits_for_a_notice_that_was_given_up(self, monkeypatch):
         """先に別の声が決まって言うのをやめた後は、作っている声が固まっていても、本編を待たせない。"""
         hold, making = threading.Event(), threading.Event()
@@ -551,6 +590,7 @@ class TestNothingToSay:
     def test_nothing_more_in_the_turn_that_told(self, show):
         show.think = lambda: (_breaks("mimi"), _until(lambda: _DOWN[-1] in show.heard)) and ""
         assert show.run("mimi") == _DOWN
+        assert show.done == [("octamaid", "スタジオのマイクが不調です。ミミ様の声が、地上に届いていません。")]
 
     def test_between_the_two_sentences(self, show):
         failed = threading.Event()
@@ -769,15 +809,29 @@ class TestRecovered:
 
     def test_the_queue_was_thrown_away_while_waiting(self, show, monkeypatch):
         """挙手の片づけが、「ここまで鳴り終わった」の目印まで捨てると、ターンが終わらなくなる。"""
-        queues, real = [], run_loop._run_playback_worker
+        queues, real, held = [], run_loop._run_playback_worker, []
         monkeypatch.setattr(run_loop, "_run_playback_worker", lambda q, **kwargs: queues.append(q) or real(q, **kwargs))
+
+        def is_waited_for(task):
+            """だれかが待っている目印（Event）か。帯を残すのをやめる目印は、捨てられてもターンは終わる。"""
+            return isinstance(getattr(task.get("_reached"), "__self__", None), threading.Event)
 
         def drained():
             queues[0].put({"_drain": True})
-            _until(lambda: any("_reached" in task for task in list(queues[0].queue)))
+            _until(lambda: any(is_waited_for(task) for task in list(queues[0].queue)))
 
+        def close():
+            held.append(True)
+            queues[0].put(None)
+
+        # 終わらなくなったら、列を閉じて、赤くして終わる
+        rescue = threading.Timer(5, close)
+        rescue.daemon = True
+        rescue.start()
         show.at_play[_ANSWER[0]] = drained
-        assert show.run("mimi") == _ANSWER
+        heard = show.run("mimi")
+        rescue.cancel()
+        assert heard == _ANSWER and not held
 
     def test_the_card_of_octamaid(self, show):
         _back("mimi")
@@ -890,6 +944,21 @@ class TestTheBandStaysWhileSpeaking:
         show.fail["mimi"], show.cut_after["mimi"] = _NO_SERVER, 1
         show.run("mimi")
         assert show.bands() == _STUDIO_BAND
+
+    def test_broken_again_while_the_answer_waits_for_the_notice(self, show, monkeypatch):
+        """答えの一切れは、先の一言が列に入り終わるのを待つ。その間の新しい失敗より前にできた声なので、帯は消さない。"""
+        waiting, real = threading.Event(), run_loop._WaitingNotice.give_way
+        monkeypatch.setattr(run_loop._WaitingNotice, "give_way", lambda self: waiting.set() or real(self))
+
+        def second_line():
+            assert waiting.wait(timeout=5)
+            _breaks("chisame")
+
+        show.at_chunk[_DOWN[1]] = second_line
+        show.at_chunk["mimi:二。"] = lambda: _until(lambda: "mimi:一。" in show.heard)  # 直ったと分かる前に、鳴り始める
+        show.think = lambda: (_breaks("mimi"), _until(lambda: _DOWN[0] in show.heard)) and "一。二。"
+        assert show.run("mimi")[:4] == [*_DOWN, "mimi:一。", "mimi:二。"]
+        assert show.screens["mimi:一。"] == _STUDIO_BAND
 
     @pytest.mark.parametrize("target, exc, teller, band", [
         ("octamaid", _NO_SERVER, "aruka", _SENDER_BAND),

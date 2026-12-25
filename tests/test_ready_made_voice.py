@@ -232,6 +232,21 @@ class TestWaitingFiller:
         assert "made" in stage.run()
         assert stage.prepare is not None and 40.0 <= stage.now < 40.2
 
+    def test_another_remark_made_after_the_stop_signal_is_not_played(self, stage, monkeypatch):
+        """2 本目の独り言ができるのと、止めの合図が重なった。本編や知らせの前に、余分な一言を挟まない。"""
+        real, made = filler._voice_remark, []
+
+        def voice(slug, text):
+            made.append(text)
+            if len(made) == 2:
+                stage.stop.set()
+            return real(slug, text)
+
+        monkeypatch.setattr(filler, "_voice_remark", voice)
+        stage.text = "考え中ですわ"
+        assert stage.run() == ["opener", "made", "bridge", "bridge"]
+        assert len(made) == 2
+
     def test_back_from_the_next_one_and_the_skipped_are_not_counted(self, stage):
         """途中で直れば、次の一声から鳴る。飛ばした分は、bridge の 2 回までの数に入らない。"""
         _break("mimi", _BAD_VOICE)
