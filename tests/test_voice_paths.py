@@ -786,10 +786,11 @@ class _Handler(BaseHTTPRequestHandler):
     """/health は 200、それ以外は 503 を返す。"""
 
     def do_GET(self):  # noqa: N802
+        # 返事より先に書き留める。テストの側は返事が届いた時点で seen を見るので、後にすると、遅い機械で間に合わない
+        self.server.seen.append(self.path)
         self.send_response(200 if self.path == "/health" else 503)
         self.send_header("Content-Length", "0")
         self.end_headers()
-        self.server.seen.append(self.path)
 
     def log_message(self, *args):
         pass
