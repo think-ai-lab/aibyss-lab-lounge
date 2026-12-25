@@ -237,7 +237,7 @@ def _call_voicevox(
     # octamaid 用に LLM JSON 全文をそのまま VOICEVOX に投入していたため、
     # `{} "response" :` 等の JSON syntax を音声合成 + bubble 表示する事象が発生
     # (= run_loop_20260516_070847.log で観察)。
-    # JSON でない / response field なしの場合は text そのまま返るため、後方互換維持。
+    # JSON でない場合も SAY 行だけになる (SAY: の無い文は、そのまま返る)。
     say_text, _emotion, _speed, _pose = _parse_voicepeak_json(text)
 
     # テキスト分割 (VOICEPEAK と同じロジック。140 字以内の短文は 1 チャンク)
@@ -327,6 +327,8 @@ def _extract_say_lines(text: str) -> str:
     (= 安全側挙動、既存挙動への regression なし)。
 
     複数 SAY: 行は半角スペースで連結 (= TTS で自然な間で発声)。
+
+    目印の無い行は捨てる。WHY: 設定文では LOG: が 2 行にわたることがあり、目印の無い行を SAY: の続きとは決められない。
     """
     lines = text.split("\n")
     say_contents: list[str] = []
@@ -356,6 +358,20 @@ def _as_int_or_none(value: object) -> int | None:
         return None
 
 
+# 声にできない応答の頭。切れた JSON、解釈できなかったコードブロック、エラー文。
+_UNSPEAKABLE_HEADS = ("{", "```", "エラー:")
+
+
+def _say_lines_of_plain(text: str) -> str:
+    """JSON として読めなかった応答から、声にする文を取り出す (SAY: の行。無ければ元のまま)。
+
+    WHY 声にできない応答は触らずに返す: 呼び出し側は、文の頭の「{」「```」「エラー:」で、声にできないと見分ける
+         (graph._unspeakable_reason、preflight)。その中に SAY: で始まる行があると、取り出した断片
+         (「…。", "pose": "neutral"}」など) がふつうの文に見え、そのまま読み上げてしまう。
+    """
+    return text if text.strip().startswith(_UNSPEAKABLE_HEADS) else _extract_say_lines(text)
+
+
 def _parse_voicepeak_json(
     text: str,
 ) -> tuple[str, dict[str, int] | None, int | None, str | None]:
@@ -370,6 +386,9 @@ def _parse_voicepeak_json(
     Phase 0.5-M: response field 抽出後、octamaid の "SAY: ...\\nLOG: ..." 形式から
     SAY 行のみ抽出する (= _extract_say_lines 経由、他キャラは影響なし)。
 
+    JSON でない応答でも、同じく SAY 行だけにする。WHY: 応答の型を渡すのは話し手のときだけで、協働の相手と、
+    型なしのフォールバックでは、octamaid は "SAY: ...\\nLOG: ..." をそのまま返す。画面用の LOG まで声になっていた。
+
     壊れた値でも例外にしない（呼び出し元は合成、HUD の本文、協働、filler など 10 か所ある）:
       - {"response": null} の本文は空文字にする。str(None) の「None」は読み上げられていた。
         空かどうかの判断は呼び出し側（graph の定型句、ask_character の空判定）に任せる。
@@ -377,7 +396,8 @@ def _parse_voicepeak_json(
 
     Returns:
         (say_text, emotion_dict_or_None, speed_or_None, pose_or_None)
-        JSON でない場合は (text, None, None, None) をそのまま返す。
+        JSON でない場合は (say_text, None, None, None)。say_text は SAY: の行だけにした文で、SAY: の行が無い
+        応答と、声にできない応答 (切れた JSON など) は元の text のまま。response の無い JSON も、元の text のまま。
     """
     import json as _json
 
@@ -403,10 +423,10 @@ def _parse_voicepeak_json(
     try:
         obj = _json.loads(raw)
     except (ValueError, TypeError):
-        return text, None, None, None
+        return _say_lines_of_plain(text), None, None, None
 
     if not isinstance(obj, dict) or "response" not in obj:
-        return text, None, None, None
+        return text, None, None, None  # 声にできないと、呼び出し側が見分ける (SAY: の行は入りえない)
 
     # null は str() すると「None」になる。空文字にして、読み上げの事故を断つ。
     say_text = "" if obj["response"] is None else str(obj["response"])

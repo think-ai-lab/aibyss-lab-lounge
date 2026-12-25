@@ -1445,6 +1445,20 @@ class TestDegradedPublisher:
             publisher("bubble.update", {})
 
 
+class TestTextOfTheCard:
+    """カードに出す文は、llm.final の応答から、声にした文だけを取り出したもの。"""
+
+    @pytest.mark.parametrize("text, expected", [
+        ('{"response": "まとめますわ。", "pose": "happy"}', "まとめますわ。"),
+        ("SAY: 棚から始めます。\nLOG: 状態=進行", "棚から始めます。"),
+        ("まとめますわ。", "まとめますわ。"),
+    ])
+    def test_only_what_was_voiced(self, text, expected):
+        from lab_lounge.run_loop import _extract_llm_response_text
+
+        assert _extract_llm_response_text([{"type": "llm.final", "payload": {"text": text}}]) == expected
+
+
 class TestQueueDegradedLine:
     """最後の砦 (Pipeline 失敗) で、キャラの定型句を再生キューへ渡す。"""
 

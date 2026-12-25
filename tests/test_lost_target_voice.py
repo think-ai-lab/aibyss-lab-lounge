@@ -89,7 +89,7 @@ def talk(monkeypatch, tmp_path):
             state.before[speaker]()
         if speaker in state.hold:
             assert state.hold[speaker].wait(timeout=10)
-        spoken = tts._extract_say_lines(tts._parse_voicepeak_json(text)[0])
+        spoken = tts._parse_voicepeak_json(text)[0]  # 本番の provider と同じ取り出し方
         parts = [part for part in re.split(r"(?<=。)", spoken) if part]
         for i, part in enumerate(parts):
             if speaker in state.fail and i == state.cut_after.get(speaker, 0):
@@ -245,6 +245,59 @@ class TestSenderDown:
         talk.cut_after["aruka"] = 1
         assert talk.once("mimi", "octamaid") == "first"
         assert scenes() == [("sender", "tell_voice_unheard")]
+
+
+class TestLinesForTheScreen:
+    """オクタメイドは、協働の相手のとき、JSON でなく「SAY: 読み上げる文」と「LOG: 画面用」の行で答える。
+
+    LOG は、声、再生の列、カード、話し手へ返す文のどこにも出さない。
+    """
+
+    _ANSWER = f"SAY: {_REMARK}\nLOG: 状態=進行 / 確度=高"
+
+    def _leaks(self, talk) -> list[str]:
+        """画面用の行が混ざった文（再生の列とカード）。"""
+        texts = [text for _, text in talk.chunks()] + [str(talk.manager.get_metadata("octamaid"))]
+        return [text for text in texts if any(mark in text for mark in ("LOG", "SAY", "状態=", "確度="))]
+
+    def test_heard(self, talk):
+        talk.answer = self._ANSWER
+        talk.turn("mimi")
+        reply = talk.ask("octamaid")
+        collab.wait_bg_tts_complete(_SESSION, timeout=5)
+        assert talk.chunks() == [("mimi", _INTRO), *_sentences("octamaid", _REMARK)]
+        assert talk.manager.get_metadata("octamaid")["text"] == _REMARK
+        assert self._leaks(talk) == []
+        assert _kind(reply) == "usual" and f"の応答】\n{_REMARK}\n\n" in reply and "状態=" not in reply
+
+    def test_not_heard(self, talk):
+        talk.answer = self._ANSWER
+        talk.fail["octamaid"] = _NO_SERVER
+        talk.turn("mimi")
+        reply = talk.ask("octamaid")
+        assert _kind(reply) == "first" and reply.endswith(f"オクタメイドの答え: {_REMARK}")
+        assert talk.manager.get_metadata("octamaid") == {"text": _REMARK, "voice": _NOT_HEARD}
+        assert self._leaks(talk) == [] and "状態=" not in talk.prompts[0][1]
+
+    def test_not_heard_and_nobody_can_tell(self, talk):
+        """だれも知らせないときの、いつもの文にも混ざらない。"""
+        talk.answer = self._ANSWER
+        talk.fail = {"octamaid": _NO_SERVER, "mimi": _NO_SERVER}
+        talk.turn("mimi")
+        reply = talk.ask("octamaid")
+        assert _kind(reply) == "old" and f"】\n{_REMARK}\n\n" in reply and "状態=" not in reply
+
+    def test_the_intro_by_octamaid(self, talk, monkeypatch):
+        """導入セリフも同じ。相手に渡す「こう語りかけました」の文にも入れない。"""
+        asked = []
+        monkeypatch.setattr(collab, "_generate_intro", lambda **kwargs: f"SAY: {_INTRO}\nLOG: 状態=質問")
+        monkeypatch.setattr(collab, "_run_collaboration_agent", lambda **kwargs: asked.append(str(kwargs)) or talk.answer)
+        talk.turn("octamaid")
+        talk.ask("chisame")
+        collab.wait_bg_tts_complete(_SESSION, timeout=5)
+        assert talk.chunks()[0] == ("octamaid", _INTRO)
+        assert self._leaks(talk) == []
+        assert f"「{_INTRO}」" in asked[0] and "状態=" not in asked[0]
 
 
 # ─── スタジオの一人の声だけが届かない ─────────────────────────────

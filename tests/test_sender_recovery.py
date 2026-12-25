@@ -85,7 +85,7 @@ def loop(monkeypatch, tmp_path):
         state.at_synth.get(speaker, lambda: None)()
         if speaker in state.fail:
             raise type(state.fail[speaker])(*state.fail[speaker].args)
-        spoken = tts._extract_say_lines(tts._parse_voicepeak_json(text)[0])
+        spoken = tts._parse_voicepeak_json(text)[0]  # 本番の provider と同じ取り出し方
         parts = [part for part in re.split(r"(?<=。)", spoken) if part]
         if speaker not in state.silent_provider:
             for i, part in enumerate(parts):

@@ -372,6 +372,48 @@ class TestParseVoicepeakJson:
         say, _, _, _ = tts_mod._parse_voicepeak_json(text)
         assert say == "わたくしからもよろしいかしら"
 
+    @pytest.mark.parametrize("text, expected", [
+        ("SAY: 棚から始めます。\nLOG: 状態=進行 / 確度=高", "棚から始めます。"),
+        ("MODE: solo\nSAY: 了解です。\nSAY: 次は検証です。\nLOG: 状態=進行\n確度=高", "了解です。 次は検証です。"),
+        # SAY: の行が無い文は、ほかのキャラの話も含めて、改行ごとそのまま
+        ("わたくしからも、\nよろしいかしら", "わたくしからも、\nよろしいかしら"),
+        ("LOG: 状態=待機", "LOG: 状態=待機"),
+        ("これは SAY: と書いてあるだけです。", "これは SAY: と書いてあるだけです。"),
+    ])
+    def test_plain_answer_keeps_only_the_say_lines(self, text, expected):
+        """JSON でない応答（協働の相手のオクタメイドや、型なしのフォールバック）も、声にするのは SAY の行だけ。"""
+        assert tts_mod._parse_voicepeak_json(text) == (expected, None, None, None)
+
+    @pytest.mark.parametrize("text", [
+        '{"response": "LOG: 状態=進行\nSAY: 棚から始めます。", "pose": "neutral',  # 途中で切れ、改行がそのまま入った JSON
+        '```json\n{"response": "\nSAY: 棚から始めます。\nLOG: 状態=進',
+        "エラー: 失敗しました\nSAY: 棚から始めます。",
+        '{"emotion": {"happy": 50}, "speed": 100}',  # response が無い
+    ])
+    def test_what_cannot_be_voiced_is_still_recognized(self, text):
+        """声にできない応答は、元のまま返る。断片だけを取り出すと、ふつうの文に見えて読み上げてしまう。"""
+        from lab_lounge.graph import _spoken_text, _unspeakable_reason
+        from lab_lounge.mcp_servers.ask_character import _collab_response_problem
+
+        assert tts_mod._parse_voicepeak_json(text)[0] == text
+        assert _unspeakable_reason(_spoken_text(text)) is not None
+        assert _collab_response_problem(text) is not None
+
+    def test_voicevox_is_given_only_the_say_lines(self, tmp_path, monkeypatch):
+        """VOICEVOX へ送る文と、再生の列に渡す文。"""
+        sent, chunks = [], []
+
+        def generate(text, **kwargs):
+            sent.append(text)
+            return 700, 24000
+
+        monkeypatch.setattr(tts_mod, "_generate_voicevox_single_file", generate)
+        tts_mod._call_voicevox(
+            "SAY: 棚から始めます。\nLOG: 状態=進行", voice="89", output_dir=str(tmp_path), speaker="octamaid",
+            on_chunk_ready=lambda url, text, is_last, slug: chunks.append(text),
+        )
+        assert sent == chunks == ["棚から始めます。"]
+
     def test_extract_say_lines_no_say_returns_text_unchanged(self):
         """_extract_say_lines 単体テスト: SAY: なしのテキストはそのまま。"""
         text = "通常の発話テキスト\n複数行も維持"

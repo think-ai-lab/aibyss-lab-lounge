@@ -60,7 +60,7 @@ def turn(monkeypatch, tmp_path):
     manager.subscribe(lambda slug, new, old, metadata: state.log.append(("card", slug, new.value)))
 
     def provider(text, *, voice, output_dir, speaker="", on_chunk_ready=None, **kwargs):
-        spoken = tts._extract_say_lines(tts._parse_voicepeak_json(text)[0])
+        spoken = tts._parse_voicepeak_json(text)[0]  # 本番の provider と同じ取り出し方
         chunks = [part for part in re.split(r"(?<=。)", spoken) if part]
         for i, chunk in enumerate(chunks):
             if speaker in state.fail and i == state.cut_after.get(speaker, 0):
@@ -338,7 +338,7 @@ class TestSenderDown:
         assert (done["character"], done["speaker"], done["text"]) == ("aruka", "aruka", _ARUKA_SAYS)
         assert turn.prompts[0].startswith("オクタメイドの声が、いま地上に届いていません。")
         assert turn.prompts[0].endswith(f"オクタメイドの答え: {_OCTAMAID_REMARK}")
-        assert turn.manager.get_metadata("octamaid") == {"text": _OCTAMAID_TEXT, "voice": _NOT_HEARD}
+        assert turn.manager.get_metadata("octamaid") == {"text": _OCTAMAID_REMARK, "voice": _NOT_HEARD}
         assert _bands() == {"voice_sender_down": "voicevox"}
 
         done = turn.run("octamaid")  # 2 回目からは、知らせたあとの文で、答えを伝える
@@ -358,7 +358,7 @@ class TestSenderDown:
         turn.reply["aruka"] = TimeoutError()
         assert _is_silent(turn.run("octamaid"), "octamaid")
         assert turn.chunks() == [] and not voice_paths.is_told("sender")
-        assert turn.manager.get_metadata("octamaid") == {"text": _OCTAMAID_TEXT, "voice": _NOT_HEARD}
+        assert turn.manager.get_metadata("octamaid") == {"text": _OCTAMAID_REMARK, "voice": _NOT_HEARD}
 
     def test_silent_without_aruka(self, turn, monkeypatch):
         """アルカを登録しない構成でも、ターンは落ちない。"""

@@ -110,8 +110,8 @@ def _extract_llm_response_text(events: list[dict]) -> str:
         if ev.get("type") == "llm.final":
             text_raw = ev.get("payload", {}).get("text", "")
             if text_raw:
-                # _parse_voicepeak_json は parse 失敗時 (= JSON でない / response 無し)
-                # でも (text, None, None, None) で元テキストをそのまま返す
+                # JSON でない応答でも、声にした文が返る (オクタメイドの "SAY: …\nLOG: …" なら SAY の行だけ。
+                # 目印の無い文は元のまま)
                 response_text, _, _, _ = _parse_voicepeak_json(text_raw)
                 return response_text or ""
             break

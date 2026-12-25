@@ -1099,13 +1099,12 @@ def _question_for_target(question: str, intro_response_text: str, *, caller_name
         ruka_name:           ルカの呼び方
     """
     from ..graph import _spoken_text
-    from ..tts import _extract_say_lines
 
     role = (
         f"あなたは今、{caller_name}から話を振られて答える役です。"
         f"あなたの答えは、そのままあなたの声で視聴者に流れ、そのあと{caller_name}が話を続けます。\n\n"
     )
-    intro = _extract_say_lines(_spoken_text(intro_response_text)).strip()
+    intro = _spoken_text(intro_response_text).strip()
     if not intro:
         return f"{role}{caller_name}からの質問です。{caller_name}に対して回答してください。\n質問: {question}"
     return (
@@ -1131,7 +1130,7 @@ def _format_collab_result_for_caller(
     (実走 run_loop_20260531_164001 で mimi step3 が ~128k トークン出力 → 数分フリーズ +
     巨額課金。対照: 同じ生 JSON を claude-sonnet は正常処理)。そこで _parse_voicepeak_json
     で response 本文のみ抽出し、クリーンな発話文を渡す。TTS / HUD 経路と同じ抽出器を再利用
-    し、非 JSON・エラー文字列はそのまま返るため後方互換 (octamaid SAY 形式・プレーン文も安全)。
+    し、プレーン文とエラー文字列はそのまま、octamaid の SAY / LOG 形式は SAY の行だけになる。
 
     Args:
         target_call_name: 協働先キャラの、caller (話し手) からの呼び方 (例 "ちさめ"。characters.get_call_name で引く)
