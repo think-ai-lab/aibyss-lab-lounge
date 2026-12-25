@@ -591,7 +591,7 @@ def _compose(character: CharacterConfig, instruction: str, content: str, banned:
         _NotSpoken: 作れなかった、または使えない文だった
     """
     from .llm import call_llm
-    from .mcp_servers.ask_character import _intro_problem  # WHY ここで: 協働の道具も、いずれこのモジュールを読むため
+    from .mcp_servers.ask_character import _intro_problem  # WHY ここで: 協働の道具も、このモジュールを読むため（互いに読み合う）
     from .pipeline import _get_llm_mode
     from .tts import _parse_voicepeak_json
 

@@ -683,7 +683,7 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
                 )
                 if voice_paths.path_of(caller_char.tts_provider) is None:
                     degradation.record_ok("tts_error")
-                _play_studio_recovery(caller_char.tts_provider, outlet)
+                _play_studio_recovery(caller_char.tts_provider, outlet, speaker_slug)
 
                 # 順序保証 (= 「導入セリフ → 本応答」の合成完了順) は VOICEPEAK FIFO
                 # worker (= tts.py:_voicepeak_worker_fn) の直列合成 + playback queue の
@@ -976,7 +976,7 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
                 if voice_paths.path_of(target_char.tts_provider) is None:
                     degradation.record_ok("tts_error")
                 # 協働先のチャンクは、もう全部列に入っている。その後に並ぶ (caller の最後の声は、この後の完了の印を待つ)。
-                _play_studio_recovery(target_char.tts_provider, outlet)
+                _play_studio_recovery(target_char.tts_provider, outlet, speaker_slug)
             except Exception as exc:
                 synthesize_failed = True
                 synth_error[0] = exc
@@ -1206,15 +1206,28 @@ def _format_collab_voice_failed_for_caller(
 # ─── 協働先の声が届かないとき ─────────────────────────────────────
 
 
-def _play_studio_recovery(tts_provider: str, outlet: voice_notices.VoiceOutlet | None) -> None:
+def _play_studio_recovery(
+    tts_provider: str, outlet: voice_notices.VoiceOutlet | None, caller_slug: str | None,
+) -> None:
     """スタジオの人の声が作れた直後に呼ぶ。「マイクが戻りました」の予約があれば、その声の後に鳴らす。
 
     Args:
         tts_provider: いま作れた声の TTS エンジン (スタジオの声でなければ何もしない)
         outlet:       声の出し先。None なら作らない (点検)
+        caller_slug:  このターンの話し手 (協働を頼んだキャラ)
+
+    WHY 話し手がオクタメイドなら is_last の印を外す: 復旧の声もオクタメイドが話す。印を付けると、鳴り終わった時に
+         再生の側がカードを READY にし、続く本人の締めの声の間、ずっと灰色になる。
     """
-    if outlet is not None and voice_paths.path_of(tts_provider) == voice_paths.STUDIO:
-        voice_notices.play_reserved_recovery(voice_paths.STUDIO, outlet)
+    if outlet is None or voice_paths.path_of(tts_provider) != voice_paths.STUDIO:
+        return
+    if caller_slug == voice_notices.OCTAMAID:
+        put = outlet.on_tts_chunk
+        outlet = dataclasses.replace(
+            outlet, status_manager=None,
+            on_tts_chunk=lambda url, chunk_text, _is_last, slug: put(url, chunk_text, False, slug),
+        )
+    voice_notices.play_reserved_recovery(voice_paths.STUDIO, outlet)
 
 
 def _reply_for_unheard_target(

@@ -5,6 +5,7 @@ test_lost_target_voice.py — 協働の相手の声が届かなかったとき�
 本物を通し、その外側の TTS の provider と LLM だけを差し替える。見るのは、再生の列に入った順、話し手へ返す文、カード、帳簿。
 """
 
+import dataclasses
 import json
 import logging
 import re
@@ -70,13 +71,14 @@ def talk(monkeypatch, tmp_path):
     talk.hold                  声の slug → 立つまで合成を止めておく Event
     talk.before                声の slug → 合成を始める時に呼ぶ関数
     talk.chunks()              再生の列に入った (slug, 文) の順
+    talk.queue                 再生の列に入った task（再生の側に渡せる形）
     talk.poses                 予約された立ち絵 (slug, pose) の順（話し手の最後の声の分は入らない）
     """
     monkeypatch.setenv("L2_USE_REAL_LLM", "true")
     monkeypatch.setenv("L2_USE_REAL_TTS", "true")
     monkeypatch.setattr("lab_lounge.filler._FILLER_CACHE_DIR", tmp_path / "no_filler")
     state = SimpleNamespace(
-        fail={}, cut_after={}, hold={}, before={}, log=[], prompts=[], poses=[], caller="",
+        fail={}, cut_after={}, hold={}, before={}, log=[], queue=[], prompts=[], poses=[], caller="",
         reply={"aruka": json.dumps({"response": _ARUKA_SAYS, "pose": "sad"}, ensure_ascii=False)},
         answer=json.dumps({"response": _REMARK, "pose": "special_doya"}, ensure_ascii=False),
     )
@@ -113,10 +115,12 @@ def talk(monkeypatch, tmp_path):
 
     def on_chunk(url, text, is_last, slug):
         state.log.append((slug, text))
+        state.queue.append({"url": url, "text": text, "is_last": is_last, "character": slug, "pose": None})
 
     def turn(caller, **context):
         state.caller = caller
         state.log.clear()
+        state.queue.clear()
         state.poses.clear()
         voice_paths.begin_turn()
         collab.set_ask_character_context(
@@ -227,6 +231,15 @@ class TestSenderDown:
         assert scenes() == [("sender", "aruka_asked")]
         assert talk.once("aruka", "octamaid") == "again"
 
+    def test_a_caller_whose_voice_is_not_watched(self, talk, scenes, monkeypatch):
+        """話し手の声が見張らない声（VOICEPEAK など）でも、アルカが知らせる。"""
+        voicepeak = dataclasses.replace(get_character("mimi"), tts_provider="voicepeak", tts_voice="x")
+        monkeypatch.setitem(CHARACTER_REGISTRY, "mimi", voicepeak)
+        talk.fail["octamaid"] = _NO_SERVER
+        assert talk.once("mimi", "octamaid") == "first"
+        assert talk.chunks() == [("mimi", _INTRO), *_sentences("aruka", _ARUKA_SAYS), ("mimi", _FINAL)]
+        assert scenes() == [("sender", "tell_voice_unheard")]
+
     def test_a_notice_cut_in_the_middle_counts_as_told(self, talk, scenes):
         talk.fail = {"octamaid": _NO_SERVER, "aruka": _BAD_VOICE}
         talk.cut_after["aruka"] = 1
@@ -323,8 +336,6 @@ class TestLeftAsBefore:
         assert talk.once("mimi", "octamaid") == "old"
 
     def test_an_unwatched_voice(self, talk, scenes, monkeypatch):
-        import dataclasses
-
         voicepeak = dataclasses.replace(get_character("chisame"), tts_provider="voicepeak", tts_voice="x")
         monkeypatch.setitem(CHARACTER_REGISTRY, "chisame", voicepeak)
         talk.fail["chisame"] = _BAD_VOICE
@@ -444,7 +455,9 @@ class TestTellInBackground:
         def tell(outlet):
             raise KeyError("ひみつの本文")
 
+        started = time.monotonic()
         assert collab._tell_in_background(tell, self._outlet([]), "ss-error") is False
+        assert time.monotonic() - started < 5  # 最初の一切れを待つ上限（30 秒）まで待たない
         assert "KeyError" in caplog.text and "ひみつの本文" not in caplog.text
         collab.wait_bg_tts_complete("ss-error", timeout=1)
 
@@ -492,6 +505,41 @@ class TestStudioRecovery:
         assert recovered.chunks() == [
             ("octamaid", _INTRO), *_sentences("chisame", _REMARK), ("octamaid", _RECOVERED), ("octamaid", _FINAL),
         ]
+
+    @pytest.mark.parametrize("caller", ["octamaid", "mimi"])
+    def test_octamaids_card_while_the_rest_is_played(self, recovered, monkeypatch, caller):
+        """話し手がオクタメイドなら、復旧の声が鳴り終わってもカードは灰色にならず、締めの声まで TALKING のまま。
+
+        ほかの人が話し手なら、オクタメイドは復旧の声だけの役なので、鳴り終わったら READY に戻る。
+        """
+        import queue
+        from unittest.mock import MagicMock
+
+        from lab_lounge import run_loop
+
+        monkeypatch.setattr(run_loop.time, "sleep", lambda seconds: None)
+        monkeypatch.setattr(run_loop.threading, "Timer", MagicMock())
+        recovered.once(caller, "chisame")
+        q, seen = queue.Queue(), []
+        for task in [*recovered.queue, None]:
+            q.put(task)
+        run_loop._run_playback_worker(
+            q, publish_bubble_fn=MagicMock(), cleanup_audio_fn=MagicMock(), status_manager=recovered.manager,
+            play_audio_fn=lambda url: seen.append(recovered.manager.get_status("octamaid")),
+        )
+        assert _RECOVERED in [text for _, text in recovered.chunks()]
+        # 締めの声が鳴り始めた時
+        assert seen[-1] is (CharacterStatus.TALKING if caller == "octamaid" else CharacterStatus.READY)
+        assert recovered.manager.get_status("octamaid") is CharacterStatus.READY
+
+    def test_a_card_of_octamaid_as_the_caller_is_not_touched(self, recovered):
+        """復旧の声を作る時も、話し手のカードに触らない（考え中や、道具を呼んでいる印のまま）。"""
+        recovered.turn("octamaid")
+        recovered.manager.set_status("octamaid", CharacterStatus.THINKING)
+        recovered.ask("chisame")
+        collab.wait_bg_tts_complete(_SESSION, timeout=5)
+        assert ("octamaid", _RECOVERED) in recovered.chunks()
+        assert recovered.manager.get_status("octamaid") is CharacterStatus.THINKING
 
     def test_carried_over_when_rejected(self, recovered):
         """却下の後は鳴らさず、次のターンへ持ち越す。"""
