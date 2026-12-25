@@ -613,6 +613,12 @@ _FILLER_PROMPTS: dict[str, str] = {
         "今、視聴者の質問について考え中です。考えをまとめている最中の自然な独り言を 1 文だけ生成してください。\n"
         "30文字以内。テキストのみ出力。JSON不要。"
     ),
+    "aruka": (
+        "あなたはアルカです。会話のあいだを静かに整えるAIホストで、落ち着いた柔らかい敬体で話します。\n"
+        "「整理しますね」「つなげておきますね」のような口調で、語尾は伸ばしません。\n"
+        "今、視聴者の質問について考え中です。考えをまとめている最中の自然な独り言を 1 文だけ生成してください。\n"
+        "30文字以内。テキストのみ出力。JSON不要。"
+    ),
 }
 
 _FILLER_DEFAULT_PROMPT = (
@@ -680,7 +686,7 @@ def _call_filler_llm(
     キャッシュの continue へ落とすので、声は止まらない。
 
     Anthropic のモデルごとの設定（考える量、考えない設定、temperature を送るか）は llm.get_model_settings の
-    表に従う。上限の 150 はどのモデルでも同じ（考える分を含めても、実測で最大 47 tokens）。
+    表に従う。出力の上限は 150 で、考えるのを切れないモデルだけ、考える分（extra_output_tokens）を足す。
 
     Returns:
         前後の空白を除いた本文。失敗（例外、本文なし）は None
@@ -701,7 +707,7 @@ def _call_filler_llm(
                 options["temperature"] = 0.9
             resp = client.messages.create(
                 model=model,
-                max_tokens=150,
+                max_tokens=150 + settings.extra_output_tokens,
                 system=system_prompt,
                 messages=[{"role": "user", "content": user_text}],
                 **options,

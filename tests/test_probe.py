@@ -487,7 +487,7 @@ class TestStreamContext:
 
 
 def test_persona_hashes_exist_for_every_measured_character():
-    for slug in probe.AGENT_CHARACTERS:
+    for slug in probe.AGENT_CHARACTERS + probe.NAMED_ONLY_CHARACTERS:
         hashes = probe.persona_hashes(slug)
         assert len(hashes["skills_sha"]) == 16 and (hashes["persona_sha"] is None or len(hashes["persona_sha"]) == 16)
 
@@ -563,6 +563,36 @@ class TestAgentCommandLine:
         assert probe.main([*base, "--llm", "bad"]) == probe.EXIT_USAGE
         assert probe.main([*base, "--tool-chars", "nope=1"]) == probe.EXIT_USAGE
         assert probe.main([*base, "--limit", "-1"]) == probe.EXIT_USAGE
+
+    @pytest.mark.parametrize("extra,expected", [
+        ([], ["mimi", "chisame", "sakura", "octamaid"]),
+        (["--characters", "aruka"], ["aruka"]),
+        (["--characters", "mimi,aruka"], ["mimi", "aruka"]),
+    ])
+    def test_aruka_is_measured_only_when_named(self, tmp_path, monkeypatch, extra, expected):
+        """アルカは名前を書いたときだけ測る。既定の 4 人は変わらない。"""
+        from lab_lounge import preflight
+
+        class Stop(Exception):
+            pass
+
+        seen = []
+
+        def stop(label, args, *, characters, **kwargs):
+            seen.append(characters)
+            raise Stop
+
+        monkeypatch.setattr(preflight, "prepare_env", lambda *args: None)
+        monkeypatch.setattr(preflight, "silence_side_outputs", lambda: None)
+        monkeypatch.setattr(probe.decision_log, "is_enabled", lambda: False)
+        monkeypatch.setattr(graph, "_is_tools_enabled", lambda: True)
+        monkeypatch.setattr(probe, "resolve_stream_context", lambda *args, **kwargs: (None, {}))
+        monkeypatch.setattr(probe, "agent_meta", stop)
+        args = probe.build_parser().parse_args(
+            ["agent", "--profile", "dev", "--label", "x", "--max-usd", "1", "--out-dir", str(tmp_path), *extra])
+        with pytest.raises(Stop):
+            probe._cmd_agent(args)
+        assert seen == [expected]
 
     def test_missing_utterances_are_refused(self, tmp_path, capsys):
         code = probe.main(["agent", "--profile", "dev", "--label", "x", "--max-usd", "1", "--out-dir", str(tmp_path),

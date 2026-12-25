@@ -1387,21 +1387,41 @@ def _check_readings(report: Report, characters: list[Any], *, with_pipeline: boo
         report.add("tts-config/readings", "WARN", "読み辞書がないか空です。英単語や固有名詞を誤読します")
 
 
+def _check_notice_providers(report: Report, characters: list[Any]) -> None:
+    """声の不調を知らせ合う 2 人（アルカとオクタメイド）の LLM の提供元が、分かれているかを確かめる。
+
+    WHY: オクタメイドの声が届かないときはアルカが、スタジオの声が届かないときはオクタメイドが知らせる。提供元が
+         同じだと、そこが止まったときに、答える役も知らせる役も一緒に止まる。声そのものは出るので WARN に留める。
+         ダミーの LLM では知らせを作らないので見ない。
+    """
+    from .pipeline import _get_llm_mode
+
+    if not _is_truthy(os.environ.get("L2_USE_REAL_LLM")):
+        return
+    providers = {c.slug: _get_llm_mode(c)[1] for c in characters if c.slug in ("aruka", "octamaid")}
+    if len(providers) == 2 and len(set(providers.values())) == 1:
+        report.add(
+            "voice-notice", "WARN",
+            f"アルカとオクタメイドの LLM が同じ提供元 ({providers['aruka']}) です。止まると、声の不調を知らせる役も一緒に止まります",
+        )
+
+
 def _check_filler_cache(report: Report, characters: list[Any]) -> None:
-    """配信に出るキャラの filler の opener の WAV があるかを確かめる。
+    """filler を鳴らすキャラの opener の WAV があるかを確かめる。
 
     WHY: run_filler_loop は opener がないと LLM を呼ぶ前に終わるので、--paid の filler の行が PASS でも、
          応答を待つ間は無音になる。WAV は git に入らず自動でも作られないので、新しい環境では必ずこの状態に
          なる。主機能は動くので WARN に留める。ダミーの TTS は応答の音声を作らず待ち時間もないので見ない。
     """
-    from .filler import is_filler_enabled, select_filler_path
+    from .filler import is_filler_enabled, load_filler_phrases, select_filler_path
 
     if not is_filler_enabled() or not _is_truthy(os.environ.get("L2_USE_REAL_TTS")):
         return
-    # 別枠のキャラは見ない。ルーティングされないか、フレーズの定義がなく WAV を作れない。
+    # 別枠のキャラは、opener の言葉が書かれているときだけ見る。言葉がなければ、WAV を作れない（鳴らさないと決めたキャラ）。
     missing = [
         character.slug for character in characters
-        if character.slug in REQUIRED_CHARACTERS and select_filler_path(character.slug, "opener")[0] is None
+        if (character.slug in REQUIRED_CHARACTERS or load_filler_phrases(character.slug).opener)
+        and select_filler_path(character.slug, "opener")[0] is None
     ]
     if missing:
         report.add(
@@ -1725,6 +1745,7 @@ def run_static(
     run("persona", _check_personas, characters)
     run("tts-config", _check_tts_config, characters, capture, with_pipeline=with_pipeline)
     run("tts-config/readings", _check_readings, characters, with_pipeline=with_pipeline)
+    run("voice-notice", _check_notice_providers, characters)
     run("filler-cache", _check_filler_cache, characters)
     run("rag/index", _check_kb_index)
     run("url", _check_endpoints, characters)

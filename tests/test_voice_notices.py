@@ -435,7 +435,7 @@ class TestStops:
         # 帯は、声の道の側が出す
         assert set(degradation.snapshot()) == {"voice_studio_missed"}
 
-    def test_broken_display_does_not_stop_the_voice(self, model, providers, stage):
+    def test_broken_display_does_not_stop_the_voice(self, model, providers, stage, caplog):
         def broken(*args, **kwargs):
             raise RuntimeError("表示の失敗")
 
@@ -445,6 +445,8 @@ class TestStops:
         )
         assert vn.tell_voice_unheard("octamaid", "mimi", outlet).reason is None
         assert len(stage.chunks) == 2
+        # 例外は型の名前だけ。文には、渡した中身が混ざることがある。
+        assert "RuntimeError" in caplog.text and "表示の失敗" not in caplog.text
 
     def test_only_the_output_dir_is_required(self, model, providers, tmp_path):
         assert vn.tell_voice_unheard("octamaid", "mimi", vn.VoiceOutlet(str(tmp_path))).spoken

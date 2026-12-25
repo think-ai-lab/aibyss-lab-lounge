@@ -212,6 +212,13 @@ CHARACTER_REGISTRY: dict[str, CharacterConfig] = {
         tts_provider="irodori_vd",
         tts_voice="aruka",
         system_prompt_file="system_aruka.txt",
+        # WHY 提供元をオクタメイド (既定は OpenAI) と分ける: オクタメイドの声が届かないときに知らせるのは
+        #   アルカ、スタジオの声が届かないときはオクタメイド。同じ提供元だと、そこが止まったときに、知らせる役が
+        #   2 人とも黙る (同じになると、起動前の点検が WARN で知らせる)。モデルは、応答を読み比べて選んだ。
+        llm_provider="anthropic",
+        llm_model="claude-sonnet-5-6",
+        # 必ず書く: 協働の導入セリフは、空だと既定の "gpt-5.4-mini" を、このキャラの提供元 (anthropic) へ送ってしまう。
+        filler_model="claude-sonnet-5-6",
         porcupine_model=None,
         aliases=["アルカ", "Aルカ", "アルカさん"],
         # アルカは emotion パラメータを持たない（LLM 出力は {speed, pose, response}）。

@@ -696,6 +696,9 @@ def _cmd_raw(args: argparse.Namespace) -> int:
 # ─── agent ───────────────────────────────────────────────────────
 
 AGENT_CHARACTERS = ("mimi", "chisame", "sakura", "octamaid")
+# --characters に名前を書いたときだけ測るキャラ。
+# WHY 既定に入れない: 既定の 4 人の費用と時間を、これまでの回とそのまま比べられるようにするため。
+NAMED_ONLY_CHARACTERS = ("aruka",)
 
 # 道具の定型の応答の長さ（文字数）の既定。WHY: 道具の応答の長さは、次の step の入力 tokens と時間に効く。
 # 実の検索（web_search）は長く、記憶（retrieve_memory）は中くらい、他キャラの返答（ask_character）は短い。
@@ -1163,8 +1166,9 @@ def _cmd_agent(args: argparse.Namespace) -> int:
         emit("--label は英数字と _.- で 64 字までにしてください")
         return EXIT_USAGE
     characters = [c for c in args.characters.split(",") if c] if args.characters else list(AGENT_CHARACTERS)
-    if not characters or any(c not in AGENT_CHARACTERS for c in characters):
-        emit(f"--characters は {', '.join(AGENT_CHARACTERS)} のいくつかをコンマ区切りで指定してください")
+    allowed = AGENT_CHARACTERS + NAMED_ONLY_CHARACTERS
+    if not characters or any(c not in allowed for c in characters):
+        emit(f"--characters は {', '.join(allowed)} のいくつかをコンマ区切りで指定してください")
         return EXIT_USAGE
     try:
         lengths = parse_tool_chars(args.tool_chars)
@@ -1484,7 +1488,8 @@ def build_parser() -> argparse.ArgumentParser:
     agent.add_argument("--profile", choices=("dev", "prod"), required=True)
     agent.add_argument("--label", required=True, help="実行の名前（英数字と _.- で 64 字まで）")
     agent.add_argument("--max-usd", type=float, required=True, help="この実行の上限（同じ名前の過去の分を含む）")
-    agent.add_argument("--characters", default="", help=f"コンマ区切り（既定は {','.join(AGENT_CHARACTERS)}）")
+    agent.add_argument("--characters", default="", help=f"コンマ区切り（既定は {','.join(AGENT_CHARACTERS)}。"
+                            f"{','.join(NAMED_ONLY_CHARACTERS)} は名前を書いたときだけ）")
     agent.add_argument("--limit", type=int, default=0, help="発話を先頭から N 本だけ流す（少数で試す用）")
     agent.add_argument("--gap-sec", type=float, default=2.0, help="呼び出しの間（秒）。既定 2")
     agent.add_argument("--llm", default=None, help="全キャラのモデルを provider:model で差し替える（食べ比べ用）")

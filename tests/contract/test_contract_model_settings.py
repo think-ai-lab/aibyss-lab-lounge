@@ -36,6 +36,8 @@ _EXPECTED = {
     "claude-sonnet-5-6": (None, "provider"),
 }
 _MODELS = list(_EXPECTED)
+# つなぎの言葉の出力の上限が、ふだん（150）と違うモデル。考えるのを切れないので、考える分を足す。
+_FILLER_MAX_TOKENS = {"claude-sonnet-5-6": 150 + 1024}
 # Agent を流すキャラ。モデルは引数で渡すので、登録のモデルは使わない。
 _SLUG = "sakura"
 _PROMPT = "あなたはテストのキャラです。"
@@ -99,6 +101,7 @@ def test_agent_sends_the_table_and_gets_a_structured_reply(agent_env, caplog, mo
     assert json.loads(result.text) == {"response": "こんにちは", "speed": 100, "pose": "neutral"}
     (sent,) = agent_env.llm.requests_for("anthropic", model)  # 1 回だけ = フォールバックへ流れていない
     _assert_settings(sent.body, model)
+    assert sent.body["max_tokens"] == 4096
     if _EXPECTED[model][1] == "provider":
         assert sent.body["output_config"]["format"]["schema"]["title"] == "SakuraResponse"
         assert "SakuraResponse" not in tool_schemas(sent)
@@ -121,13 +124,14 @@ def test_collaboration_agent_sends_the_table(agent_env, model):
 
     (sent,) = agent_env.llm.requests_for("anthropic", model)
     _assert_settings(sent.body, model)
+    assert sent.body["max_tokens"] == 4096
     assert set(tool_schemas(sent)) == {"web_search_tool"}, "Agent でなく単発の呼び出しになっている"
     assert sent.body["tool_choice"] == {"type": "auto", "disable_parallel_tool_use": True}
 
 
 @pytest.mark.parametrize("model", _MODELS)
 def test_single_calls_send_the_table(fake_llm, model):
-    """call_llm、filler、router の要求が通り、上限は今のまま変わらない。"""
+    """call_llm、filler、router の要求が通る。考える分を出力の上限に足すのは、Sonnet 5.6 の filler だけ。"""
     fake_llm.scene("anthropic", "ok", text="Mimi")
 
     assert call_llm("やあ", model=model, provider="anthropic", system_prompt=_PROMPT).text == "Mimi"
@@ -135,7 +139,7 @@ def test_single_calls_send_the_table(fake_llm, model):
     assert _call_router_llm(model, "宛先を判定してください。", "やあ") == "mimi"
 
     sent = fake_llm.requests_for("anthropic", model)
-    assert [r.body["max_tokens"] for r in sent] == [4096, 150, 20]
+    assert [r.body["max_tokens"] for r in sent] == [4096, _FILLER_MAX_TOKENS.get(model, 150), 20]
     for request in sent:
         _assert_settings(request.body, model)
 
@@ -151,13 +155,16 @@ def test_call_llm_prefers_what_the_caller_passes(fake_llm):
 
 
 def test_models_outside_the_table_get_no_settings():
-    """表にないモデルの設定は空。今のキャラのモデルはどれも表になく、名前は完全一致で引く。"""
-    current = {m for c in get_all_characters() for m in (c.llm_model, c.filler_model)}
+    """表にないモデルの設定は空。名前は完全一致で引く。今のキャラで、表にあるモデルを使うのはアルカだけ。"""
+    in_table = {c.slug for c in get_all_characters() if {c.llm_model, c.filler_model} & set(_EXPECTED)}
+    assert in_table == {"aruka"}
+    current = {m for c in get_all_characters() if c.slug not in in_table for m in (c.llm_model, c.filler_model)}
     for model in current | {"claude-haiku-4-5", "claude-opus-5-5", "claude-sonnet-5", "claude-sonnet-5-5-x"}:
         settings = get_model_settings(model)
         assert settings == ModelSettings(), model
         assert settings.request_options() == {}, model
         assert settings.send_temperature and not settings.native_structured_output, model
+        assert settings.extra_output_tokens == 0, model
 
 
 # ─── 考えた跡 ─────────────────────────────────────────────────────

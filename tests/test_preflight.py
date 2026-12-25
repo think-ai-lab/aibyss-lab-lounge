@@ -2037,10 +2037,23 @@ class TestFillerCacheRow:
     def test_the_hinted_script_exists(self):
         assert (_REPO_ROOT / "scripts" / "generate_filler_cache.py").is_file()
 
-    @pytest.mark.parametrize("slug", ["ruka", "aruka"])
-    def test_non_required_characters_are_not_reported(self, isolated, slug):
-        """ルーティングされないか、フレーズがなくて作れないキャラの行が毎回並ぶと、本物の警告が埋もれる。"""
-        assert self._report(slug).checks == []
+    def test_character_without_opener_lines_is_not_reported(self, isolated):
+        """鳴らす言葉がなくて WAV を作れないキャラの行が毎回並ぶと、本物の警告が埋もれる。"""
+        assert self._report("ruka").checks == []
+
+    @pytest.mark.parametrize("lines,reported", [("[opener]\nええと\n", True), ("[degraded]\n失礼しました\n", False)])
+    def test_optional_character_is_reported_once_opener_lines_exist(self, isolated, monkeypatch, tmp_path, lines, reported):
+        """必須でないキャラも、opener の言葉を書いたら見る。言葉だけ足して WAV を作り忘れると、黙ったままになるため。"""
+        from lab_lounge import filler
+
+        (tmp_path / "aruka.txt").write_text(lines, encoding="utf-8")
+        monkeypatch.setattr(filler, "_FILLER_PHRASES_DIR", tmp_path)
+        report = self._report("aruka")
+        assert [(c.name, c.status) for c in report.checks] == ([("filler-cache", "WARN")] if reported else [])
+        if reported:
+            assert "aruka" in report.checks[0].detail and report.exit_code() == preflight.EXIT_OK
+            self._put_opener("aruka")
+            assert self._report("aruka").checks == []
 
     def test_disabled_filler_has_no_row(self, isolated):
         os.environ["L2_FILLER_ENABLED"] = "false"
@@ -2051,6 +2064,32 @@ class TestFillerCacheRow:
         report = preflight.Report()
         preflight._check_filler_cache(report, [get_character("mimi")])
         assert report.checks == []
+
+
+class TestVoiceNoticeProviders:
+    """声の不調を知らせ合うアルカとオクタメイドの LLM は、提供元を分けておく。"""
+
+    def _report(self, *slugs):
+        report = preflight.Report()
+        preflight._check_notice_providers(report, [get_character(slug) for slug in slugs])
+        return report
+
+    def test_current_setting_is_split(self, isolated):
+        os.environ["L2_USE_REAL_LLM"] = "true"
+        assert self._report("aruka", "octamaid").checks == []
+
+    def test_same_provider_only_warns(self, isolated):
+        os.environ.update({"L2_USE_REAL_LLM": "true", "L2_LLM_PROVIDER": "anthropic"})  # オクタメイドは既定に従う
+        report = self._report("mimi", "aruka", "octamaid")
+        check = _status(report, "voice-notice")
+        assert check.status == "WARN" and "anthropic" in check.detail
+        assert report.exit_code() == preflight.EXIT_OK
+
+    @pytest.mark.parametrize("slugs,real", [(("octamaid",), "true"), (("aruka", "octamaid"), "false")])
+    def test_no_row_when_it_does_not_apply(self, isolated, slugs, real):
+        """片方だけを点検するときと、ダミーの LLM のときは見ない。"""
+        os.environ.update({"L2_USE_REAL_LLM": real, "L2_LLM_PROVIDER": "anthropic"})
+        assert self._report(*slugs).checks == []
 
 
 class TestHandraiseFlagDrift:
@@ -2150,7 +2189,8 @@ class TestMainWiring:
 class TestRunStaticWiring:
     @pytest.mark.parametrize("name", [
         "_check_versions", "_check_imports", "_check_keys", "_check_flags", "_check_env_quoting", "_check_numeric_env",
-        "_check_real_modes", "_check_personas", "_check_tts_config", "_check_readings", "_check_filler_cache",
+        "_check_real_modes", "_check_personas", "_check_tts_config", "_check_readings", "_check_notice_providers",
+        "_check_filler_cache",
         "_check_kb_index", "_check_endpoints", "_check_stream", "_check_run_script_refusals", "_check_event_schema",
         "_check_stream_context", "_check_obs",
     ])
@@ -2441,6 +2481,7 @@ class TestStaticKeepsGoing:
         ("_check_personas", "persona"),
         ("_check_tts_config", "tts-config"),
         ("_check_readings", "tts-config/readings"),
+        ("_check_notice_providers", "voice-notice"),
         ("_check_filler_cache", "filler-cache"),
         ("_check_kb_index", "rag/index"),
         ("_check_endpoints", "url"),

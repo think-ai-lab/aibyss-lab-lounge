@@ -176,7 +176,7 @@ cp .env.example .env   # 既定値のまま動作する。秘匿値（API キー
 | `sakura` | 八重笠さくら | さくらさん | Anthropic `claude-sonnet-4-6` | irodori VoiceDesign（sakura） |
 | `octamaid` | オクタメイド | オクタメイド | 既定（OpenAI） | VOICEVOX（89 / Voidoll） |
 | `ruka` | 坂東ルカ | *(なし)* | 既定（OpenAI） | irodori VoiceDesign（ruka。声はまだ無い） |
-| `aruka` | アルカ（AIホスト） | アルカさん | 既定（OpenAI） | irodori VoiceDesign（aruka） |
+| `aruka` | アルカ（AIホスト） | アルカさん | Anthropic `claude-sonnet-5-6` | irodori VoiceDesign（aruka） |
 
 `ruka` は配信者本人のキャラで、声で話す経路を持たない（`characters.py` の `speaks=False`）。呼びかけと挙手の振り分け、協働の相手（`ask_character`）、`preflight` の既定の点検、定型句の WAV づくりから外れている。機械的に話す必要が出たら、本人の声をサンプルに irodori で声を作り、`reference_voices/voices.json` に `ruka` を足してから `speaks` を `True` にする。
 
@@ -396,7 +396,7 @@ TTS まで通すときは `--no-pipeline` を外す。irodori のアンカー音
 [PASS ] key/openai: set
 [INFO ] url/REDIS_URL: loopback:6379
 [WARN ] stream_context: data/stream_context/current.md は 2026-05-24 更新（160 日前）。今日の話として全キャラの prompt に入ります
-[FAIL*] filler/aruka: gpt-5.4-nano: None が返りました (空応答)
+[FAIL*] filler/aruka: claude-sonnet-5-6: None が返りました (空応答)
 [PASS ] memory: 412ms docs=5 c2=2 c2-recent=1 seed=2
 [PASS ] main/mimi: gpt-5.5 7.9s api=chat source=structured_response in=13980 out=210 steps=1 called=-
 [PASS ] collab/sakura->chisame: claude-sonnet-4-6 21.4s steps=2 called=ask_character_tool chunks=2
@@ -426,7 +426,8 @@ PASS 36 / FAIL 1 / WARN 2 / SKIP 1 / 本応答の tokens in=52310 out=840
 - `schema` が FAIL: Event Envelope のスキーマが見つからない。`aibyss-workspace` を兄弟に clone するか、`AIBYSS_SCHEMA_PATH` でスキーマのファイルを指す。本番はダミー起動でも全ターンが落ちる
 - `persona/<slug>` が FAIL: 人格のファイルが空か UTF-8 以外。空なら人格なしで応答し、UTF-8 以外ならそのキャラのターンがすべて落ちる
 - `tts-config/readings`: FAIL は `L2_IRODORI_READINGS_JSON` の辞書が壊れている（JSON の誤り、UTF-8 以外、読みが文字列でない）状態で、irodori の発話が落ちる。WARN は辞書がないか空の状態で、声は出るが英単語や固有名詞を誤読する
-- `filler-cache` が WARN: opener の WAV がなく、応答を待つ間が無音になる。WAV は git に入らないので、新しい環境では TTS エンジンを起動して `uv run --frozen --all-extras --no-sync python scripts/generate_filler_cache.py` を一度流す
+- `voice-notice` が WARN: アルカとオクタメイドの LLM が同じ提供元になっている。声が届かないときは 2 人が互いの不調を知らせるので、そこが止まると知らせる役も一緒に止まる。どちらかの `llm_provider`（オクタメイドは `L2_LLM_PROVIDER`）を別の提供元にする
+- `filler-cache` が WARN: opener の言葉はあるのに WAV がなく、応答を待つ間が無音になる。WAV は git に入らないので、新しい環境では TTS エンジンを起動して `uv run --frozen --all-extras --no-sync python scripts/generate_filler_cache.py` を一度流す
 - `mode/L2_NO_PLAY`: 真だと音声を一切再生しない。`--profile prod` では FAIL、`dev` では WARN
 - `url/L2_TTS_VOICEVOX_URL` が WARN: 末尾の `/` は外す（本番は `//audio_query` へ送る）。`50021` の警告は Windows だけで、macOS / Linux では VOICEVOX の既定のまま使える
 - `pipeline` が WARN: 1 ターンの中で本番が握りつぶした警告があった（記憶の検索や bubble の発行など）。ERROR のログがあれば FAIL になる。行には件数だけを出すので、全文は `logs/preflight/` で読む
@@ -502,7 +503,7 @@ uv run --frozen --all-extras python -m lab_lounge.replay score   --base base --r
 # まず 1 キャラ 1 本で、道具の欄、モデル、費用を確かめる
 uv run --frozen --all-extras python -m lab_lounge.probe agent --profile dev --label canary --characters mimi --limit 1 --max-usd 0.2
 
-# 判定と filler（6 グループ × n=30）、Agent（4 キャラ × 計測の発話、呼び出しの間 2 秒）
+# 判定と filler（6 グループ × n=30）、Agent（4 キャラ × 計測の発話、呼び出しの間 2 秒。アルカは --characters aruka と書いたときだけ）
 uv run --frozen --all-extras python -m lab_lounge.probe raw   --profile dev --label baseline --max-usd 1.0
 uv run --frozen --all-extras python -m lab_lounge.probe agent --profile dev --label baseline --max-usd 3.0
 
