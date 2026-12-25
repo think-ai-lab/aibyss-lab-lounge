@@ -1445,6 +1445,45 @@ class TestDegradedPublisher:
             publisher("bubble.update", {})
 
 
+class TestLeftoverBandsAtStart:
+    """起動したときに、前の L2 が残した帯を消す知らせを publish する。
+
+    録音のスレッドは起こさず、``max_turns=0`` でターンのループに入らずに終える。
+    """
+
+    def _start(self, monkeypatch) -> list[dict]:
+        """run_loop を起動して終え、publish した system.degraded を順番どおりに返す。"""
+        from lab_lounge import run_loop as run_loop_mod
+        from lab_lounge.wake_word import BackgroundContinuousListener
+
+        published: list[dict] = []
+        monkeypatch.setattr(BackgroundContinuousListener, "start", lambda self, **kwargs: None)
+        monkeypatch.setattr(run_loop_mod, "publish", published.append)
+        run_loop_mod.run_loop(max_turns=0, wake_backend="bg-continuous", wake_timeout=0.1)
+        return [e for e in published if e["type"] == "system.degraded"]
+
+    def test_every_band_is_cleared(self, monkeypatch):
+        from lab_lounge import degradation
+        from lab_lounge.events import validate_event
+
+        events = self._start(monkeypatch)
+
+        for event in events:
+            validate_event(event)
+        assert [(e["payload"]["kind"], e["payload"]["count"]) for e in events] == [(k, 0) for k in degradation.KINDS]
+
+    def test_failure_during_start_keeps_its_band(self, monkeypatch):
+        """起動の途中で OBS に繋がらなければ、その帯は出したままにする。"""
+        from lab_lounge import degradation
+
+        monkeypatch.setattr("lab_lounge.obs.init_obs", lambda: degradation.record_failure("obs_disconnected"))
+
+        payloads = [e["payload"] for e in self._start(monkeypatch)]
+
+        assert [p["count"] for p in payloads if p["kind"] == "obs_disconnected"] == [1]
+        assert len([p for p in payloads if p["count"] == 0]) == len(degradation.KINDS) - 1
+
+
 class TestTextOfTheCard:
     """カードに出す文は、llm.final の応答から、声にした文だけを取り出したもの。"""
 
@@ -1548,7 +1587,8 @@ class TestPipelineFailureTurn:
 
         (url,) = played
         assert "degraded_sakura_" in url
-        degraded = [e["payload"] for e in published if e["type"] == "system.degraded"]
+        # count 0 は、起動のときに前の帯を消す知らせ (TestLeftoverBandsAtStart)
+        degraded = [e["payload"] for e in published if e["type"] == "system.degraded" and e["payload"]["count"]]
         assert degraded == [{"kind": "pipeline_error", "count": 1, "model": None, "status": None}]
         speaking = [e["payload"] for e in published if e["type"] == "bubble.update" and e["payload"]["step"] == "speaking"]
         assert len(speaking) == 1 and speaking[0]["character"] == "sakura"

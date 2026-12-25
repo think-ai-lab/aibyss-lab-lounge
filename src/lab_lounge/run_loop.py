@@ -1078,6 +1078,8 @@ def run_loop(
     # router / filler / graph / bus などが記録した劣化を、このセッションの識別子で publish する。
     # 登録より前に記録した失敗 (起動の途中など) は、ここで送られる (degradation.configure を参照)。
     degradation.configure(_make_degraded_publisher(session_stream_id, session_id_root))
+    # 前の L2 が出したままの帯を消す (止めた L2 は回復を送れないので、V2 に 180 秒残る)。
+    degradation.clear_leftovers()
 
     # ─── 配信文脈の読み込み (起動時1回) ────────────────────────────
     # 「今日の配信内容」(data/stream_context/current.md) を読み込み、
