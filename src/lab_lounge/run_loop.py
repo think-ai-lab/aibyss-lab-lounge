@@ -817,6 +817,20 @@ def _run_playback_worker(
 
         threading.Timer(done_delay_seconds, _delayed_neutral).start()
 
+    def _skip_if_unheard(task: dict) -> bool:
+        """協働の相手のつなぎ (作り置きの声) を、その人の声が地上に届いていなければ、後始末だけして飛ばす。
+
+        Returns:
+            飛ばしたか。その場で作った声 ("ready_made" の印が無い task) は、いつも False
+        """
+        if not task.get("ready_made"):
+            return False
+        from .filler import should_skip_ready_made
+        if not should_skip_ready_made(task["character"], task["ready_made"]):
+            return False
+        cleanup_audio_fn(task["url"])
+        return True
+
     while True:
         task = q.get()
         # Phase 0.5-B-β-2 commit 3: drain task の処理 (= 却下/lapse 時の残 chunks 破棄)。
@@ -872,12 +886,9 @@ def _run_playback_worker(
                 publish_bubble_fn(last_character, "done", "")
             break
 
-        # 協働の相手のつなぎは、作り置きの声。声が届いていない人の分は鳴らさず、無かったものとして進む。
-        if task.get("ready_made"):
-            from .filler import should_skip_ready_made
-            if should_skip_ready_made(task["character"], task["ready_made"]):
-                cleanup_audio_fn(task["url"])
-                continue
+        # 声が届いていない人のつなぎは鳴らさず、無かったものとして進む。もう分かっているなら、下の間も入れない。
+        if _skip_if_unheard(task):
+            continue
 
         # chunk dict に inline metadata (`_pre_play_status` / `_pre_play_bubble`) が
         # 埋め込まれていれば、worker が pop した直後 (= 物理再生開始の直前) に発火する。
@@ -929,6 +940,10 @@ def _run_playback_worker(
         character = task["character"]
         if prev_played_character is not None and character != prev_played_character:
             time.sleep(0.5)
+            # WHY もう一度見る: 相手の答えの合成は裏で進んでいて、この間に失敗することがある。見ないと、不調の帯が
+            # 出た直後に、つなぎが鳴る。
+            if _skip_if_unheard(task):
+                continue
             # 声が途中で切れた協働の相手には is_last のチャンクが来ないので、話す人が替わったここで戻す。
             # WHY 立ち絵も見る: 導入セリフと、相手のつなぎの言葉も is_last の印が無い。どちらも neutral のまま
             # 話すので、余分な切り替えを送らない。

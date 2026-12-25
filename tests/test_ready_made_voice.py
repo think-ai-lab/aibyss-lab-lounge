@@ -125,6 +125,7 @@ def stage(monkeypatch, tmp_path):
             self.on = False
 
         def is_set(self):
+            look()
             return self.on
 
         def set(self):
@@ -147,8 +148,12 @@ def stage(monkeypatch, tmp_path):
 
     looks = iter(range(1000))
 
-    def clock():
+    def look():
+        """待ちの輪が、止めの合図、準備の終わり、時計を見るたびに呼ぶ。待たずに回り続ける形に壊れたら、ここで落とす。"""
         assert next(looks, None) is not None, "待たずに回り続けている"
+
+    def clock():
+        look()
         return state.now
 
     def think(slug, *, user_text=""):
@@ -260,11 +265,21 @@ def _task(slug: str, text: str, **extra) -> dict:
 class TestPlaybackWorker:
     @pytest.fixture
     def play(self, monkeypatch):
-        """再生の側へ task を流し、鳴らした url、後始末した url、立ち絵、話す人が替わる時の間の回数を返す。"""
-        def run(*tasks):
+        """再生の側へ task を流し、鳴らした url、後始末した url、立ち絵、話す人が替わる時の間の回数を返す。
+
+        at_pause は、最初の間を取っている時に呼ぶ関数。neutral は、立ち絵を戻す Timer を始めた回数。
+        """
+        def run(*tasks, at_pause=lambda: None):
             seen = SimpleNamespace(played=[], cleaned=[], poses=[], pauses=[])
-            monkeypatch.setattr(run_loop, "time", SimpleNamespace(sleep=seen.pauses.append))
-            monkeypatch.setattr(run_loop.threading, "Timer", MagicMock())
+
+            def sleep(seconds):
+                seen.pauses.append(seconds)
+                if seen.pauses == [0.5]:
+                    at_pause()
+
+            timer = MagicMock()
+            monkeypatch.setattr(run_loop, "time", SimpleNamespace(sleep=sleep))
+            monkeypatch.setattr(run_loop.threading, "Timer", timer)
             q = queue.Queue()
             for task in [*tasks, None]:
                 q.put(task)
@@ -272,7 +287,7 @@ class TestPlaybackWorker:
                 q, publish_bubble_fn=MagicMock(), play_audio_fn=seen.played.append, cleanup_audio_fn=seen.cleaned.append,
                 set_pose_fn=lambda slug, pose: seen.poses.append(slug), done_delay_seconds=0.0,
             )
-            seen.pauses = seen.pauses.count(0.5)
+            seen.pauses, seen.neutral = seen.pauses.count(0.5), timer.call_count
             return seen
 
         return run
@@ -297,6 +312,31 @@ class TestPlaybackWorker:
         # 知らせがなければ、話し手の声が続くだけ
         seen = play(_task("mimi", "聞かせて"), bridge, _task("mimi", "まとめ"))
         assert seen.pauses == 0 and seen.poses == ["mimi"]
+
+    @pytest.mark.parametrize("broken", [True, False])
+    def test_broken_during_the_pause(self, play, broken):
+        """取り出した時は届いていて、話す人が替わる間に、相手の答えの合成が失敗した。鳴らさず、立ち絵も替えない。"""
+        bridge = _task("chisame", "", ready_made="bridge")
+        seen = play(
+            _task("mimi", "聞かせて"), bridge, _task("octamaid", "届いていません"),
+            at_pause=lambda: broken and _break("chisame", _BAD_VOICE),
+        )
+        skipped = [] if broken else ["chisame"]
+        assert seen.poses == ["mimi", *skipped, "octamaid"]
+        assert (bridge["url"] in seen.played) is not broken
+        assert bridge["url"] in seen.cleaned and len(seen.cleaned) == 3
+        assert seen.pauses == 2
+
+    def test_the_speaker_goes_on_after_a_skip_in_the_pause(self, play):
+        """間に飛ばした後、同じ話し手の声が続くなら、まだ話している人の立ち絵を戻さない。"""
+        seen = play(
+            {**_task("mimi", "聞かせて"), "pose": "fun"}, _task("chisame", "", ready_made="bridge"),
+            {**_task("mimi", "まとめ"), "is_last": True},
+            at_pause=lambda: _break("chisame", _BAD_VOICE),
+        )
+        assert seen.played == ["mimi|聞かせて", "mimi|まとめ"] and seen.poses == ["mimi"]
+        assert seen.neutral == 1  # 最後の声の後の 1 回だけ
+        assert seen.pauses == 1  # 飛ばした人を、前に話した人として扱わない
 
 
 class TestCollaborationThroughTheLoop:
@@ -403,4 +443,4 @@ class TestCollaborationThroughTheLoop:
         marks, real = [], filler.should_skip_ready_made
         monkeypatch.setattr(filler, "should_skip_ready_made", lambda *args: marks.append(args) or real(*args))
         assert loop.run() == ["mimi", "bridge", "chisame", "mimi", "bridge", "chisame", "mimi"]
-        assert marks == [("chisame", "bridge")] * 2
+        assert set(marks) == {("chisame", "bridge")}
