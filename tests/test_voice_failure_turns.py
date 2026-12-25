@@ -76,7 +76,7 @@ def show(monkeypatch, tmp_path):
     show.at_notice   知らせの文の LLM を呼ぶ時に呼ぶ関数
     show.silent      一切れずつ渡さない provider にする声の slug
     show.pauses      鳴らす側が置いた間（秒）を、次に聞こえた声ごとに {声: 秒} で
-    show.screens     声を鳴らし始めた時に出ていた帯 {声: {種類: だれ}}
+    show.screens     声を鳴らし始めた時に出ていた、声の帯 {声: {種類: だれ}}
     show.done        ターンの最後に出した tts.done の (話した人, 文) の順
     show.ask(slug)   協働の相手に聞く（think の中で使う）。返った文を返す
     """
@@ -99,7 +99,7 @@ def show(monkeypatch, tmp_path):
         heard=[], think=lambda: "まとめますわ。", fail={}, cut_after={}, at_synth={}, at_chunk={}, at_play={}, at_notice=lambda: None,
         silent=set(), pauses={}, screens={}, wakes=[], pause=0.0, cards=[], done=[],
     )
-    state.bands = lambda: {kind: streak["model"] for kind, streak in degradation.snapshot().items()}
+    state.bands = lambda: {kind: streak["model"] for kind, streak in degradation.snapshot().items() if kind.startswith("voice_")}
 
     def provider(text, *, voice, output_dir, speaker="", on_chunk_ready=None, **kwargs):
         state.at_synth.get(speaker, lambda: None)()
@@ -754,3 +754,176 @@ class TestRecovered:
         started = time.monotonic()
         assert kept[0]() is False
         assert time.monotonic() - started < 1
+
+
+# ─── 話している間、画面の「不調」を残す ───────────────────────────────
+
+
+_STUDIO_BAND = {"voice_studio_down": "irodori_vd"}
+_SENDER_BAND = {"voice_sender_down": "voicevox"}
+
+
+class TestTheBandStaysWhileSpeaking:
+    @pytest.fixture(autouse=True)
+    def _no_flicker(self, show, monkeypatch):
+        """声の帯を消した時を、(種類, それまでに聞こえた声の数) の順で show.hidden に残す。"""
+        show.hidden = []
+        real = degradation.record_ok
+        monkeypatch.setattr(degradation, "record_ok", lambda kind: (
+            show.hidden.append((kind, len(show.heard))) if kind in show.bands() else None, real(kind),
+        ))
+
+    def test_healed_while_the_notice_is_being_made(self, show):
+        """知らせの文を作り始める前に直っても、鳴り終わるまで残る。間で 1 度も消えない。"""
+        show.fail["octamaid"] = _NO_SERVER
+        show.at_notice = lambda: _heals("octamaid")
+        show.think = lambda: "SAY: まとめます。"
+        assert show.run("octamaid") == _FROM_ARUKA
+        assert show.screens == {_FROM_ARUKA[0]: _SENDER_BAND}
+        assert show.bands() == {} and show.hidden == [("voice_sender_down", 1)]
+
+    def test_healed_right_after_the_failure(self, show):
+        """失敗してから、知らせると決めるまでの間に直った形。"""
+        show.fail["mimi"] = _NO_SERVER
+        show.at_synth["octamaid"] = lambda: _heals("mimi")
+        show.at_play[_DOWN[0]] = lambda: time.sleep(0.2)  # 作るほうが、先に終わっている
+        assert show.run("mimi") == [*_DOWN, *_REMARK]
+        assert set(show.screens) == {*_DOWN, *_REMARK} and all(seen == _STUDIO_BAND for seen in show.screens.values())
+        assert show.bands() == {} and show.hidden == [("voice_studio_down", 3)]
+
+    def test_the_notice_before_the_answer(self, show):
+        """先の一言の間に直った。言い終わるまで残り、答えを待っている間に消える。"""
+        def think():
+            _breaks("mimi")
+            _until(lambda: _DOWN[1] in show.heard and not show.bands())
+            return "まとめますわ。"
+
+        show.at_play[_DOWN[0]] = lambda: _heals("mimi")
+        show.think = think
+        assert show.run("mimi") == [*_DOWN, *_ANSWER, *_STUDIO_BACK]
+        assert [show.screens[voice] for voice in (*_DOWN, *_ANSWER, *_STUDIO_BACK)] == [_STUDIO_BAND, _STUDIO_BAND, {}, {}]
+
+    def test_the_answer_is_waiting_behind_the_notice(self, show):
+        """答えが先に列に入っていても、本人の声が鳴る時には消えている。"""
+        queued = threading.Event()
+
+        def first_line():
+            _heals("mimi")
+            assert queued.wait(timeout=5)
+
+        show.at_play[_DOWN[0]] = first_line
+        show.at_chunk["mimi:一。"] = queued.set
+        show.think = lambda: (_breaks("mimi"), _until(lambda: _DOWN[0] in show.heard)) and "一。二。"
+        assert show.run("mimi") == [*_DOWN, "mimi:一。", "mimi:二。", *_STUDIO_BACK]
+        assert show.screens[_DOWN[1]] == _STUDIO_BAND and show.screens["mimi:一。"] == {}
+
+    def test_the_first_words_of_a_long_answer(self, show):
+        """直ったと分かるのは文を全部作った後でも、聞こえている間は出さない。残りが作れなければ、また出る。"""
+        _broken_before("mimi", told=True)
+        show.at_chunk["mimi:二。"] = lambda: _until(lambda: "mimi:一。" in show.heard)
+        show.think = lambda: "一。二。"
+        assert show.run("mimi")[:2] == ["mimi:一。", "mimi:二。"]
+        assert show.screens["mimi:一。"] == {}
+        show.fail["mimi"], show.cut_after["mimi"] = _NO_SERVER, 1
+        show.run("mimi")
+        assert show.bands() == _STUDIO_BAND
+
+    @pytest.mark.parametrize("target, exc, teller, band", [
+        ("octamaid", _NO_SERVER, "aruka", _SENDER_BAND),
+        ("chisame", _BAD_VOICE, "octamaid", {"voice_studio_missed": "chisame"}),
+    ])
+    def test_a_collaboration_until_the_caller_has_answered(self, show, target, exc, teller, band):
+        """相手の声が届かなかった協働。知らせの間に直っても、話し手が代わりに伝え終わるまで残る。"""
+        show.fail[target] = exc
+        show.think = lambda: (show.ask(target), show.fail.clear(), _heals(target)) and "まとめますわ。"
+        heard = show.run("mimi")
+        assert _ANSWER[0] in heard and any(voice.startswith(f"{teller}:") for voice in heard)
+        assert show.screens[_ANSWER[0]] == band
+        assert all(show.screens.get(voice, {}) == {} for voice in _SENDER_BACK) and show.bands() == {}
+        assert (_SENDER_BACK[-1] in heard) is (target == "octamaid")
+
+    def test_the_target_is_heard_the_second_time(self, show):
+        """同じターンの 2 回目の協働。相手のつなぎは鳴らさず、相手の声が鳴る時には消えている。"""
+        def think():
+            show.fail["chisame"] = _BAD_VOICE
+            show.ask("chisame")
+            show.fail.clear()
+            _heals("chisame")
+            show.ask("chisame")
+            return "まとめますわ。"
+
+        show.think = think
+        heard = show.run("mimi")
+        i = heard.index("chisame:棚からですね。")
+        assert heard[i - 1] == _INTRO[0]  # 直ってはいるが、まだ「不調」と出ている
+        assert show.screens["chisame:棚からですね。"] == {} and show.screens[_ANSWER[0]] == {}
+
+    def test_nothing_to_say(self, show):
+        """話す本文が無いターンの一言でも、言い終わるまで残る。"""
+        _broken_before("mimi", told=True)
+        show.think = lambda: ""
+        show.at_synth["octamaid"] = lambda: _heals("mimi")
+        assert show.run("mimi") == _STILL
+        assert show.screens[_STILL[0]] == _STUDIO_BAND and show.bands() == {}
+
+    def test_nobody_could_say_it(self, show):
+        """知らせる人の声も作れない。"""
+        show.fail = {"mimi": _NO_SERVER, "octamaid": _NO_SERVER}
+        assert show.run("mimi") == []
+        _heals("mimi"), _heals("octamaid")
+        assert show.bands() == {}
+
+    def test_the_turn_ended_by_an_exception(self, show, monkeypatch):
+        def broken(*args, **kwargs):
+            voice_paths.Attempt(provider="irodori_vd", voice="mimi", kind="main", chars=1).failed(ConnectionError("つながらない"))
+            _heals("mimi")
+            assert show.bands() == _STUDIO_BAND
+            raise RuntimeError("壊れた")
+
+        monkeypatch.setattr(run_loop, "run_pipeline", broken)
+        show.run("mimi")
+        assert show.bands() == {}
+
+    def test_the_queue_was_thrown_away(self, show):
+        """挙手の片づけで、列に入った先の一言が捨てられた。"""
+        def think():
+            _breaks("mimi")
+            _until(lambda: _DOWN[0] in show.heard)
+            return ""
+
+        def drained():
+            _heals("mimi")
+            drained.queue.put({"_drain": True})
+
+        real = run_loop._run_playback_worker
+
+        def worker(playback_queue, **kwargs):
+            drained.queue = playback_queue
+            real(playback_queue, **kwargs)
+
+        show.at_play[_DOWN[0]] = drained
+        show.think = think
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(run_loop, "_run_playback_worker", worker)
+            show.run("mimi")
+        assert show.bands() == {}
+
+    def test_a_tool_that_failed_after_the_turn(self, show):
+        """Agent の時間切れの後も動き続けた道具の声。"""
+        late = []
+        show.think = lambda: late.append(
+            voice_paths.Attempt(provider="irodori_vd", voice="chisame", kind="target", chars=1),
+        ) or "まとめますわ。"
+        show.run("mimi")
+        late[0].failed(_NO_SERVER)
+        _heals("chisame")
+        assert show.bands() == {}
+
+    def test_an_unknown_voice_does_not_stop_the_player(self):
+        heard, tasks = [], run_loop.queue.Queue()
+        for item in ({"url": "a", "text": "", "is_last": True, "character": "知らない", "made_at": 0}, None):
+            tasks.put(item)
+        run_loop._run_playback_worker(
+            tasks, publish_bubble_fn=lambda *a: None, play_audio_fn=heard.append, cleanup_audio_fn=lambda url: None,
+        )
+        assert heard == ["a"]

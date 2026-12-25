@@ -2510,8 +2510,9 @@ def _notice_instead_of_line(state: PipelineGraphState) -> voice_notices.NoticeRe
     said = voice_notices.settle_waiting_notice()
     studio = voice_paths.STUDIO
     if (
-        voice_paths.path_of(state["tts_provider"]) != studio or not voice_paths.is_down(studio)
+        voice_paths.path_of(state["tts_provider"]) != studio
         or voice_paths.is_told_in(studio, voice_paths.current_turn())
+        or not voice_paths.keep_band_for_turn(studio)  # 言い終わるまで、画面の「不調」も残す
     ):
         return said
     return _say_studio_trouble(slug, _voice_outlet(state), told=voice_paths.is_told(studio))
