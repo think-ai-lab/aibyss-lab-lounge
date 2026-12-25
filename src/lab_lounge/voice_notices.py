@@ -274,7 +274,8 @@ class VoiceOutlet:
 
     Attributes:
         output_dir:     音声ファイルの置き場所
-        on_tts_chunk:   再生の列へ渡す関数 (audio_url, chunk_text, is_last, slug)。None なら列には入れない
+        on_tts_chunk:   再生の列へ渡す関数 (audio_url, chunk_text, is_last, slug)。None なら列には入れない。
+                        False を返せば、列に入れずに捨てた印で、取り消しと同じ (カードは、捨てた側が戻しておく)
         on_pose_ready:  立ち絵の予約の関数 (slug, pose)。最初のチャンクの直前に呼ぶ。None なら予約しない
         status_manager: 話す人のカードを、文つきの TALKING にする先。None なら触らない
         is_cancelled:   取り消されたか（挙手の却下など）を返す関数。None なら取り消しなし
@@ -283,7 +284,7 @@ class VoiceOutlet:
     """
 
     output_dir: str
-    on_tts_chunk: Callable[[str, str, bool, str], None] | None = None
+    on_tts_chunk: Callable[[str, str, bool, str], bool | None] | None = None
     on_pose_ready: Callable[[str, str], None] | None = None
     status_manager: "CharacterStatusManager | None" = None
     is_cancelled: Callable[[], bool] | None = None
@@ -832,9 +833,13 @@ def _speak(
         if outlet.on_tts_chunk is not None:
             mark = quiet_before.set(None if queued else quiet)
             try:
-                outlet.on_tts_chunk(url, chunk_text, is_last, slug)
+                accepted = outlet.on_tts_chunk(url, chunk_text, is_last, slug)
             finally:
                 quiet_before.reset(mark)
+            if accepted is False:
+                # 上で見てから渡すまでの間に、取り消された。だれも聞いていないので、話したことにしない。
+                state["cancelled"], state["talking"] = True, False
+                return
         queued.append(chunk_text)
         state["last"] = state["last"] or is_last
 

@@ -319,6 +319,31 @@ class TestFirstNotice:
         time.sleep(0.6)
         assert show.heard == _ANSWER and not voice_paths.is_told("studio")
 
+    def test_given_up_just_before_the_queue(self, show, monkeypatch):
+        """言うと決めてから列に入れるまでの間に、やめた。だれも聞いていないので、知らせたことにしない（「戻りました」も言わない）。"""
+        real = run_loop._WaitingNotice._enqueue
+
+        def give_up_first(self, *args):
+            with self._lock:
+                self._give_up()
+            return real(self, *args)
+
+        monkeypatch.setattr(run_loop._WaitingNotice, "_enqueue", give_up_first)
+        made = threading.Event()
+        show.at_synth["octamaid"] = made.set
+
+        def think():
+            _breaks("mimi")
+            assert made.wait(timeout=5)
+            _until(lambda: voice_notices.waiting_notice.get()._settled.is_set())
+            _heals("mimi")
+            return "まとめますわ。"
+
+        show.think = think
+        assert show.run("mimi") == _ANSWER
+        assert not voice_paths.is_told("studio")
+        assert [status for slug, status in show.cards if slug == "octamaid"] == ["talking", "ready"]
+
     def test_healed_while_saying_it(self, show):
         show.think = lambda: self._until_told(show) or "まとめますわ。"
         assert show.run("mimi")[:3] == [*_DOWN, *_ANSWER]
@@ -540,6 +565,29 @@ class TestNothingToSay:
         show.think = think
         assert show.run("mimi") == _DOWN
 
+    @pytest.mark.parametrize("slug, exc, expected", [
+        ("mimi", _NO_SERVER, [*_DOWN, *_STILL]),
+        ("mimi", _BAD_VOICE, []),  # 一人だけの不調では、だれも話さない
+        ("octamaid", _NO_SERVER, []),
+    ])
+    def test_no_ready_made_phrase(self, show, tmp_path, slug, exc, expected):
+        """定型句の WAV を作っていない環境。その場でも作れなければ、WAV があるときと同じに進む。"""
+        for path in (tmp_path / "cache" / slug).glob("degraded_*.wav"):
+            path.unlink()
+        show.fail[slug] = exc
+        assert show.run(slug, *([slug] if expected else [])) == expected
+        if not expected:
+            assert show.cards[-1] == (slug, "ready")
+
+    def test_no_ready_made_phrase_and_no_play(self, show, tmp_path):
+        """再生しない呼び方では、知らせを作らない。"""
+        for path in (tmp_path / "cache" / "mimi").glob("degraded_*.wav"):
+            path.unlink()
+        show.fail["mimi"] = _NO_SERVER
+        show.at_synth["octamaid"] = lambda: pytest.fail("鳴らさない知らせを作った")
+        assert show.run("mimi", skip_playback=True) == []
+        assert voice_paths.is_down("studio") and not voice_paths.is_told("studio")
+
     def test_silent_the_second_time_when_switched_off(self, show, monkeypatch):
         monkeypatch.setenv("L2_VOICE_STUDIO_REPEAT_NOTICE", "false")
         _broken_before("mimi", told=True)
@@ -746,6 +794,21 @@ class TestRecovered:
         _until(lambda: voice_paths.recovery_reserved("sender"))
         assert show.run("mimi") == [*_ANSWER, *_SENDER_BACK]
 
+    def test_given_up_just_before_the_queue(self, show, monkeypatch):
+        """間に合わないとあきらめたのと入れ違いにできた声。鳴っていないので、次のターンへ持ち越す。"""
+        real, first = run_loop._Recovery._enqueue, iter([True])
+
+        def give_up_first(self, *args):
+            if next(first, False):
+                with self._lock:
+                    self._given_up = True
+                    self._settled.set()
+            return real(self, *args)
+
+        monkeypatch.setattr(run_loop._Recovery, "_enqueue", give_up_first)
+        _back("octamaid")
+        assert show.run("mimi", "mimi") == [*_ANSWER, *_ANSWER, *_SENDER_BACK]
+
     def test_nobody_waits_in_a_queue_that_is_closed(self, show):
         """ターンが終わった後に、時間切れの道具のスレッドが「戻りました」を言おうとした。待ち続けず、予約も使わない。"""
         kept = []
@@ -927,3 +990,17 @@ class TestTheBandStaysWhileSpeaking:
             tasks, publish_bubble_fn=lambda *a: None, play_audio_fn=heard.append, cleanup_audio_fn=lambda url: None,
         )
         assert heard == ["a"]
+
+
+# ─── ループが終わった後 ────────────────────────────────────────────
+
+
+def test_nothing_is_left_after_the_loop(show):
+    """止まった再生の列につながった物が残ると、同じスレッドで後から動くものが拾う。"""
+    def think():
+        assert voice_notices.waiting_notice.get() is not None and voice_notices.wait_until_played.get() is not None
+        return "まとめますわ。"
+
+    show.think = think
+    show.run("mimi")
+    assert voice_notices.waiting_notice.get() is None and voice_notices.wait_until_played.get() is None

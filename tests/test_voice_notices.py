@@ -457,6 +457,19 @@ class TestStops:
         assert (result.spoken, result.text, result.reason, result.tts) == (True, stage.chunks[0], "cancelled", None)
         assert stage.manager.get_status("aruka") == CharacterStatus.READY
 
+    @pytest.mark.parametrize("taken", [0, 1])
+    def test_dropped_on_the_way_to_the_queue(self, model, providers, stage, taken):
+        """渡した先が、列に入れずに捨てた。捨てられた分は、話したことにしない。残りも渡さない。"""
+        offered = []
+
+        def put(url, text, is_last, slug):
+            offered.append(text)
+            return len(offered) <= taken
+
+        result = vn.tell_voice_unheard("octamaid", "mimi", dataclasses.replace(stage.outlet, on_tts_chunk=put))
+        assert len(offered) == taken + 1
+        assert (result.text, result.reason, result.tts) == ("".join(offered[:taken]), "cancelled", None)
+
     @pytest.mark.parametrize("fail_at,text", [(0, ""), (1, "オクタメイドの声が、いま届いていません。")])
     def test_failed_synthesis(self, model, providers, stage, fail_at, text):
         """最初から作れなければ話していない。途中で切れたら、列に入った所までを話したことにする。"""

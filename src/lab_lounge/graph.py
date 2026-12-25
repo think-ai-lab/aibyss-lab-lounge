@@ -2526,7 +2526,7 @@ def _speak_degraded_line(
     音声は filler.prepare_degraded_audio が用意する (前もって作った WAV の写し。無ければ allow_synthesis の
     ときだけ合成)。用意できなければ音なしで、文面は空を返す (tts.done に、聞こえなかった文面を載せない)。
     前もって作った WAV は、話し手の声が地上に届いていない間は鳴らさず、代わりに _notice_instead_of_line に任せる
-    (画面が「不調」なのに、本人の声が聞こえる矛盾を防ぐ)。
+    (画面が「不調」なのに、本人の声が聞こえる矛盾を防ぐ)。WAV が無く、その場の合成もできなかったときも同じ。
 
     Args:
         degraded:        PipelineGraphState["degraded"] の形の dict
@@ -2555,6 +2555,8 @@ def _speak_degraded_line(
             "定型句の音声を用意できませんでした [character=%s kind=%s]。音なしで続けます。",
             slug or "?", degraded.get("kind"),
         )
+        if on_chunk is not None and voice_paths.band_of_voice(state["tts_provider"], slug) is not None:
+            return _done_of_notice(state, _notice_instead_of_line(state))
         return slug, silent, ""
     if on_chunk is not None:
         # 本応答の合成と同じ口 (run_loop の _on_tts_chunk) へ 1 チャンクとして渡す。フィラーを止めてから再生される。

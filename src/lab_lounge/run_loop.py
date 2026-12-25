@@ -669,8 +669,12 @@ class _SideVoice:
                 logger.info("%sを待つのをやめました [列に入った数=%d]", self._label, len(self._played))
             return self._given_up
 
-    def _enqueue(self, url: str, chunk_text: str, is_last: bool, character: str) -> None:
-        """一切れを列に入れる。あきらめた後に届いた分は捨てる。"""
+    def _enqueue(self, url: str, chunk_text: str, is_last: bool, character: str) -> bool:
+        """一切れを列に入れる。あきらめた後に届いた分は捨てる。
+
+        Returns:
+            列に入れたか。捨てたら False (voice_notices が、話したことに数えないため)
+        """
         with self._lock:
             if not self._given_up:
                 played = threading.Event()
@@ -680,10 +684,11 @@ class _SideVoice:
                 })
                 self._played.append(played)
                 logger.info("%sを再生キューに投入 [character=%s]: is_last=%s", self._label, character, is_last)
-                return
+                return True
         # あきらめたのと入れ違いに届いた一切れ。もう TALKING になっているカードを戻す (鳴らないので、再生の側は戻さない)。
         if self._status_manager is not None:
             self._status_manager.set_status(character, CharacterStatus.READY)
+        return False
 
     def wait_queued(self) -> bool:
         """片づくまで待つ。本編のチャンクと終わりの印を、列に入れる直前に呼ぶ。
@@ -2071,6 +2076,9 @@ def run_loop(
     except KeyboardInterrupt:
         print("\n終了します。")
     finally:
+        # ターンごとに入れ直しているが、最後のターンの分は残る。止まった再生の列につながった物を、後で使わせない。
+        voice_notices.waiting_notice.set(None)
+        voice_notices.wait_until_played.set(None)
         voice_paths.stop_watch()
         if listener is not None:
             listener.cleanup()
