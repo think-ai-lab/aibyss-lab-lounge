@@ -27,7 +27,7 @@ import threading
 import time
 from typing import Any, Callable
 
-from .. import degradation
+from .. import degradation, voice_paths
 
 logger = logging.getLogger(__name__)
 
@@ -632,8 +632,10 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
                     speaker=caller_char.slug,
                     output_dir=tts_output_dir,
                     on_chunk_ready=_wrapped_intro_chunk_ready,
+                    kind="intro",
                 )
-                degradation.record_ok("tts_error")
+                if voice_paths.path_of(caller_char.tts_provider) is None:
+                    degradation.record_ok("tts_error")
 
                 # 順序保証 (= 「導入セリフ → 本応答」の合成完了順) は VOICEPEAK FIFO
                 # worker (= tts.py:_voicepeak_worker_fn) の直列合成 + playback queue の
@@ -641,10 +643,12 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
             except Exception as exc:
                 # この行の文言は preflight が協働の TTS の失敗の判定に使う (test_preflight で固定)。
                 logger.warning("導入セリフ TTS 失敗: %s", exc)
-                # 劣化の帯 (V2 の /status) に数える。導入の一言が鳴らないだけなので、caller への戻り値は変えない。
-                degradation.record_failure(
-                    "tts_error", model=caller_char.tts_provider, status=degradation.http_status_of(exc),
-                )
+                # 導入の一言が鳴らないだけなので、caller への戻り値は変えない。劣化の帯 (V2 の /status) は、
+                # 見張る声なら合成の入口が voice_paths に渡して出す。見張らない声 (VOICEPEAK など) だけ、ここで数える。
+                if voice_paths.path_of(caller_char.tts_provider) is None:
+                    degradation.record_failure(
+                        "tts_error", model=caller_char.tts_provider, status=degradation.http_status_of(exc),
+                    )
 
     # 4a-5. 協働先 LLM の完了を待つ (導入再生中に並行実行されていたので大部分は完了済み)
     collab_thread.join(timeout=_COLLAB_JOIN_TIMEOUT_SEC)
@@ -919,8 +923,10 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
                     speaker=target_char.slug,
                     output_dir=tts_output_dir,
                     on_chunk_ready=_wrapped_on_chunk_ready,
+                    kind="target",
                 )
-                degradation.record_ok("tts_error")
+                if voice_paths.path_of(target_char.tts_provider) is None:
+                    degradation.record_ok("tts_error")
             except Exception as exc:
                 synthesize_failed = True
                 synth_error[0] = exc
@@ -928,10 +934,12 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
                     "ask_character 協働応答 TTS 合成失敗 (%s): %s",
                     character_slug, exc,
                 )
-                # 劣化の帯 (V2 の /status) に数える。例外の本文は渡さない (status は HTTP の値だけ)。
-                degradation.record_failure(
-                    "tts_error", model=target_char.tts_provider, status=degradation.http_status_of(exc),
-                )
+                # 劣化の帯 (V2 の /status) は、見張る声なら合成の入口が voice_paths に渡して出す。見張らない声
+                # (VOICEPEAK など) だけ、ここで数える。例外の本文は渡さない (status は HTTP の値だけ)。
+                if voice_paths.path_of(target_char.tts_provider) is None:
+                    degradation.record_failure(
+                        "tts_error", model=target_char.tts_provider, status=degradation.http_status_of(exc),
+                    )
             finally:
                 # Phase 0.5-B-β-3 commit 2: 正常系の READY 反映は playback worker
                 # (= is_last chunk 物理再生完了時、run_loop._run_playback_worker)

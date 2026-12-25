@@ -54,7 +54,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from uuid import uuid4
 
-from . import degradation
+from . import degradation, voice_paths
 from .llm import get_llm_timeout_config, get_model_settings, read_sdk_reply
 
 # Phase 0.5-J: google.genai を module top で eager import することで、複数スレッド間の
@@ -530,7 +530,8 @@ def prepare_degraded_audio(
 
     順番:
       1. 前もって作った WAV があれば、output_dir へ写して返す（合成しない。LLM も TTS も止まっていても鳴る）
-      2. 無ければ、allow_synthesis のときだけ文面を TTS で合成する（成功すれば tts_error の回復、失敗は tts_error）
+      2. 無ければ、allow_synthesis のときだけ文面を TTS で合成する。見張らない声（VOICEPEAK など）は、ここで
+         tts_error に数える（成功なら回復）。見張る声の帯は、合成の入口が voice_paths に渡して出す
       3. それも無理なら None（音なし。呼び出し元はログと帯だけで続ける）
 
     WHY 写す: 再生キューの後始末（run_loop の _cleanup_audio）は、再生した WAV を消す。キャッシュの WAV を
@@ -570,12 +571,16 @@ def prepare_degraded_audio(
         else:
             tts_text = line.text
         out_dir.mkdir(parents=True, exist_ok=True)
-        result = synthesize(tts_text, provider=provider, voice=char.tts_voice, output_dir=str(out_dir))
+        result = synthesize(
+            tts_text, provider=provider, voice=char.tts_voice, speaker=char.slug, output_dir=str(out_dir), kind="phrase",
+        )
     except Exception as exc:  # noqa: BLE001 - 定型句の合成の失敗で、ターンを例外で終わらせない
         logger.warning("定型句の合成に失敗しました (音なしで続けます): [%s] %s: %s", slug, type(exc).__name__, exc)
-        degradation.record_failure("tts_error", model=provider, status=degradation.http_status_of(exc))
+        if voice_paths.path_of(provider) is None:
+            degradation.record_failure("tts_error", model=provider, status=degradation.http_status_of(exc))
         return None
-    degradation.record_ok("tts_error")
+    if voice_paths.path_of(provider) is None:
+        degradation.record_ok("tts_error")
     if not result.audio_url:
         return None
     return DegradedAudio(
@@ -878,7 +883,9 @@ def run_filler_loop(slug: str, stop_event: threading.Event, *, user_text: str = 
                         filler_text,
                         provider=char.tts_provider,
                         voice=char.tts_voice,
+                        speaker=char.slug,
                         output_dir=str(out_dir),
+                        kind="filler",
                     )
                     filler_audio[0] = tts_result.audio_url.replace("file:///", "").replace("file://", "")
                 except Exception as exc:
@@ -1007,7 +1014,9 @@ def run_filler_loop(slug: str, stop_event: threading.Event, *, user_text: str = 
                     additional_filler_text,
                     provider=char.tts_provider,
                     voice=char.tts_voice,
+                    speaker=char.slug,
                     output_dir=str(out_dir),
+                    kind="filler",
                 )
                 additional_audio = tts_result.audio_url.replace("file:///", "").replace("file://", "")
                 if additional_pose:

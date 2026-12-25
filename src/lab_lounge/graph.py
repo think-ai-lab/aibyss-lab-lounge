@@ -30,7 +30,7 @@ import time
 from dataclasses import dataclass, field, replace
 from typing import Annotated, Any, TypedDict
 
-from . import degradation
+from . import degradation, voice_paths
 from .character_status import CharacterStatus, CharacterStatusManager
 from .llm import (
     LLMResult,
@@ -2180,8 +2180,9 @@ def _tts_node(state: PipelineGraphState) -> dict:
     失敗のとき:
       - _generation_node が定型句を選んでいれば (state["degraded"])、本文を合成せずに定型句を鳴らす
         (前もって作った WAV。無ければ文面を合成する)
-      - 本文の合成が失敗したら (例外)、tts_error として帯に数え、定型句の WAV を合成せずに鳴らす
-        (同じ TTS をもう一度待たない)。WAV が無ければ音なしで続ける (ログと帯だけ)
+      - 本文の合成が失敗したら (例外)、定型句の WAV を合成せずに鳴らす (同じ TTS をもう一度待たない)。
+        WAV が無ければ音なしで続ける (ログと帯だけ)。帯は、見張る声 (irodori と VOICEVOX) なら合成の入口が
+        voice_paths に渡して出し、見張らない声 (VOICEPEAK など) だけ、ここで tts_error に数える
     以前は _tts_node に try が無く、合成の例外がターンを「Pipeline 失敗」で落とした。
     tts.done の text は、普段は今までどおり LLM の応答の文字列 (構造化の応答は JSON のまま)。
     定型句を鳴らしたときは定型句の文面、音を用意できなかったときは空 (聞こえなかった文面を載せない)。
@@ -2255,6 +2256,8 @@ def _tts_node(state: PipelineGraphState) -> dict:
         if degraded is not None:
             tts_meta, spoken_text = _speak_degraded_line(state, degraded, allow_synthesis=True)
         else:
+            # WHY 分ける: tts_error は 1 本なので、片方の声が作れると、もう片方の不調の帯まで消えていた。
+            watched_voice = voice_paths.path_of(state["tts_provider"]) is not None
             try:
                 if parse_error is not None:
                     raise parse_error
@@ -2266,20 +2269,23 @@ def _tts_node(state: PipelineGraphState) -> dict:
                     speaker=state["tts_speaker"],
                     output_dir=state["tts_output_dir"],
                     on_chunk_ready=state["on_tts_chunk_ready"],
+                    kind="main",
                 )
             except Exception as exc:  # noqa: BLE001 - 合成の失敗でターンを落とさず、定型句で続ける
                 logger.error(
                     "TTS 合成失敗 [character=%s provider=%s]: %s: %s。定型句で続けます。",
                     character_slug or "?", state["tts_provider"], type(exc).__name__, exc,
                 )
-                degradation.record_failure(
-                    "tts_error", model=state["tts_provider"], status=degradation.http_status_of(exc),
-                )
+                if not watched_voice:
+                    degradation.record_failure(
+                        "tts_error", model=state["tts_provider"], status=degradation.http_status_of(exc),
+                    )
                 tts_meta, spoken_text = _speak_degraded_line(
                     state, _pick_degraded_line(character_slug, "tts_error"), allow_synthesis=False,
                 )
             else:
-                degradation.record_ok("tts_error")
+                if not watched_voice:
+                    degradation.record_ok("tts_error")
                 tts_meta = dict(
                     audio_url=_tts_result.audio_url,
                     chunk_audio_urls=_tts_result.chunk_audio_urls or None,

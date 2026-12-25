@@ -481,10 +481,12 @@ class TestCollaborationFailure:
 
 
 class TestCollaborationVoiceFailure:
-    """協働先の声 (TTS) が作れなかったとき: 帯に tts_error を数え、caller には「視聴者に届いていない」と伝える。
+    """協働先の声 (TTS) が作れなかったとき: 声の道の帯を出し、caller には「視聴者に届いていない」と伝える。
 
     いつもの戻り値は「この応答はすでに協働先の声で視聴者に再生されています」と伝える。声が最初から作れなかった
     のにそう伝えると、caller が視聴者の聞いていない発言を受けて話してしまう。
+
+    差し替えるのは合成の入口 (tts.synthesize) ではなく、その 1 つ下の provider。帯は入口が出すため。
     """
 
     _COMMON = {"stream_id": "s1", "session_id": "ss-collab-voice", "trace_id": "t1"}
@@ -493,7 +495,10 @@ class TestCollaborationVoiceFailure:
     @pytest.fixture()
     def stage(self, monkeypatch, mock_bridge_filler_path, tmp_path):
         """本物の TTS の経路を有効にし、再生キューへ入った声を見られるようにする。"""
+        from lab_lounge import voice_paths
+
         monkeypatch.setenv("L2_USE_REAL_TTS", "true")
+        voice_paths.begin_turn()  # 声の失敗は、ターンの中だけ数える
         chunks = MagicMock()
         set_ask_character_context(
             on_tts_chunk=chunks,
@@ -508,7 +513,7 @@ class TestCollaborationVoiceFailure:
 
     @staticmethod
     def _fake_synthesize(*, intro: str = "ok", target: str = "ok"):
-        """speaker で導入の一言 (mimi) と協働先の応答 (chisame) を分ける、偽の synthesize を作る。
+        """speaker で導入の一言 (mimi) と協働先の応答 (chisame) を分ける、偽の provider (irodori) を作る。
 
         intro / target の値:
           - "ok":   一切れ渡して終わる
@@ -517,7 +522,7 @@ class TestCollaborationVoiceFailure:
           - "hold": 返した Event が立つまで待ってから一切れ渡す (遅い形。target だけ)
 
         Returns:
-            (偽の synthesize, "hold" を解く Event)
+            (偽の provider, "hold" を解く Event)
         """
         release = threading.Event()
 
@@ -538,10 +543,17 @@ class TestCollaborationVoiceFailure:
         return fake, release
 
     def _ask(self, fake) -> str:
-        with patch(_COLLAB, return_value=self._ANSWER), patch("lab_lounge.tts.synthesize", side_effect=fake):
+        with patch(_COLLAB, return_value=self._ANSWER), patch.dict("lab_lounge.tts._PROVIDERS", {"irodori_vd": fake}):
             result = _ask_character_impl("chisame", "深海で一番好きな生き物は？")
             wait_bg_tts_complete(self._COMMON["session_id"], timeout=5)
         return result
+
+    @staticmethod
+    def _bands() -> dict:
+        """いま出ている帯の {種類: (count, model)}。"""
+        from lab_lounge import degradation
+
+        return {kind: (s["count"], s["model"]) for kind, s in degradation.snapshot().items()}
 
     @staticmethod
     def _voice_chunks(stage, slug: str) -> list:
@@ -550,8 +562,6 @@ class TestCollaborationVoiceFailure:
 
     def test_voice_that_never_started_is_counted_and_the_caller_is_told(self, stage):
         """一切れも作れなかったら、帯に数え、caller には「視聴者に届いていない」と中身を返す。"""
-        from lab_lounge import degradation
-
         fake, _ = self._fake_synthesize(target="fail")
         result = self._ask(fake)
 
@@ -563,32 +573,27 @@ class TestCollaborationVoiceFailure:
         assert f"【{get_call_name('mimi', 'chisame')}の考え（声は視聴者に届いていません）】" in result
         assert "波心ちさめ" not in result
         assert self._voice_chunks(stage, "chisame") == []
-        record = degradation.snapshot()["tts_error"]
-        assert record["count"] == 1
-        assert record["model"] == degradation.clean_model(get_character("chisame").tts_provider)
+        # ちさめさんの声だけの不調 (ミミ様の導入は作れた)。見張る声なので tts_error には数えない
+        assert self._bands() == {"voice_studio_missed": (1, "chisame")}
 
     def test_voice_that_started_keeps_the_usual_reply(self, stage):
         """一切れでも再生キューに入ったら、いつもの戻り値。視聴者は協働先の声を聞き始めている。途中の失敗は帯に数える。"""
-        from lab_lounge import degradation
-
         fake, _ = self._fake_synthesize(target="fail_after_chunk")
         result = self._ask(fake)
 
         assert "すでに" in result
         assert "届いていません" not in result
         assert len(self._voice_chunks(stage, "chisame")) == 1
-        assert degradation.snapshot()["tts_error"]["count"] == 1
+        assert self._bands() == {"voice_studio_missed": (1, "chisame")}
 
     def test_usual_voice_keeps_the_usual_reply_without_a_band(self, stage):
         """対照: 声が作れたら、いつもの戻り値で、帯には何も出ない (上のテストが何も見ていないのではないことの確かめ)。"""
-        from lab_lounge import degradation
-
         fake, _ = self._fake_synthesize()
         result = self._ask(fake)
 
         assert "すでに" in result
         assert len(self._voice_chunks(stage, "chisame")) == 1
-        assert "tts_error" not in degradation.snapshot()
+        assert self._bands() == {}
 
     def test_slow_voice_falls_back_to_the_usual_reply(self, stage, monkeypatch, caplog):
         """最初の一切れが上限まで来なければ、今までどおり返す (遅いだけなら、後から声が流れる)。"""
@@ -597,7 +602,7 @@ class TestCollaborationVoiceFailure:
         try:
             with caplog.at_level(logging.WARNING, logger="lab_lounge.mcp_servers.ask_character"), \
                     patch(_COLLAB, return_value=self._ANSWER), \
-                    patch("lab_lounge.tts.synthesize", side_effect=fake):
+                    patch.dict("lab_lounge.tts._PROVIDERS", {"irodori_vd": fake}):
                 started = time.monotonic()
                 result = _ask_character_impl("chisame", "質問")
                 elapsed = time.monotonic() - started
@@ -610,7 +615,10 @@ class TestCollaborationVoiceFailure:
         assert any("最初の一切れ" in r.getMessage() for r in caplog.records)
 
     def test_intro_voice_failure_is_counted_and_keeps_the_wording_preflight_reads(self, stage, caplog):
-        """導入の一言の声の失敗も帯に数える。協働先の声は出たので、戻り値はいつもどおりで、帯は回復で消える。"""
+        """導入の一言の声の失敗も帯に数える。協働先の声は出たので、戻り値はいつもどおり。
+
+        帯はミミ様の声だけの不調なので、ちさめさんの声が作れても消えない (消えるのは、ミミ様の声が作れたとき)。
+        """
         from lab_lounge import degradation
 
         sent: list[dict] = []
@@ -622,8 +630,7 @@ class TestCollaborationVoiceFailure:
         # preflight が協働の TTS の失敗の判定に読む文言は、そのまま
         assert any(r.getMessage() == "導入セリフ TTS 失敗: TTS が止まっている" for r in caplog.records)
         assert "すでに" in result
-        assert [(p["kind"], p["count"]) for p in sent] == [("tts_error", 1), ("tts_error", 0)]
-        assert sent[0]["model"] == degradation.clean_model(get_character("mimi").tts_provider)
+        assert [(p["kind"], p["count"], p["model"]) for p in sent] == [("voice_studio_missed", 1, "mimi")]
 
 
 class TestBridgeFillerCopy:

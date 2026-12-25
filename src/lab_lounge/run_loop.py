@@ -40,6 +40,8 @@ run_loop.py — ウェイクワード → 録音 → STT → Pipeline → TTS �
     - LLM / TTS 失敗 → キャラの定型句 (data/filler_phrases の [degraded]) で会話を続ける。
       ターンが例外で終わっても (Pipeline 失敗)、定型句を鳴らしてから次のループへ
     - 劣化 (失敗の連続) は system.degraded として V2 の /status の赤い帯に出す (degradation.py)
+    - 声の道 (スタジオのマイクと、オクタメイドの送り出し) は、本物の TTS のときだけ別のスレッドで見守る
+      (voice_paths.py)。応答が無ければ帯を出し、直ったかは短い試し合成で確かめる
 """
 
 import argparse
@@ -55,7 +57,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-from . import degradation
+from . import degradation, voice_paths
 from .audio_io import RecordError, SilenceError, play_audio_file, record_to_file
 from .bus import publish
 from .character_status import CharacterStatus, CharacterStatusManager
@@ -1179,11 +1181,15 @@ def run_loop(
 
     turn = 0
     try:
+        # 声の道の見守り。ダミーの TTS では声を作らないので、起動していないサーバの不調を出さない。
+        if _get_tts_mode()[0]:
+            voice_paths.start_watch()
         while max_turns is None or turn < max_turns:
             # ─── 0. 続いている劣化の帯を送り直す (60 秒ごと) ─────────
             # WHY ループの頭: V2 は 180 秒更新の無い帯を消す。wake を待つ間 (wake_timeout ごとに 1 周) も含めて、
-            # 失敗が続いている帯を残す。送り直しが要らなければ、ロックも取らずに戻る。
-            degradation.tick()
+            # 失敗が続いている帯を残す。本物の TTS のときは、声の道の見守りも同じことをする (長いターンの間も残す)。
+            # voice_paths を通すのは、別のスレッドの声の帯の出し入れと、送る順番が入れ替わらないようにするため。
+            voice_paths.tick()
 
             # ─── 1. 起動トリガー ────────────────────────────────
             speaker_hint: str | None = None
@@ -1255,6 +1261,9 @@ def run_loop(
             # ─── 4. Pipeline（フィラー + ストリーミング TTS 再生）────
             # 本ターン固有の trace_id を先に生成 (worker 内の bubble.update 発行で使う)
             turn_trace_id = _new_uuid()
+            # 声の失敗を束ねるターンの番号を進める。フィラーのスレッドを始める前に呼ぶこと (フィラーの声の失敗を、
+            # 前のターンの失敗にしないため)。このターンが失敗で終わっても、番号は進んだままにする。
+            voice_paths.begin_turn(turn_trace_id)
             turn_common = {
                 "stream_id": session_stream_id,
                 "session_id": session_id_root,
@@ -1525,6 +1534,7 @@ def run_loop(
     except KeyboardInterrupt:
         print("\n終了します。")
     finally:
+        voice_paths.stop_watch()
         if listener is not None:
             listener.cleanup()
 
