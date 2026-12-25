@@ -696,6 +696,10 @@ OBS (`test_obs`)・フィラー (`test_filler`)・配信文脈 (`test_stream_con
 - loopback の外への接続は遮断し、試みたテストを失敗にする（本番のコードが例外を握りつぶしても赤くなる）。loopback でも、実サービスのいる範囲のポートは閉じたポートと同じ扱いにする
 - ログ、作業ディレクトリ、配信文脈、`voices.json`、`readings.json`、フィラーのキャッシュと音声は、テストのプロセスの一時ディレクトリへ向ける
 
+**GitHub で流れるテスト**: `develop` と `ci/` で始まる枝への push、pull request で、`.github/workflows/ci.yml` が Windows で `uv lock --check` と pytest を流す（`aibyss-workspace` は既定の枝を隣に置く）。`main` への push では流れない。API キーは使わない。
+
+**依存を足すときは 7 日待つ**: `pyproject.toml` の `[tool.uv]` の `exclude-newer` で、公開から 7 日たっていない版は lock に入れない（乗っ取られた版は、多くが数日のうちに取り下げられるため）。急ぎで要るときは、同じ欄に `exclude-newer-package = { <名前> = false }` を理由のコメントつきで足し、7 日たったら外す。
+
 ---
 
 ## ディレクトリ構成
