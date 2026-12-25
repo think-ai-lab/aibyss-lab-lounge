@@ -42,5 +42,16 @@
     "denied": "承知いたしました",
     "lapsed": "(機を改めます)",
     "cancelled": "(発言を取り消します)"
+  },
+  "aruka": {
+    "searching": "記録をたどっています",
+    "web_search": "外の情報を確かめています",
+    "ask_character": "この問い、一緒に考えてもらえますか。",
+    "thinking": "整理しています",
+    "answering": "お伝えしますね",
+    "done": "",
+    "denied": "はい、戻りますね",
+    "lapsed": "また、つなげますね",
+    "cancelled": "いったん、置いておきますね"
   }
 }

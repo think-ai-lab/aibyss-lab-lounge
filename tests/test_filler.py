@@ -603,11 +603,15 @@ class TestDegradedPhrases:
         assert len(phrases) == 3
         assert all(p.text for p in phrases)
 
-    @pytest.mark.parametrize("slug", ["aruka", "ruka"])
-    def test_aruka_and_ruka_have_only_degraded_lines(self, slug):
-        """aruka と ruka は定型句だけ。opener などは無いままなので、ふだんのフィラーは今までどおり鳴らない。"""
-        counts = {cat: len(lst) for cat, lst in load_filler_phrases(slug).by_category().items()}
-        assert counts == {"opener": 0, "continue": 0, "bridge": 0, "closer": 0, "handraise": 0, "degraded": 3}
+    @pytest.mark.parametrize("slug,expected", [
+        # アルカは挙手をしないので、handraise だけが無い。ruka は声で話さないので、定型句だけを置く。
+        ("aruka", {"opener": 4, "continue": 7, "bridge": 3, "closer": 0, "handraise": 0, "degraded": 3}),
+        ("ruka", {"opener": 0, "continue": 0, "bridge": 0, "closer": 0, "handraise": 0, "degraded": 3}),
+    ])
+    def test_optional_characters_have_the_expected_lines(self, slug, expected):
+        phrases = load_filler_phrases(slug)
+        assert {cat: len(lst) for cat, lst in phrases.by_category().items()} == expected
+        assert all(p.text and p.emotion is None for _, p in phrases.all_phrases)
 
     def test_degraded_only_file_does_not_warn_about_continue(self, tmp_path, caplog):
         """opener の無いファイルでは、continue が無くても警告しない（フィラーのループ自体が鳴らないため）。"""
