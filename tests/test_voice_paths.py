@@ -421,7 +421,7 @@ class TestLedger:
     def test_told_is_read_from_the_next_failure(self, clock):
         failure = _break_studio()
         assert not failure.told
-        assert voice_paths.mark_told(failure.unit, scene="B1") is True
+        assert voice_paths.mark_told(failure.unit, scene="tell_studio_down") is True
         assert voice_paths.mark_told(failure.unit) is False  # 知らせるのは 1 人だけ
         assert not failure.told  # 判定は、失敗したその時のまま
         assert _break_studio().told
