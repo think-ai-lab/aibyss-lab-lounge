@@ -296,7 +296,7 @@ uv run python -m lab_lounge.run_loop --no-play
 2. **環境変数の読み込み（ファイルが source of truth）** — `.env`（本番と共通の設定 = `OPENAI_API_KEY` / `L2_USE_REAL_LLM` 等を継承）→ `.env.dev`（dev 固有の上書き = ストリーム名・C2 URL）の順に読み込み、いずれも既存のプロセス環境変数を上書きする（過去実行の残値による事故を防ぐ）。
 3. **分離値の確認表示** — `REDIS_STREAM_KEY` / `L2_C2_URL`（主）/ `L2_C2_URL_READONLY`（副）/ VAD 設定 / `OPENAI_API_KEY`（`set` / `unset` だけ）を出力。URL は `host:port` で表示し、loopback 以外の host は `[HOST]` に伏せる（起動の出力は貼られることがあるため）。
 4. **分離違反の安全チェック** — `REDIS_STREAM_KEY` が本番 `aibyss:events`、未設定、空のどれか、または `L2_C2_URL` が本番ポート `8100` を指していたら **起動を中断**（`bus` は未設定を本番と読むので、行を書き忘れただけで dev 発話が本番 C2 に混入する。空の値は C2 にも HUD にも届かない）。`L2_USE_C2_RETRIEVER` が `true` でない場合は警告のみ。
-5. **起動前の確認** — `preflight --static --profile dev` を流し、C2 と V2 の `GET /health` を確かめる。失敗はまとめて赤く出し、`exit 1` で止まる。
+5. **起動前の確認** — `preflight --static --profile dev` を流し（本物の TTS なら、声も 1 人 1 回ずつ作る。数秒から十数秒の見込み）、C2 と V2 の `GET /health` を確かめる。失敗はまとめて赤く出し、`exit 1` で止まる。
    - **読んでいるストリームの照合**: `/health` の `stream` を実効の `REDIS_STREAM_KEY`（未設定は `aibyss:events`）と比べ、違えば止まる。V2 のポートは dev と prod で同じなので、別のモードの V2 が残っていても 200 を返し、確認が緑のまま字幕と bubble が出なくなるため。`status` が `ok` なのに `stream` がないのは古いプロセスなので、これも止まる。`disabled` はバスを読んでいないので比べず、黄色で知らせて続ける。
    - **C2**: 検索の設定によらず読む（C2 は検索のフラグと無関係に全発話を記録するので）。`L2_ENABLE_TOOLS` と `L2_ENABLE_RAG` と `L2_USE_C2_RETRIEVER` がすべて有効（記憶の検索に使う）なら、問題があれば赤で止まる。検索に使わない設定なら、接続できない、503、`stream` が違うときも止めず、黄色で知らせる（発話は Redis に残り、C2 を戻せば追いつく。`reason=append_failing` でも、C2 は書けなかった発話を ack せずに読み直すので、DB を直せば追いつく）。L2 と V2 だけの構成もこの形で起動できる。
    - **V2 の画面の数**: V2 の行の `ws_clients` で OBS の画面が繋がっているかを読める。足りなければ黄色で知らせるが、OBS を後から起動することもあるので止めない。`L2_OBS_WS_URL` が別の PC を指すなら `lan` が 0 のとき（同じ機械で `/status` を開いていると `total` は 0 にならないため）、loopback か未設定なら `total` が 0 のときに知らせる。
@@ -314,6 +314,7 @@ uv run python -m lab_lounge.run_loop --no-play
 
 **前提**:
 - Redis 起動済み（`aibyss-workspace` で `docker compose up -d`）
+- `L2_USE_REAL_TTS=true` なら、irodori サイドカーと VOICEVOX を **`run_dev.ps1` / `run_prod.ps1` より先に**起動しておく。起動前の確認で全員の声を 1 回ずつ作るので、立っていないと `tts-synth/<キャラ>` が FAIL になり、起動が止まる
 - 開発 C2（port 8101 / `c2-dev.db` / `aibyss:events-dev`、`aibyss-coral-chronicle/scripts/run_dev.ps1`。検索に使わない設定なら、止まっていても黄色で知らせて起動する）と V2（port 3200、`aibyss-nautilus-v2/scripts/run_dev.ps1`。別の URL なら `L2_V2_URL` で指す）が稼働
 - 本番 C2（port 8100 / `c2.db`）は過去の本番履歴を読むための副 C2 で、止まっていても起動できる。止まっている間は、検索のたびに副 C2 の分が `L2_C2_RETRIEVER_BUDGET_MS`（既定 800 ms）で打ち切りになり、本番の履歴なしで続く（`preflight --paid` の `c2/readonly` と `memory` は WARN）。本番 C2 を動かさない期間は `.env.dev` の `L2_C2_URL_READONLY` を空にすれば待たずに済む
 - `.env.dev` を作成済み（`cp .env.dev.example .env.dev`）
@@ -563,12 +564,37 @@ uv run --frozen --all-extras python -m lab_lounge.c2_probe timeouts --label past
 - **Agent モード / MCP ツール** (`graph.py`, `mcp_servers/`) — `L2_ENABLE_TOOLS=true` で LangGraph の ReAct エージェントが `ask_character`（他キャラへ質問。1 ターンに 2 回まで。3 回目からは相手を呼ばずに返す）/ `web_search`（Tavily）/ `retrieve_memory`（C2 会話メモリ）を呼ぶ。検索は補助なので、`web_search` は 8 秒（`L2_WEB_SEARCH_TIMEOUT_SEC`）で打ち切り、時間切れや API のエラーでは、エラーの本文を渡さずに「検索できませんでした」と返して会話を続ける。
 - **Retriever** (`retriever.py`) — `LocalRetriever`（seed corpus を numpy コサイン類似度で検索）/ `C2Retriever`（C2 の `/retrieve` を HTTP で叩く）/ `CompositeRetriever`（両者を RRF でマージ）。`L2_ENABLE_RAG` / `L2_USE_C2_RETRIEVER` で構成。
 - **フィラー** (`filler.py`) — 「えーっと」等のつなぎ発話を事前生成・キャッシュし、LLM 応答までの沈黙を埋める。VOICEPEAK キャラは emotion 付き。
-- **失敗のときの定型句と劣化の帯** (`filler.py`, `graph.py`, `degradation.py`) — LLM や TTS が失敗しても（課金切れ、429、拒否、出力の打ち切りなど）、API のエラー文や `None` を読み上げず、無音でターンを消さない。代わりにキャラの定型句（`data/filler_phrases/<slug>.txt` の `[degraded]` の節）を話す。定型句は前もって WAV を作っておけば合成せずに鳴る（`scripts/generate_filler_cache.py`）。ただし、話し手の声（irodori と VOICEVOX）だけが作れなかったときは、定型句を鳴らさず、決まった役が知らせる（下の「声の不調の知らせ」）。失敗の連続は `system.degraded` として V2 の `/status` に赤い帯で出す。
-- **声の道の見張り** (`voice_paths.py`, `tts.py`) — 声を作る道は 2 つある。スタジオのマイク（irodori。4 人分の声）と、オクタメイドの送り出し（VOICEVOX）。道ごとに状態を持ち、「道ごと壊れた」のか「一人の声だけ拾えない」のかを分けて帯に出す。片方の声が作れても、もう片方の不調の帯は消えない。サーバに届かない失敗は 1 回で、そうでない失敗は、別の人も失敗したか、だれの声も作れないまま同じ人が次のターンでも失敗したときに、道の不調とみなす。サーバの応答は 5 秒ごとに見守り、2 回続けて応答がなければ、合成を試さずにすぐ失敗にして会話を止めない。応答はあるのに不調の間は、15 秒ごとに短い文を試しに作り（音は鳴らさない）、作れたら帯を消す。VOICEPEAK と Edge TTS は見張らない（失敗は `tts_error` で、定型句を鳴らす）。
-- **声の不調の知らせ** (`voice_notices.py`, `graph.py`) — 話し手の声が届かなかったら、本人の定型句は鳴らさず、決まった役が、起きたことと話の要点を短く伝える。スタジオの人の声ならオクタメイドが、オクタメイドの声ならアルカが話す。届かなかった文は、話し手のカード（V2 の `/status`）に「届いていません」の印と一緒に、その人が次に考え始めるまで残る。同じ不調の 2 回目からは、「まだ届いていない」という言い方に替わる。スタジオのマイクごとの不調だけは、2 回目からは既定で声を出さない（`L2_VOICE_STUDIO_REPEAT_NOTICE`）。声が途中で切れたときは、知らせずにカードの印だけにする。知らせる人の声も出せなければ、だれも話さず、帯とカードだけになる。スタジオのマイクが直ったら、次に作れたスタジオの人の声（話し手、導入セリフ、協働の相手）の後に、オクタメイドが「戻りました」と一度だけ言う（知らせていた不調だけ）。再生しない呼び方（`run_once`、点検、`--no-play`）では知らせを作らず、定型句の道のまま。協働（`ask_character`）の相手の声が届かないときも、同じ役が短く知らせてから、話し手が「代わりに伝える」と分かる形で答えを伝える（話し手がアルカかオクタメイドなら、本人が知らせも兼ねることがある。知らせる人の声も出せなければ、話し手が自分で断ってから伝える。2 回目からは、知らせずに話し手が一言添える）。話し手自身の声の道も不調なら、協働の中では知らせず、話し手の番に任せる。オクタメイドの送り出しが直ったら、次のターンの最初に、本人が「戻りました」と一度だけ言う（同じく、知らせていた不調だけ）。話し手の LLM はその間も先へ進み、つなぎの言葉と本編はこの声の後に鳴る。3 秒で声ができなければ、そのターンでは鳴らさず、その次へ持ち越す。
+- **失敗のときの定型句と劣化の帯** (`filler.py`, `graph.py`, `degradation.py`) — LLM や TTS が失敗しても（課金切れ、429、拒否、出力の打ち切りなど）、API のエラー文や `None` を読み上げず、無音でターンを消さない。代わりにキャラの定型句（`data/filler_phrases/<slug>.txt` の `[degraded]` の節）を話す。定型句は前もって WAV を作っておけば合成せずに鳴る（`scripts/generate_filler_cache.py`）。ただし、話し手の声（irodori と VOICEVOX）だけが作れなかったときは、定型句を鳴らさず、決まった役が知らせる（下の「声が地上に届かないとき」）。失敗の連続は `system.degraded` として V2 の `/status` に赤い帯で出す。
+- **声の道の見張りと、不調の知らせ** (`voice_paths.py`, `voice_notices.py`) — irodori と VOICEVOX の声が届かないときに、決まった役が声で知らせ、画面にも残す（下の「声が地上に届かないとき」）。
 - **OBS 立ち絵連携** (`obs.py`) — OBS WebSocket でキャラの pose/emotion ソースを切り替え、発話タイミングと同期。
 - **VAD（発話検知）** (`audio_io.py`) — WebRTC VAD（推奨、`aggressiveness` 0–3）または RMS 閾値方式。
 - **配信文脈** (`stream_context.py`) — 「今日の配信内容」を全キャラのシステムプロンプトに重ねる（下記参照）。協働の相手として答えるときも、同じ配信文脈と今日の日付が入る。
+
+### 声が地上に届かないとき
+
+声を作る道は 2 つある。スタジオのマイク（irodori。ミミ、ちさめ、さくら、アルカの声）と、オクタメイドの送り出し（VOICEVOX）。この 2 つは道ごとに見張り、声が届かなければ、本人の定型句を鳴らす代わりに、もう片方の道にいる決まった役が短く知らせる。判定と帯は `voice_paths.py`、知らせの声は `voice_notices.py`、鳴らす時を決めるのは `graph.py`（話し手）、`mcp_servers/ask_character.py`（協働）、`run_loop.py`（ターンの頭）。帯が出ている間は、当たるキャラの OBS の状態の吹き出しも赤くなる（吹き出しを持たないアルカは、`/status` だけ）。
+
+| 起きたこと | 画面（V2 の `/status` の帯とカード） | 声で知らせる人 | 続いている間 | 直ったとき |
+|---|---|---|---|---|
+| **スタジオのマイク（irodori）の不調** | 帯 `voice_studio_down`。カードに届かなかった文と「届いていません」 | オクタメイド（起きたことと、話の要点） | 声は出さず、帯とカードだけ（`L2_VOICE_STUDIO_REPEAT_NOTICE=true` で、毎回一言だけ言う） | 帯が消える。次に作れたスタジオの人の声の後に、オクタメイドが「戻りました」と一度だけ言う |
+| **オクタメイドの送り出し（VOICEVOX）の不調** | 帯 `voice_sender_down`。カードは同じ | アルカ（オクタメイドの答えも伝える） | 毎回アルカが、「まだ届いていない」という言い方で答えを伝える | 帯が消える。次のターンの最初に、オクタメイド本人が「戻りました」と一度だけ言う |
+| **一人の声だけ拾えない**（irodori は動いている） | 帯 `voice_studio_missed`（`model` がその人）。カードは同じ | オクタメイド（話の要点も伝える） | 毎回オクタメイドが、「まだ届いていない」という言い方で伝える | 帯が消える（声では言わない） |
+| **協働（`ask_character`）の相手の声だけ届かない** | 帯は上の 3 つのどれか。相手のカードに、届かなかった答えと「届いていません」 | 相手がスタジオの人ならオクタメイド、オクタメイドならアルカ。続けて話し手が、代わりに答えを伝える（下記） | 知らせず、話し手が「まだ届いていない」と一言添えて答えを伝える | 上の 3 つと同じ |
+| **声が途中で切れた** | 帯は上の 3 つのどれか。カードに「途中で切れました」 | だれも知らせない（声は届き始めているため） | 同じ | 帯が消える |
+| **両方の道が不調** | 帯が 2 つ。カードは同じ | だれも話さない（知らせる人の声も出ないため） | 同じ | それぞれの帯が消える。「戻りました」は、声で知らせてあった不調だけ |
+| **見張らない声**（VOICEPEAK、Edge TTS） | 帯 `tts_error` | 知らせる役は無い。話し手なら本人の定型句を鳴らす。協働の相手なら、話し手に「届いていない」と答えの中身を返す | 同じ | 帯が消える |
+
+表に入らない決まり:
+
+- **「道ごと」か「一人だけ」か**: サーバに届かない失敗は 1 回で道の不調とみなす。そうでない失敗（HTTP 500 など）は、別の人も失敗したか、だれの声も作れないまま同じ人が次のターンでも失敗したときに、道の不調とみなす。片方の道の声が作れても、もう片方の帯は消えない。
+- **見守りと、直ったかの確かめ**: サーバの応答は 5 秒ごとに見る（`L2_VOICE_HEALTH_INTERVAL_SEC`）。2 回続けて応答がなければ、合成を試さずにすぐ失敗にして、会話を止めない。応答はあるのに不調の間は、15 秒ごとに短い文を試しに作り（音は鳴らさない）、作れたら帯を消す。
+- **カードの文**は、その人が次に考え始めるまで残る。ルカが読み上げて代わりに伝えられる。
+- **協働の相手の声**は、最初の一切れを最大 30 秒待つ。一切れも作れなければ、話し手（caller）に「届いていない」と中身を返し、相手が話した前提で呼応させない。話し手がオクタメイドのとき（と、オクタメイドに聞いたアルカ）は、本人が知らせも兼ねる。知らせる人の声も出せなければ、話し手が自分で断ってから伝える。話し手自身の声の道も不調なら、協働の中では知らせず、話し手の番に任せる。
+- **「戻りました」**は、声で知らせていた不調だけに言う。オクタメイドの送り出しのほうは、話し手の LLM を待たせずに裏で作り、つなぎの言葉と本編より先に鳴らす。3 秒で声ができなければ、そのターンでは鳴らさず、その次へ持ち越す。直ってから 180 秒（`L2_VOICE_RELAPSE_WINDOW_SEC`）以内の再発は、同じ不調の続きとみなす。
+- **知らせの文**は、知らせる人の LLM が作る（時間切れは `L2_VOICE_NOTICE_TIMEOUT_SEC`）。アルカとオクタメイドの LLM は、別の提供元にしておく（同じだと、そこが止まったときに両方の知らせが消える。[`preflight`](#4-preflight--配信前の点検) の `voice-notice` が見る）。
+- **再生しない呼び方**（`run_once`、点検、`--no-play`）では知らせを作らず、本人の定型句の道のまま進む。
+
+配信の前には、`preflight --static` が全員の声を 1 回ずつ実際に作って確かめる（`tts-synth/<キャラ>`）。
 
 ---
 
@@ -589,7 +615,7 @@ L2 はすべて Event Envelope (v0.1) でラップし、publish 前にスキー�
 
 links による因果: `llm.final.links = [utterance.final.event_id]`、`tts.done.links = [llm.final.event_id]`。
 
-`system.degraded` の `kind` は 13 種（`router_none`、`filler_none`、`agent_fallback`、`collab_error`、`empty_response`、`refusal`、`tts_error`、`pipeline_error`、`publish_fail`、`obs_disconnected`、`voice_studio_down`、`voice_sender_down`、`voice_studio_missed`）。失敗が始まったときと回復はすぐ、続く間は 30 秒に 1 回まで送り、続いている帯は 60 秒ごとに送り直す（V2 は 180 秒更新の無い帯を消す）。`router_none` と `filler_none` は 2 回続いてから送る。`publish_fail` は Redis が戻った後に、失った件数を 1 回だけ送る。定型句を話したターンの `llm.final` は `answer_mode` が `degraded` になる。最後の 3 種は声の道の帯で、`voice_paths.py` だけが出し入れする: `voice_studio_down`（スタジオのマイクの不調。`model` は `irodori_vd`）、`voice_sender_down`（オクタメイドの送り出しの不調。`model` は `voicevox`）、`voice_studio_missed`（一人の声だけ拾えない。`model` はキャラの slug）。`tts_error` は、見張らない声（VOICEPEAK など）だけの帯。協働（`ask_character`）の声の失敗（導入の一言と、協働先の応答）も、同じ分け方で数える。V2 が知らない種類は捨てられるので、V2 も 13 種を受け取る版にそろえる。協働先の声が一切れも作れなかったときは、caller に「届いていない」と中身を返し、話した前提で呼応させない（最初の一切れを最大 30 秒待ってから返す。だれが知らせるかは「声の不調の知らせ」）。
+`system.degraded` の `kind` は 13 種（`router_none`、`filler_none`、`agent_fallback`、`collab_error`、`empty_response`、`refusal`、`tts_error`、`pipeline_error`、`publish_fail`、`obs_disconnected`、`voice_studio_down`、`voice_sender_down`、`voice_studio_missed`）。失敗が始まったときと回復はすぐ、続く間は 30 秒に 1 回まで送り、続いている帯は 60 秒ごとに送り直す（V2 は 180 秒更新の無い帯を消す）。`router_none` と `filler_none` は 2 回続いてから送る。`publish_fail` は Redis が戻った後に、失った件数を 1 回だけ送る。定型句を話したターンの `llm.final` は `answer_mode` が `degraded` になる。最後の 3 種は声の道の帯で、`voice_paths.py` だけが出し入れする: `voice_studio_down`（スタジオのマイクの不調。`model` は `irodori_vd`）、`voice_sender_down`（オクタメイドの送り出しの不調。`model` は `voicevox`）、`voice_studio_missed`（一人の声だけ拾えない。`model` はキャラの slug）。`tts_error` は、見張らない声（VOICEPEAK など）だけの帯。協働（`ask_character`）の声の失敗（導入の一言と、協働先の応答）も、同じ分け方で数える。V2 が知らない種類は捨てられるので、V2 も 13 種を受け取る版にそろえる。声の道の 3 種は、V2 が当たるキャラの状態の吹き出し（OBS に映る）にも出す。残りの種類は `/status` だけに出る。どの帯のときにだれが知らせるかは「[声が地上に届かないとき](#声が地上に届かないとき)」の表。
 
 ---
 
@@ -694,7 +720,7 @@ uv run --frozen --all-extras pytest -v     # 詳細表示
 ルーティング (`test_router`)・挙手 (`test_dispatcher`, `test_character_status*`)・グラフ/Agent (`test_graph`, `test_graph_agent`)・
 Retriever/RAG (`test_retriever`, `test_rag_pipeline`)・STT/TTS (`test_stt`, `test_tts`, `test_voicepeak_tts`, `test_sherpa_streaming`)・
 ウェイクワード/VAD (`test_wake_word`, `test_speech_activated`)・MCP ツール (`test_ask_character`, `test_web_search`, `test_retrieve_memory`)・
-OBS (`test_obs`)・フィラー (`test_filler`)・配信文脈 (`test_stream_context`)・配信前の点検 (`test_preflight`)・起動スクリプト (`test_run_scripts`、`pwsh` がなければ skip)。LLM/STT/TTS 等の外部呼び出しはすべて mock。
+OBS (`test_obs`)・フィラー (`test_filler`)・配信文脈 (`test_stream_context`)・声の道と知らせ (`test_voice_paths*`, `test_voice_notices`, `test_lost_voice`, `test_lost_target_voice`, `test_sender_recovery`)・配信前の点検 (`test_preflight`)・起動スクリプト (`test_run_scripts`、`pwsh` がなければ skip)。LLM/STT/TTS 等の外部呼び出しはすべて mock。
 
 **テストは手元の環境に触れない**（`tests/conftest.py`、隔離そのものは `test_isolation` で確かめる）。サービスが起動中でも、`.env` に本物のキーがあっても、新しい clone と同じ結果になる。
 

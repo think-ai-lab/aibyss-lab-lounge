@@ -538,7 +538,9 @@ def build_system_degraded(
 
     LLM / TTS / OBS / Redis の劣化（失敗の連続）を V2 の /status に知らせるイベント。
     degradation.py が送る頻度を決め、run_loop の publisher がこの関数で組んで publish する。
-    V2 は種類ごとに最新の状態を持ち、count 0 か 180 秒の更新の無さで帯を消す。OBS の吹き出しには出さない。
+    V2 は種類ごとに最新の状態を持ち、count 0 か 180 秒の更新の無さで帯を消す。声の道の 3 種
+    (voice_studio_down、voice_sender_down、voice_studio_missed) だけは、V2 が当たるキャラの状態の吹き出し
+    (OBS に映る) にも出す。ほかの種類は /status だけに出し、OBS の吹き出しには出さない。
 
     Args:
         kind:   劣化の種類（degradation.KINDS の 13 種のどれか）
