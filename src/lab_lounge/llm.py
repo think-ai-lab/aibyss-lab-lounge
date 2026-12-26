@@ -236,6 +236,9 @@ def shared_openai_http_client() -> Any:
 
     WHY LangChain の既定を使わない: 応答のフックを足す口が無い。既定のクライアントにだけある、途切れた接続に気づく設定
          （TCP keepalive。60 秒の沈黙から動く）は無くなるが、L2 の要求はその前に時間切れになる（既定は 40 秒の沈黙）。
+
+    NOTE: ChatOpenAI には、一緒に http_socket_options=() も渡す。渡さないと、L2 が使わない非同期のクライアントにだけ
+          その設定が付き、代理サーバ（HTTPS_PROXY）を使う人に「代理サーバの設定は効かない」という的外れの警告が出る。
     """
     import openai
 
@@ -549,7 +552,7 @@ def _call_openai(
     _effort = get_llm_reasoning_effort()
     if _effort is not None:
         kwargs.setdefault("reasoning_effort", _effort)
-    llm = ChatOpenAI(model=model, http_client=shared_openai_http_client(), **kwargs)
+    llm = ChatOpenAI(model=model, http_client=shared_openai_http_client(), http_socket_options=(), **kwargs)
 
     # SystemMessage の組み立て: system_prompt + RAG context を結合
     parts: list[str] = []

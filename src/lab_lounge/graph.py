@@ -170,7 +170,7 @@ def _get_llm_for_agent(provider: str, model: str):
         # 導入セリフ) でのみ適用する。Agent 経路で推論を抑えたい場合は Responses API
         # (use_responses_api=True) への移行が必要 (別途検討)。
         # http_client: Anthropic と同じ理由。今は再試行しないので待つことは無いが、回数を戻したときに抜けないように渡す。
-        return ChatOpenAI(http_client=shared_openai_http_client(), **kwargs)
+        return ChatOpenAI(http_client=shared_openai_http_client(), http_socket_options=(), **kwargs)
 
 
 def _is_rag_enabled() -> bool:

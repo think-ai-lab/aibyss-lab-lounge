@@ -143,6 +143,7 @@ class TestGetLLMForAgentKwargs:
         MockChat.assert_called_once_with(
             model="gpt-x", timeout=60.0, max_retries=0, max_tokens=4096,
             http_client=shared_openai_http_client(),  # 長い Retry-After に従わないクライアント (使い回し)
+            http_socket_options=(),  # 代理サーバを使う人に、的外れの警告を出さない
         )
 
     def test_openai_agent_omits_reasoning_effort(self, monkeypatch):

@@ -179,6 +179,24 @@ def test_which_waits_are_dropped(headers, kept):
     assert response.headers == {**(headers if kept else {}), "content-type": "application/json"}
 
 
+@pytest.mark.parametrize("make", [
+    pytest.param(lambda: _get_llm_for_agent("openai", _MODELS["openai"]), id="agent"),
+    pytest.param(lambda: call_llm("こんにちは", model=_MODELS["openai"], provider="openai"), id="call_llm"),
+])
+def test_proxy_users_are_not_told_that_the_proxy_is_ignored(fake_llm, monkeypatch, caplog, make):
+    """代理サーバ（HTTPS_PROXY）を使う人に、「その設定は効かない」という的外れの警告を出さない。
+
+    http_client だけを渡すと、langchain-openai は、L2 が使わない非同期のクライアントのほうを見て、そう警告する。
+    """
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
+    # 警告はプロセスで 1 回しか出ない。ほかのテストで出た後でも、ここで見えるようにする。
+    monkeypatch.setattr("langchain_openai.chat_models._client_utils._proxy_env_warning_emitted", False)
+
+    make()
+
+    assert [record.getMessage() for record in caplog.records if "proxy" in record.getMessage()] == []
+
+
 def test_every_client_in_src_gets_the_limited_http_client():
     """src の中で Anthropic と OpenAI のクライアントを作る所は、どれも http_client を渡している。
 
