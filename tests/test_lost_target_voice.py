@@ -28,7 +28,7 @@ _COMMON = {"stream_id": _IDS[0], "session_id": _SESSION, "trace_id": _IDS[2]}
 _REMARK = "棚から始めます。灯りも足します。"  # 協働の相手の答え（2 文 = 2 チャンク）
 _INTRO, _FINAL = "聞かせてくださいな。", "まとめますわ。"
 _ARUKA_SAYS = "オクタメイドの声が届いていません。ミミ様、お願いします。"
-_SENDER_RECOVERED = [("octamaid", "送り出しが戻りました。"), ("octamaid", "オクタメイドの声は、地上に届いています。")]
+_SENDER_RECOVERED = [("octamaid", "送り出しが戻りました。")]
 _NOT_HEARD, _CUT_OFF = "届いていません", "途中で切れました"
 
 _NO_SERVER = ConnectionError("つながらない")  # 1 回で道の不調になる

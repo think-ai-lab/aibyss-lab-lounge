@@ -578,8 +578,24 @@ def recovery_reserved(path: str) -> bool:
         return ledger is not None and ledger.reserved
 
 
-def claim_recovery(path: str) -> bool:
+def is_back(path: str, made_at: int | None = None) -> bool:
+    """道が「戻りました」と言ってよい状態か。
+
+    Args:
+        path:    道
+        made_at: この道で声の一切れができた時の made_now()。渡すと、道がまだ「不調」の判定のままでも、
+                 直近の失敗より後にできた声なら、直った印と見る
+                 （判定が直るのは、文を最後まで作り終えた時なので、長い答えでは最初の一切れに間に合わない）
+    """
+    with _lock:
+        return _is_back(_state, path, made_at)
+
+
+def claim_recovery(path: str, made_at: int | None = None) -> bool:
     """復旧の声の予約を取る。True を受け取った人だけが鳴らす。
+
+    made_at（is_back と同じ）を渡すと、道がまだ「不調」の判定のままで予約が立っていなくても、声で知らせた不調で、
+    まだ「戻りました」と言っていなければ取れる。
 
     取った後は、必ず次のどれかを呼ぶ:
       - mark_recovery_played: 鳴らした
@@ -587,12 +603,15 @@ def claim_recovery(path: str) -> bool:
       - release_recovery:     鳴らせなかったので、次のターンへ持ち越す
 
     Returns:
-        予約があり、道が今は不調でなければ True。同時に呼ばれても、True を受け取るのは 1 つだけ
+        取れたか。同時に呼ばれても、True を受け取るのは 1 つだけ
     """
     with _lock:
         _prune(_state, _monotonic())
         ledger = _state.ledgers.get(path)
-        if ledger is None or not ledger.reserved or _state.paths[path].down:
+        if ledger is None or not _is_back(_state, path, made_at):
+            return False
+        unsaid = ledger.told and not (ledger.played or ledger.claimed)
+        if not (ledger.reserved or (_state.paths[path].down and unsaid)):
             return False
         ledger.reserved = False
         ledger.claimed = True
@@ -1008,6 +1027,15 @@ def _in_trouble(state: _State, unit: str) -> bool:
     """単位が今、不調か（道は down、一人の声は印の有無）。"""
     line = state.paths.get(unit)
     return line.down if line is not None else unit.removeprefix("voice:") in state.marks
+
+
+def _is_back(state: _State, path: str, made_at: int | None) -> bool:
+    """is_back の中身。"""
+    if not state.paths[path].down:
+        return True
+    band = state.bands.get(_DOWN_BAND[path])
+    # 不調のままで帯が無いのは、直近の失敗の後にできた声を鳴らして消した時（about_to_play）
+    return made_at is not None and (band is None or band.since <= made_at)
 
 
 def _enter_trouble(state: _State, unit: str, now: float) -> bool:

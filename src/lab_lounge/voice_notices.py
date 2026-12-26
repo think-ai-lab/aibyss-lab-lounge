@@ -197,7 +197,7 @@ SAY: {話した人}の声を、まだ拾えていません。
 LOG: 状態={話した人}の声を拾えず / 確度=確定、原因は不明 (相談)"""
 
 LINE_SENDER_RECOVERED = """\
-SAY: 送り出しが戻りました。オクタメイドの声は、地上に届いています。
+SAY: 送り出しが戻りました。
 LOG: 状態=復旧 / 確度=確定 (えらい)"""
 
 LINE_STUDIO_RECOVERED = """\
@@ -231,7 +231,7 @@ _DEFAULT_TIMEOUT_SEC = 8.0
 # 最後の音が鳴り終わってから、知らせを鳴らすまでの、いちばん短い間（秒）。
 # WHY: 声が聞こえたすぐ後に「声が届いていません」と言うと、いま聞こえた声のことに聞こえる。
 QUIET_BEFORE_NOTICE_SEC = 3.0
-# 「マイクが不調です」に続けて、同じ人が話の要点を伝えるときの間（秒）。続きなので短い。
+# 「マイクが不調です」に続けて、同じ人が話の要点か「戻りました」を言うときの間（秒）。続きなので短い。
 QUIET_BEFORE_REMARK_SEC = 1.0
 
 # 知らせの最初の一切れを再生の列へ渡す間だけ、その前に置く間（秒）を入れる。run_loop が読んで、鳴らす直前に待つ。
@@ -564,7 +564,7 @@ def say_recovery(path: str, outlet: VoiceOutlet) -> NoticeResult:
     return _say(line, {}, outlet, kind="recovery", quiet=None)
 
 
-def play_reserved_recovery(path: str, outlet: VoiceOutlet) -> NoticeResult | None:
+def play_reserved_recovery(path: str, outlet: VoiceOutlet, *, made_at: int | None = None) -> NoticeResult | None:
     """復旧の声の予約があれば、取って、鳴らして、始末する。無ければ何もしない。
 
     いつ鳴らすかは、呼ぶ側が決める（ターンの最初と最後は run_loop、オクタメイドが答える直前は ask_character）。
@@ -573,18 +573,20 @@ def play_reserved_recovery(path: str, outlet: VoiceOutlet) -> NoticeResult | Non
     始末（voice_paths の予約）:
       - 話せた:       鳴らした（1 つの不調で 1 回だけ）
       - 取り消された: 次のターンへ持ち越す
-      - それ以外:     捨てる（送り出しが使えないなど。次に回復した時に予約し直される）
+      - それ以外:     捨てる（送り出しが使えないなど。次に回復した時に予約し直される）。made_at を渡したときは、
+                      捨てずに残す（答えの前に言う形なので、ターンの終わりにもう一度言える）
 
     Args:
-        path:   直った道（voice_paths.STUDIO か SENDER）
-        outlet: 声の出し先
+        path:    直った道（voice_paths.STUDIO か SENDER）
+        outlet:  声の出し先
+        made_at: 直った印になる声ができた時の番号（voice_paths.claim_recovery と同じ）
 
     Returns:
         鳴らそうとした結果。予約が無かったか、思わぬ例外なら None
     """
-    if not voice_paths.claim_recovery(path):
+    if not voice_paths.claim_recovery(path, made_at):
         return None
-    settle = voice_paths.drop_recovery
+    settle = voice_paths.drop_recovery if made_at is None else voice_paths.release_recovery
     try:
         result = say_recovery(path, outlet)
         if result.spoken:
@@ -607,7 +609,10 @@ class WaitingNotice(Protocol):
     """答えを待つ間に「スタジオのマイクが不調です」と言う役（run_loop が作る）。"""
 
     def settle(self) -> NoticeResult | None:
-        """まだ作り始めていなければ、やめさせる。作っている途中なら、列に入るまで待つ。言ったなら、その結果を返す。"""
+        """まだ作り始めていなければ、やめさせる。作っている途中なら、列に入るまで待つ。言ったなら、その結果を返す。
+
+        言った後に直っていて「戻りました」を作っている途中なら、それもやめさせる。
+        """
 
 
 # このターンの、答えを待つ間の知らせ役。いなければ None。

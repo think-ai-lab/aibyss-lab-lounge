@@ -207,7 +207,7 @@ class TestThroughTheLoop:
         thinking = threading.Event()
         loop.at_think = thinking.set
         loop.at_synth["octamaid"] = lambda: _wait(thinking)
-        assert loop.run("octamaid")[:2] == _RECOVERY
+        assert loop.run("octamaid") == [*_RECOVERY, ("octamaid", _ANSWER)]
 
     def test_silent_when_it_cannot_be_made(self, loop):
         from lab_lounge import degradation
@@ -282,7 +282,7 @@ class TestThroughTheLoop:
         loop.at_think = lambda: _until(lambda: _FILLER in loop.heard)
         assert loop.run("octamaid") == [*_RECOVERY, _FILLER, ("octamaid", _ANSWER)]
         assert [status for slug, status in loop.cards if slug == "octamaid"] == ["thinking", "talking", "ready"]
-        assert seen == ["thinking", "thinking", "talking"]
+        assert seen == ["thinking", "talking"]
 
     @pytest.mark.parametrize("line", ["失礼", None])
     def test_a_failed_turn_plays_it_before_the_fixed_line(self, loop, monkeypatch, line):
@@ -329,14 +329,14 @@ class TestRecovery:
         """speak(outlet) を復旧の声の作り手にして始める。(復旧の声, 列, カードの管理役) を返す。"""
         manager, chunks = CharacterStatusManager(), queue.Queue()
         monkeypatch.setattr(voice_paths, "recovery_reserved", lambda path: path == voice_paths.SENDER)
-        monkeypatch.setattr(voice_notices, "play_reserved_recovery", lambda path, outlet: speak(outlet))
+        monkeypatch.setattr(voice_notices, "play_reserved_recovery", lambda path, outlet, **kwargs: speak(outlet))
         recovery = _Recovery.start_if_reserved(
             chunks, path=voice_paths.SENDER, output_dir=".", status_manager=manager, before_answer=before_answer,
         )
         return recovery, chunks, manager
 
     def test_nothing_starts_without_a_reservation(self, monkeypatch):
-        monkeypatch.setattr(voice_notices, "play_reserved_recovery", lambda *a: pytest.fail("予約が無いのに作り始めた"))
+        monkeypatch.setattr(voice_notices, "play_reserved_recovery", lambda *a, **k: pytest.fail("予約が無いのに作り始めた"))
         assert _Recovery.start_if_reserved(
             queue.Queue(), path=voice_paths.SENDER, output_dir=".",
         ) is None

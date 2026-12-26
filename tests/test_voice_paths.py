@@ -610,6 +610,37 @@ class TestRecoveryReservation:
         _ok("octamaid", path=SENDER)
         assert voice_paths.recovery_reserved(SENDER)
 
+    def test_a_voice_made_after_the_failure_shows_it_is_back(self, clock):
+        """長い答えの最初の一切れができた時。判定はまだ「不調」でも、「戻りました」と言える。"""
+        voice_paths.mark_told(_break_studio().unit)
+        made_at = voice_paths.made_now()
+        assert not voice_paths.is_back(STUDIO) and not voice_paths.claim_recovery(STUDIO)
+        assert voice_paths.is_back(STUDIO, made_at)
+        assert voice_paths.claim_recovery(STUDIO, made_at) and not voice_paths.claim_recovery(STUDIO, made_at)
+        voice_paths.mark_recovery_played(STUDIO)
+        assert voice_paths.said_recovered(STUDIO) and not voice_paths.claim_recovery(STUDIO, made_at)
+        _ok("mimi")
+        assert not voice_paths.recovery_reserved(STUDIO)  # 答えを作り終えた時に、もう一度予約されない
+
+    def test_a_voice_made_before_the_failure_shows_nothing(self, clock):
+        made_at = voice_paths.made_now()
+        voice_paths.mark_told(_break_studio().unit)
+        assert not voice_paths.is_back(STUDIO, made_at) and not voice_paths.claim_recovery(STUDIO, made_at)
+
+    def test_not_claimed_when_it_was_never_told(self, clock):
+        _break_studio()
+        assert not voice_paths.claim_recovery(STUDIO, voice_paths.made_now())
+
+    @pytest.mark.parametrize("released_first", [True, False])
+    def test_not_said_before_the_answer_is_reserved_when_it_ends(self, clock, released_first):
+        """答えの前に言えなかったら、答えを作り終えて直ったと分かった時に、予約が立つ。"""
+        voice_paths.mark_told(_break_studio().unit)
+        assert voice_paths.claim_recovery(STUDIO, voice_paths.made_now())
+        steps = [lambda: voice_paths.release_recovery(STUDIO), lambda: _ok("mimi")]
+        for step in steps if released_first else reversed(steps):
+            step()
+        assert voice_paths.recovery_reserved(STUDIO)
+
     def test_only_one_thread_gets_the_reservation(self):
         voice_paths.mark_told(_break_studio().unit)
         _ok("mimi")

@@ -2431,6 +2431,7 @@ def _tell_lost_voice(
     - 一人の声だけ拾えない:         オクタメイドが、発言の要点も伝える
     - スタジオのマイクの不調:       1 回目はオクタメイドが、決まった一言で知らせてから、発言の要点を伝える。
                                     一言を、答えを待つ間にもう言っていれば (voice_notices.waiting_notice)、要点だけ。
+                                    そのあと「戻りました」とも言っていれば、また壊れたことから。
                                     2 回目からは、決まった一言だけ (L2_VOICE_STUDIO_REPEAT_NOTICE が偽なら言わない)
     WHY 一言を先に決める: 答えを待つ間の知らせは別のスレッドにいる。片づけてから、このターンで言ったかを読む。
 
@@ -2446,25 +2447,30 @@ def _tell_lost_voice(
         知らせの結果。だれにも頼まなかったら None
     """
     said = voice_notices.settle_waiting_notice()
-    if voice_paths.is_told_in(voice_paths.STUDIO, failure.turn) and failure.path == voice_paths.STUDIO:
-        # このターンで、この人の声が届いていないと言った。その後に道が直って、この人の声だけが作れなかったときも、
+    studio = voice_paths.STUDIO
+    if (
+        failure.path == studio and voice_paths.is_told_in(studio, failure.turn)
+        and not voice_paths.said_recovered(studio)
+    ):
+        # このターンで、この人の声が届いていないと言ったまま。その後に道が直って、この人の声だけが作れなかったときも、
         # 起きたことは言い直さず、要点へ進む。
-        remark_result = voice_notices.tell_studio_remark(speaker, remark, outlet)
-        return said.followed_by(remark_result) if said is not None else remark_result
-    if failure.path == voice_paths.SENDER:
-        scene = "tell_answer"
-        result = voice_notices.tell_answer(speaker, remark, outlet, again=failure.told)
-    elif failure.scope == "voice":
-        scene = "tell_voice_missed"
-        result = voice_notices.tell_voice_missed(speaker, remark, outlet, again=failure.told)
-    else:
+        result = voice_notices.tell_studio_remark(speaker, remark, outlet)
+    elif failure.scope == "path" and failure.path == studio:
         result = _say_studio_trouble(speaker, outlet, told=failure.told)
-        if result is None or not result.spoken or failure.told:
-            return result
-        return result.followed_by(voice_notices.tell_studio_remark(speaker, remark, outlet))
-    if result.spoken and not failure.told:
-        voice_paths.mark_told(failure.unit, scene=scene)
-    return result
+        first = not failure.told or voice_paths.is_told_in(studio, failure.turn)
+        if first and result is not None and result.spoken:
+            result = result.followed_by(voice_notices.tell_studio_remark(speaker, remark, outlet))
+    else:
+        if failure.path == studio:
+            scene, tell = "tell_voice_missed", voice_notices.tell_voice_missed
+        else:
+            scene, tell = "tell_answer", voice_notices.tell_answer
+        result = tell(speaker, remark, outlet, again=failure.told)
+        if result.spoken and not failure.told:
+            voice_paths.mark_told(failure.unit, scene=scene)
+    if said is None:
+        return result
+    return said.followed_by(result) if result is not None else said
 
 
 def _say_studio_trouble(

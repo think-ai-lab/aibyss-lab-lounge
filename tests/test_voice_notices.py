@@ -353,8 +353,7 @@ class TestFixedLines:
         (lambda o: vn.say_studio_still_down("chisame", o, again=True), "ちさめさんの声が、また地上に届いていません。", "notice"),
         (lambda o: vn.say_target_missed("aruka", "sakura", o),
          "スタジオのマイクが、アルカの声を拾えませんでした。さくらさん、代わりに伝えてください。", "notice"),
-        (lambda o: vn.say_recovery(voice_paths.SENDER, o),
-         "送り出しが戻りました。オクタメイドの声は、地上に届いています。", "recovery"),
+        (lambda o: vn.say_recovery(voice_paths.SENDER, o), "送り出しが戻りました。", "recovery"),
         (lambda o: vn.say_recovery(voice_paths.STUDIO, o), "スタジオのマイクが戻りました。", "recovery"),
     ])
     def test_spoken_without_the_model(self, model, providers, stage, say, expected, kind):

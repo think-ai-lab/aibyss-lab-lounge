@@ -543,7 +543,7 @@ class TestPlayReservedRecovery:
         _reserve_recovery("sender")
         outlet = voice_notices.VoiceOutlet(str(tmp_path))
         assert voice_notices.play_reserved_recovery("studio", outlet) is None
-        assert voice_notices.play_reserved_recovery("sender", outlet).text.startswith("送り出しが戻りました。")
+        assert voice_notices.play_reserved_recovery("sender", outlet).text == "送り出しが戻りました。"
 
 
 # ─── run_loop まで通す ────────────────────────────────────────────
