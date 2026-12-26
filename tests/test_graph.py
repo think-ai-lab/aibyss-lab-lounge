@@ -718,6 +718,49 @@ class TestLoadMcpToolsDisableTools:
         assert names_none == names_default
 
 
+class TestWebSearchToolTimeRange:
+    """Agent の web_search_tool が、期間の指定 (time_range) を LLM に見せ、検索まで渡すこと。
+
+    WHY: Skills は time_range で直近に絞るよう案内しているのに、道具には query しか無く、LLM は従えなかった。
+    """
+
+    @pytest.fixture
+    def search(self, monkeypatch):
+        """検索の本体を、受け取った引数を記録するものに差し替え、(道具, 記録) を返す。"""
+        from lab_lounge.graph import _load_mcp_tools
+
+        calls = []
+
+        def fake_search(query, **kwargs):
+            calls.append((query, kwargs))
+            return "検索の結果"
+
+        monkeypatch.setattr("lab_lounge.mcp_servers.web_search.web_search", fake_search)
+        (tool,) = [t for t in _load_mcp_tools(character_slug="mimi") if t.name == "web_search_tool"]
+        return tool, calls
+
+    def test_schema_offers_the_four_ranges_as_an_optional_argument(self, search):
+        """LLM に見せる表に 4 つの選択肢と説明が載り、必須なのは query だけである。"""
+        tool, _ = search
+        schema = tool.tool_call_schema.model_json_schema()
+        time_range = schema["properties"]["time_range"]
+
+        assert schema["required"] == ["query"]
+        assert {"enum": ["day", "week", "month", "year"], "type": "string"} in time_range["anyOf"]
+        assert "直近の期間" in time_range["description"]
+
+    @pytest.mark.parametrize("args, used", [
+        ({}, None), ({"time_range": None}, None), ({"time_range": "week"}, "week"),
+        # 知らない値でも断らない。断ると、LLM が呼び直すまでの数秒、配信が黙る。
+        ({"time_range": "yesterday"}, None), ({"time_range": ""}, None),
+    ])
+    def test_the_range_reaches_the_search(self, search, args, used):
+        tool, calls = search
+
+        assert tool.invoke({"query": "新しいモデル", **args}) == "検索の結果"
+        assert calls == [("新しいモデル", {"time_range": used})]
+
+
 class TestAskCharacterToolTargets:
     """ask_character_tool の説明にある「聞ける相手」の一覧が、キャラの登録から作られること。
 

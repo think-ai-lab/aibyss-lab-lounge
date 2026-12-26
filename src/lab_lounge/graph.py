@@ -228,12 +228,27 @@ def _load_mcp_tools(
         # web_search ツール
         if "web_search" not in disable_set:
             try:
-                from .mcp_servers.web_search import web_search
+                from pydantic import BeforeValidator, Field
 
+                from .mcp_servers.web_search import TimeRange, known_time_range, web_search
+
+                # WHY time_range を LLM に見せる: Skills (skills/common/research.md) が「時事性が高い話題は
+                # time_range で直近に絞る」と案内している。道具に引数が無いと、LLM は従いようがない。
                 @lc_tool
-                def web_search_tool(query: str) -> str:
+                def web_search_tool(
+                    query: str,
+                    time_range: Annotated[
+                        TimeRange | None,
+                        BeforeValidator(known_time_range),  # 知らない値でも断らず、期間なしで検索する
+                        Field(description=(
+                            "結果を直近の期間に絞る (day=1日 / week=1週間 / month=1か月 / year=1年)。"
+                            "ニュース、モデルや製品の新しい版、価格など、新しさが大事なときに使う。それ以外では省く。"
+                            "見つからなければ、期間を広げるか、省いて検索し直す。"
+                        )),
+                    ] = None,
+                ) -> str:
                     """インターネットで情報を検索する。最新のニュース、天気、事実確認など、リアルタイムの情報が必要な場合に使用する。"""
-                    return web_search(query)
+                    return web_search(query, time_range=time_range)
 
                 tools.append(web_search_tool)
                 registered.append("web_search")

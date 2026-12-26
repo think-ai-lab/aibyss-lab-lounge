@@ -128,7 +128,7 @@ def agent_env(fake_llm: FakeLLMServer, monkeypatch: pytest.MonkeyPatch) -> Itera
 
     やること:
         - L2_ENABLE_TOOLS=true（Agent を組み立てる）、L2_ENABLE_RAG=false（retrieve_memory を付けない。C2 へ行くため）
-        - TAVILY_API_KEY にダミーを入れる。web_search_tool は一覧に載るが、テストは呼ばせない
+        - TAVILY_API_KEY にダミーを入れる。web_search_tool は一覧に載る。呼ばせるテストは、外へ出ないように検索の本体を差し替える
         - bus の publish を記録係に差し替える。上の conftest が L2_BUS_FAIL_OPEN=false にしているので、
           差し替え漏れは Redis への接続の失敗として赤くなる
         - 吹き出しの文面を BUBBLE_TEXT に固定する

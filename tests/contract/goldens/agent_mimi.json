@@ -48,6 +48,24 @@
               "properties": {
                 "query": {
                   "type": "string"
+                },
+                "time_range": {
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "day",
+                        "week",
+                        "month",
+                        "year"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "<str>"
                 }
               },
               "required": [

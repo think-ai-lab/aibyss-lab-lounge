@@ -30,7 +30,7 @@ import contextvars
 import logging
 import os
 import re
-from typing import Any, Callable
+from typing import Any, Callable, Literal, get_args
 
 logger = logging.getLogger(__name__)
 
@@ -85,8 +85,19 @@ def _register_tools(mcp):
         return _web_search_impl(query, max_results, time_range)
 
 
-# Tavily が受け付ける time_range の許容値 (これ以外は無視してクラッシュを防ぐ)。
-_VALID_TIME_RANGES = frozenset({"day", "week", "month", "year"})
+# 検索の結果を絞れる期間。Tavily が受け付ける値だけを並べる。Agent の道具 (graph.py の web_search_tool) は、
+# これを引数の選択肢として LLM に見せる。
+TimeRange = Literal["day", "week", "month", "year"]
+_VALID_TIME_RANGES = frozenset(get_args(TimeRange))
+
+
+def known_time_range(value: object) -> str | None:
+    """期間の指定が使える値ならそのまま返し、それ以外 (空文字や知らない言葉など) は None (期間なし) にする。
+
+    WHY 断らない: 検索は補助。期間の値がおかしいだけで断ると、LLM が呼び直すまでの数秒、配信が黙る。
+         期間なしで検索すれば、答えの材料は返る。
+    """
+    return value if isinstance(value, str) and value in _VALID_TIME_RANGES else None
 
 
 def _with_deadline(call: Callable[[], Any], seconds: float) -> Any:
@@ -164,14 +175,14 @@ def _web_search_impl(query: str, max_results: int = 5, time_range: str | None = 
 
     timeout_sec = search_timeout_sec()
 
-    # time_range は許容値のみ採用 (不正値は無視)。kwargs を条件付きで組むことで、
+    # time_range は使える値のときだけ渡す。kwargs を条件付きで組むことで、
     # 未指定時は従来どおり TavilySearch(max_results, topic, search_depth) のまま保つ。
     tavily_kwargs: dict = {
         "max_results": max_results,
         "topic": "general",
         "search_depth": "basic",
     }
-    effective_range = time_range if time_range in _VALID_TIME_RANGES else None
+    effective_range = known_time_range(time_range)
     if effective_range:
         tavily_kwargs["time_range"] = effective_range
 

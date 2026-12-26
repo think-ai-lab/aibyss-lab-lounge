@@ -79,6 +79,37 @@ def test_agent_returns_structured_response_with_current_strategy(agent_env, capl
         assert config["responseJsonSchema"]["title"] == type_name
 
 
+@pytest.mark.parametrize("slug", ["mimi", "chisame", "sakura"])
+@pytest.mark.parametrize("sent_range, used", [("week", "week"), ("yesterday", None)])
+def test_search_range_goes_from_the_model_to_the_search(agent_env, monkeypatch, slug, sent_range, used):
+    """3 社とも、期間の選択肢が要求に載り、LLM が選んだ期間で 1 回だけ検索して、次の往復で答える。
+
+    WHY 知らない値も流す: 引数の誤りとして LLM へ突き返すと、呼び直しの往復（数秒の無音）が増える。
+    """
+    searches: list[tuple[str, str | None]] = []
+
+    def fake_search(query, *, time_range):
+        searches.append((query, time_range))
+        return "検索の結果"
+
+    monkeypatch.setattr("lab_lounge.mcp_servers.web_search.web_search", fake_search)
+    provider, model = _model_of(slug)
+    agent_env.llm.script(model, [("tool_call", {"name": "web_search_tool", "args": {"query": "新しいモデル", "time_range": sent_range}})])
+    agent_env.llm.scene(provider, "ok", text="見つけました")
+
+    result = _run(agent_env, slug)
+
+    assert json.loads(result.text)["response"] == "見つけました"
+    first, second = agent_env.llm.requests_for(provider, model)  # 道具を呼ぶ往復と、答える往復の 2 回だけ
+    assert searches == [("新しいモデル", used)]
+    assert "検索の結果" in json.dumps(second.body, ensure_ascii=False)
+    schema = tool_schemas(first)["web_search_tool"]
+    offered = schema["properties"]["time_range"]
+    choices = offered.get("enum") or offered["anyOf"][0]["enum"]  # Gemini は anyOf を使わず nullable にする
+    assert choices == ["day", "week", "month", "year"]
+    assert schema["required"] == ["query"]
+
+
 def test_google_empty_reply_falls_back(agent_env, caplog):
     """Gemini が上限切れで本文なしなら、構造化の読み取りに失敗し、単一ノードのフォールバックで答える。
 

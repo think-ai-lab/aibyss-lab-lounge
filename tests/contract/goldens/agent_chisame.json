@@ -79,6 +79,17 @@
                 "properties": {
                   "query": {
                     "type": "STRING"
+                  },
+                  "time_range": {
+                    "description": "<str>",
+                    "enum": [
+                      "day",
+                      "week",
+                      "month",
+                      "year"
+                    ],
+                    "nullable": true,
+                    "type": "STRING"
                   }
                 },
                 "required": [
