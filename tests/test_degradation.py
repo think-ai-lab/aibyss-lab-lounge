@@ -446,6 +446,51 @@ class TestConfigureFlushesPending:
         assert sent == [_payload("tts_error", 1)]
 
 
+class TestClearLeftovers:
+    """起動のときに、前の L2 が残した帯を消す（止めた L2 は回復を送れず、V2 に 180 秒残るため）。"""
+
+    def test_every_kind_is_cleared_once(self, clock, sent):
+        degradation.clear_leftovers()
+
+        assert sent == [_payload(kind, 0) for kind in degradation.KINDS]
+        assert degradation.snapshot() == {}, "消す知らせを、失敗として数えている"
+
+    def test_running_streaks_keep_their_band(self, clock):
+        """起動の途中で失敗した OBS など、この L2 で続いている種類の帯は消さない。"""
+        degradation.record_failure("obs_disconnected")
+        sent: list[dict] = []
+        degradation.configure(lambda _event_type, payload: sent.append(payload))
+
+        degradation.clear_leftovers()
+
+        assert sent[0] == _payload("obs_disconnected", 1)
+        assert [p["kind"] for p in sent[1:]] == [k for k in degradation.KINDS if k != "obs_disconnected"]
+
+    def test_failure_after_clearing_is_sent_as_usual(self, clock, sent):
+        """消した後に始まった失敗は、いつもどおりすぐ帯になり、回復でまた消える。"""
+        degradation.clear_leftovers()
+        sent.clear()
+
+        degradation.record_failure("voice_sender_down", model="voicevox")
+        degradation.record_ok("voice_sender_down")
+
+        assert sent == [_payload("voice_sender_down", 1, "voicevox"), _payload("voice_sender_down", 0)]
+
+    def test_stops_at_the_first_failed_send(self, clock, caplog):
+        """Redis に届かないとき、種類の数だけ警告を並べない。例外も外へ出さない（起動を止めない）。"""
+        calls: list[dict] = []
+
+        def publisher(_event_type: str, payload: dict) -> None:
+            calls.append(payload)
+            raise redis.ConnectionError("down")
+
+        degradation.configure(publisher)
+        degradation.clear_leftovers()
+
+        assert len(calls) == 1
+        assert len([r for r in caplog.records if "system.degraded を送れませんでした" in r.getMessage()]) == 1
+
+
 class TestReset:
     def test_reset_clears_state_and_publisher(self, clock, sent):
         degradation.record_failure("tts_error")

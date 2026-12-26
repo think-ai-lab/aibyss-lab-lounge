@@ -610,6 +610,37 @@ class TestRecoveryReservation:
         _ok("octamaid", path=SENDER)
         assert voice_paths.recovery_reserved(SENDER)
 
+    def test_a_voice_made_after_the_failure_shows_it_is_back(self, clock):
+        """長い答えの最初の一切れができた時。判定はまだ「不調」でも、「戻りました」と言える。"""
+        voice_paths.mark_told(_break_studio().unit)
+        made_at = voice_paths.made_now()
+        assert not voice_paths.is_back(STUDIO) and not voice_paths.claim_recovery(STUDIO)
+        assert voice_paths.is_back(STUDIO, made_at)
+        assert voice_paths.claim_recovery(STUDIO, made_at) and not voice_paths.claim_recovery(STUDIO, made_at)
+        voice_paths.mark_recovery_played(STUDIO)
+        assert voice_paths.said_recovered(STUDIO) and not voice_paths.claim_recovery(STUDIO, made_at)
+        _ok("mimi")
+        assert not voice_paths.recovery_reserved(STUDIO)  # 答えを作り終えた時に、もう一度予約されない
+
+    def test_a_voice_made_before_the_failure_shows_nothing(self, clock):
+        made_at = voice_paths.made_now()
+        voice_paths.mark_told(_break_studio().unit)
+        assert not voice_paths.is_back(STUDIO, made_at) and not voice_paths.claim_recovery(STUDIO, made_at)
+
+    def test_not_claimed_when_it_was_never_told(self, clock):
+        _break_studio()
+        assert not voice_paths.claim_recovery(STUDIO, voice_paths.made_now())
+
+    @pytest.mark.parametrize("released_first", [True, False])
+    def test_not_said_before_the_answer_is_reserved_when_it_ends(self, clock, released_first):
+        """答えの前に言えなかったら、答えを作り終えて直ったと分かった時に、予約が立つ。"""
+        voice_paths.mark_told(_break_studio().unit)
+        assert voice_paths.claim_recovery(STUDIO, voice_paths.made_now())
+        steps = [lambda: voice_paths.release_recovery(STUDIO), lambda: _ok("mimi")]
+        for step in steps if released_first else reversed(steps):
+            step()
+        assert voice_paths.recovery_reserved(STUDIO)
+
     def test_only_one_thread_gets_the_reservation(self):
         voice_paths.mark_told(_break_studio().unit)
         _ok("mimi")
@@ -701,6 +732,165 @@ class TestBandOrder:
         voice_paths.begin_turn()
         _fail("mimi", _refused())
         assert "voice_studio_down" in degradation.snapshot()
+
+
+# ─── 話している間、帯を残す ─────────────────────────────────────────
+
+
+class TestKeepingTheBand:
+    @pytest.fixture(autouse=True)
+    def _turn(self):
+        voice_paths.begin_turn()
+        voice_paths.begin_voices()
+
+    def test_kept_until_the_voices_end(self):
+        _fail("mimi", _refused())
+        _ok("mimi", "probe")
+        assert not voice_paths.is_down(STUDIO)  # 本当の状態は、直った時に変わる
+        assert _bands() == {"voice_studio_down": (1, "irodori_vd")}
+        assert voice_paths.band_of_voice("irodori_vd", "sakura") == "voice_studio_down"  # 作り置きの声も鳴らさない
+        voice_paths.end_voices()
+        assert _bands() == {} and voice_paths.band_of_voice("irodori_vd", "sakura") is None
+
+    def test_one_voice(self):
+        _fail("mimi")
+        _ok("mimi", "probe")
+        assert _bands() == {"voice_studio_missed": (1, "mimi")}
+        assert voice_paths.band_of_voice("irodori_vd", "mimi") == "voice_studio_missed"
+        assert voice_paths.band_of_voice("irodori_vd", "sakura") is None
+        voice_paths.end_voices()
+        assert _bands() == {}
+
+    def test_still_down_when_the_voices_end(self):
+        _fail("mimi", _refused())
+        voice_paths.end_voices()
+        assert _bands() == {"voice_studio_down": (1, "irodori_vd")}
+        _ok("mimi")
+        assert _bands() == {}
+
+    def test_not_kept_for_a_filler_or_a_voice_that_was_cut_off(self):
+        _fail("mimi", _refused(), kind="filler")
+        _ok("mimi")
+        assert _bands() == {}
+        attempt = _attempt("mimi", "main", STUDIO)
+        attempt.counting(None)()
+        attempt.failed(_refused())
+        assert _bands() == {"voice_studio_down": (1, "irodori_vd")}
+        _ok("mimi", "probe")
+        assert _bands() == {}
+
+    def test_not_kept_when_it_failed_after_the_turn(self):
+        """Agent の時間切れの後も動き続けた道具が、後から失敗した分。消す人がいないので残さない。"""
+        late = _attempt("mimi", "target", STUDIO)
+        voice_paths.end_voices()
+        late.failed(_refused())
+        _ok("mimi")
+        assert _bands() == {}
+        late = _attempt("mimi", "target", STUDIO)
+        voice_paths.begin_turn()
+        voice_paths.begin_voices()
+        late.failed(_refused())
+        _ok("mimi")
+        assert _bands() == {}
+
+    def test_the_next_turn_puts_away_what_was_left(self):
+        _fail("mimi", _refused())
+        _ok("mimi", "probe")
+        voice_paths.begin_turn()
+        assert _bands() == {}
+
+    def test_one_band_when_it_becomes_the_whole_path(self):
+        """残す理由も、道の帯へ移る。上がったのが、残さない種別の失敗でも。"""
+        _fail("mimi")
+        _ok("mimi", "probe")
+        _fail("sakura", _refused(), kind="filler")
+        assert _bands() == {"voice_studio_down": (1, "irodori_vd")}
+        _ok("sakura", "probe")
+        assert _bands() == {"voice_studio_down": (1, "irodori_vd")}
+        voice_paths.end_voices()
+        assert _bands() == {}
+
+    def test_another_voice_takes_over_the_band(self):
+        _fail("mimi")
+        _ok("mimi", "probe")
+        _fail("chisame")
+        assert _bands() == {"voice_studio_missed": (2, "chisame")}
+        voice_paths.end_voices()
+        assert _bands() == {"voice_studio_missed": (2, "chisame")}
+
+    def test_keep_band_only_while_it_is_down(self):
+        assert voice_paths.keep_band(STUDIO, "x") is False
+        _fail("mimi", _refused(), kind="filler")
+        assert voice_paths.keep_band(STUDIO, "x") is True
+        _ok("mimi")
+        assert voice_paths.keep_band(STUDIO, "x") is False
+        voice_paths.release_band("y")
+        assert _bands() == {"voice_studio_down": (1, "irodori_vd")}
+        voice_paths.release_band("x")
+        assert _bands() == {}
+
+    def test_two_reasons(self):
+        """先の一言を言い終わっても、本編が届かなかった分の話が続いていれば残る。"""
+        _fail("mimi", _refused(), kind="filler")
+        voice_paths.keep_band(STUDIO, "x")
+        _fail("mimi", _refused())
+        _ok("mimi", "probe")
+        voice_paths.release_band("x")
+        assert _bands() != {}
+        voice_paths.end_voices()
+        assert _bands() == {}
+
+    def test_hidden_when_the_voice_is_about_to_play(self):
+        _fail("mimi", _refused())
+        _ok("mimi", "probe")
+        voice_paths.about_to_play(SENDER, "octamaid", voice_paths.made_now())
+        voice_paths.about_to_play(None, "aruka", voice_paths.made_now())
+        assert _bands() != {}
+        voice_paths.about_to_play(STUDIO, "chisame", voice_paths.made_now())  # 同じ道の、ほかの人の声
+        assert _bands() == {}
+
+    def test_one_voice_is_hidden_only_by_that_voice(self):
+        _fail("mimi")
+        _ok("mimi", "probe")
+        voice_paths.about_to_play(STUDIO, "chisame", voice_paths.made_now())
+        assert _bands() != {}
+        voice_paths.about_to_play(STUDIO, "mimi", voice_paths.made_now())
+        assert _bands() == {}
+
+    def test_a_voice_made_before_the_failure_hides_nothing(self):
+        """協働の導入セリフが列で待っている間に、裏で相手の声が失敗した。"""
+        intro = voice_paths.made_now()
+        _fail("chisame", _refused(), kind="target")
+        voice_paths.about_to_play(STUDIO, "mimi", intro)
+        assert _bands() != {}
+
+    def test_hidden_before_the_whole_text_is_made_and_shown_again(self):
+        """長い答えの最初の一切れが聞こえた。残りが作れなければ、同じターンの 2 つ目で数えなくても、また出る。"""
+        _fail("mimi", _refused(), kind="filler")
+        attempt = _attempt("mimi", "main", STUDIO)
+        attempt.counting(None)()
+        voice_paths.about_to_play(STUDIO, "mimi", voice_paths.made_now())
+        assert _bands() == {} and voice_paths.is_down(STUDIO)
+        attempt.failed(_refused())
+        assert _bands() == {"voice_studio_down": (1, "irodori_vd")}
+
+    def test_words_made_before_a_failure_that_was_not_counted(self):
+        """同じターンの 2 つ目の失敗でも、その前にできていた声では消えない。"""
+        _fail("mimi", _refused(), kind="filler")
+        attempt = _attempt("mimi", "main", STUDIO)
+        attempt.counting(None)()
+        first_words = voice_paths.made_now()
+        attempt.failed(_refused())
+        voice_paths.about_to_play(STUDIO, "mimi", first_words)
+        assert _bands() == {"voice_studio_down": (1, "irodori_vd")}
+
+    def test_keep_band_outside_the_voices(self):
+        """再生しない呼び方では、消す人がいないので残さない。返す値は変わらない。"""
+        voice_paths.end_voices()
+        _fail("mimi", _refused())
+        assert voice_paths.keep_band(STUDIO, "x") is True
+        _ok("mimi")
+        assert _bands() == {}
 
 
 # ─── 見守り ───────────────────────────────────────────────────────

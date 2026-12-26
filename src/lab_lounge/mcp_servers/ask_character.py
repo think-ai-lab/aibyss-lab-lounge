@@ -683,7 +683,6 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
                 )
                 if voice_paths.path_of(caller_char.tts_provider) is None:
                     degradation.record_ok("tts_error")
-                _play_studio_recovery(caller_char.tts_provider, outlet, speaker_slug, target_char.slug)
 
                 # 順序保証 (= 「導入セリフ → 本応答」の合成完了順) は VOICEPEAK FIFO
                 # worker (= tts.py:_voicepeak_worker_fn) の直列合成 + playback queue の
@@ -769,10 +768,14 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
         # (例: chisame の「ええと……」/ sakura の「えっとぉ……」) を 1 つ挟むことで、
         # 受け止めの一言を経て自然に応答へ繋がる。bridge は事前生成キャッシュから取るため、
         # LLM/TTS のレイテンシも上乗せしない。
+        # 相手の声の道が直ったばかりなら、つなぎの代わりに、本人が「戻りました」と言ってから答える。
+        recovered = _play_sender_recovery(target_char.tts_provider, outlet)
         try:
-            from ..filler import copy_for_playback, select_filler_path
+            from ..filler import copy_for_playback, ready_made_kind, select_filler_path
             bridge_path, _ = select_filler_path(target_char.slug, "bridge")
-            if bridge_path:
+            if recovered:
+                pass
+            elif bridge_path:
                 # Phase 0.5-D-2-α: bridge filler 投入前に cancel_flag check。
                 # 却下/lapse 後 or fallback 起動後に bridge filler が
                 # _playback_queue に投入されないようにガードする (= 実走テスト
@@ -798,12 +801,18 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
                     #   渡すと HUD にそのまま出てしまうため、空文字を渡し、playback worker
                     #   側で「空文字なら speaking publish をスキップ」して直前の thinking
                     #   テロップを維持させる。
-                    on_tts_chunk(
-                        playback_copy.resolve().as_uri(),
-                        "",
-                        False,  # is_last=False — 本応答が続く
-                        target_char.slug,
-                    )
+                    # 作り置きの声だと伝える。相手の声が届いていなければ、鳴らす直前に run_loop が飛ばす。
+                    # WHY ここで決めない: 列に入れてから鳴るまでの間に、不調が分かることも、直ることもある。
+                    mark = ready_made_kind.set("bridge")
+                    try:
+                        on_tts_chunk(
+                            playback_copy.resolve().as_uri(),
+                            "",
+                            False,  # is_last=False — 本応答が続く
+                            target_char.slug,
+                        )
+                    finally:
+                        ready_made_kind.reset(mark)
                     logger.info(
                         "ask_character target bridge filler 投入: [%s] %s",
                         target_char.slug, bridge_path.name,
@@ -975,8 +984,6 @@ def _ask_character_impl(character_slug: str, question: str) -> str:
                 )
                 if voice_paths.path_of(target_char.tts_provider) is None:
                     degradation.record_ok("tts_error")
-                # 協働先のチャンクは、もう全部列に入っている。その後に並ぶ (caller の最後の声は、この後の完了の印を待つ)。
-                _play_studio_recovery(target_char.tts_provider, outlet, speaker_slug, target_char.slug)
             except Exception as exc:
                 synthesize_failed = True
                 synth_error[0] = exc
@@ -1205,29 +1212,37 @@ def _format_collab_voice_failed_for_caller(
 # ─── 協働先の声が届かないとき ─────────────────────────────────────
 
 
-def _play_studio_recovery(
-    tts_provider: str, outlet: voice_notices.VoiceOutlet | None, caller_slug: str | None, target_slug: str,
-) -> None:
-    """スタジオの人の声が作れた直後に呼ぶ。「マイクが戻りました」の予約があれば、その声の後に鳴らす。
+def _play_sender_recovery(target_provider: str, outlet: voice_notices.VoiceOutlet | None) -> bool:
+    """オクタメイドが答える直前に呼ぶ。「送り出しが戻りました」の予約があれば、答えの前に鳴らす。
 
     Args:
-        tts_provider: いま作れた声の TTS エンジン (スタジオの声でなければ何もしない)
-        outlet:       声の出し先。None なら作らない (点検)
-        caller_slug:  このターンの話し手 (協働を頼んだキャラ)
-        target_slug:  協働の相手
+        target_provider: 協働の相手の TTS エンジン (オクタメイドの送り出しでなければ何もしない)
+        outlet:          声の出し先。None なら作らない (点検)
 
-    WHY 話し手か相手がオクタメイドなら、カードに触らず is_last の印も外す: 復旧の声もオクタメイドが話す。印を付けると、
-         鳴り終わった時に再生の側がカードを READY にし、続く本人の声 (締めの声か、相手としての答え) の間に灰色になる。
+    Returns:
+        鳴らしたか。False なら、呼ぶ側はいつものつなぎを鳴らす
+
+    言うかどうかは、前の声 (話し手の導入セリフ) が鳴り終わった時に決める。
+    WHY: 先に列へ入れると、鳴るまでの間にまた壊れても「戻りました」と言ってしまう。待っても無音は増えない
+         (答えは、復旧の声が鳴っている間に作る)。
+
+    WHY カードに触らず、is_last の印も外す: 続けて本人が答える。印を付けると、鳴り終わった時に再生の側がカードを
+         READY にし、答えを作っている間に灰色になる。
     """
-    if outlet is None or voice_paths.path_of(tts_provider) != voice_paths.STUDIO:
-        return
-    if voice_notices.OCTAMAID in (caller_slug, target_slug):
-        put = outlet.on_tts_chunk
-        outlet = dataclasses.replace(
-            outlet, status_manager=None,
-            on_tts_chunk=lambda url, chunk_text, _is_last, slug: put(url, chunk_text, False, slug),
-        )
-    voice_notices.play_reserved_recovery(voice_paths.STUDIO, outlet)
+    if outlet is None or voice_paths.path_of(target_provider) != voice_paths.SENDER:
+        return False
+    put, wait_until_played = outlet.on_tts_chunk, voice_notices.wait_until_played.get()
+
+    def may_start() -> bool:
+        if wait_until_played is not None and not wait_until_played():
+            return False
+        return not outlet.cancelled() and not voice_paths.is_down(voice_paths.SENDER)
+
+    result = voice_notices.play_reserved_recovery(voice_paths.SENDER, dataclasses.replace(
+        outlet, status_manager=None, may_start=may_start,
+        on_tts_chunk=lambda url, chunk_text, _is_last, slug: put(url, chunk_text, False, slug),
+    ))
+    return result is not None and result.spoken
 
 
 def _reply_for_unheard_target(

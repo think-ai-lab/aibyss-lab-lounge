@@ -12,6 +12,7 @@ degradation.py — 劣化の数え方と、V2 の /status への知らせ（syst
     from lab_lounge import degradation
 
     degradation.configure(publisher)   # publisher(event_type, payload) -> None。セッション ID は呼び出し側が閉じ込める
+    degradation.clear_leftovers()      # 起動時に 1 回。前の L2 が残した帯を消す
     degradation.tick()                  # ターンの頭で
     degradation.record_failure("router_none", model="claude-haiku-4-5", status=429)
     degradation.record_ok("router_none")
@@ -24,6 +25,7 @@ degradation.py — 劣化の数え方と、V2 の /status への知らせ（syst
   - publish_fail は Redis が止まっている間は送らない（送れないので、記録だけ）。戻って最初の publish が
     通った後に、回数を 1 回だけ送る。回復の 0 は送らない（V2 の 180 秒の失効で消える）
   - publisher を登録する前に記録した失敗（起動の途中など）は、登録した時点で送る（configure）
+  - 起動のときは、続いていない種類の count 0 を 1 回ずつ送る（clear_leftovers）
 
 スレッド:
   - 録音、再生、Dispatcher、Agent の各スレッドから呼ばれる。状態はロック 1 本で守る
@@ -201,6 +203,26 @@ def configure(publisher: Publisher | None) -> None:
         _publish(payload)
 
 
+def clear_leftovers() -> None:
+    """前の L2 が残した帯を消す。run_loop が起動時に 1 回、configure のすぐ後に呼ぶ。
+
+    WHY: V2 が帯を消すのは、回復（count 0）が届いたときと、更新が 180 秒ないときだけ。止めた L2 は回復を
+    送れないので、起こし直した後も、もう直っている不調の帯が残る（声の道の 3 種は、配信に出る吹き出しも赤いまま）。
+    失敗の数はプロセスの中にしかなく、起動したばかりの L2 ではどの種類も続いていない。それを V2 に伝える。
+
+    いま続いている種類（起動の途中で繋がらなかった OBS など）は送らない。configure が出した帯を消さないため。
+    本当はまだ続いている不調は、この L2 で失敗が始まったとき（声の道は、見守りが気づいたとき）にまた帯になる。
+
+    送れなければ、残りの種類は送らずに戻る。Redis に届かないときに、種類の数だけ警告を並べないため
+    （残った帯は、V2 の 180 秒の失効で消える）。
+    """
+    for kind in KINDS:
+        if kind in _streaks:
+            continue
+        if not _publish(_payload(kind, 0, None, None)):
+            return
+
+
 def record_failure(kind: str, *, model: str | None = None, status: int | None = None) -> None:
     """失敗を 1 回数える。送る頻度の規則に当たれば system.degraded を送る。
 
@@ -349,14 +371,17 @@ def _payload(kind: str, count: int, model: str | None, status: int | None) -> di
     return {"kind": kind, "count": count, "model": model, "status": status}
 
 
-def _publish(payload: dict) -> None:
+def _publish(payload: dict) -> bool:
     """登録された publisher で送る。登録が無ければ何もしない。例外は WARNING にして外へ出さない。
 
     ロックの外で呼ぶこと（publisher は Redis を待つことがある。ほかのスレッドの記録を待たせない）。
+
+    Returns:
+        送れたら True。登録が無いときと、例外になったときは False
     """
     publisher = _publisher
     if publisher is None:
-        return
+        return False
     previous = _in_own_publish()
     _local.active = True
     try:
@@ -366,5 +391,7 @@ def _publish(payload: dict) -> None:
             "system.degraded を送れませんでした（publish_fail には数えません）: kind=%s %s: %s",
             payload.get("kind"), type(exc).__name__, exc,
         )
+        return False
     finally:
         _local.active = previous
+    return True

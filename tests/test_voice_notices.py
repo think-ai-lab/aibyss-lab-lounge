@@ -290,19 +290,22 @@ class TestOctamaidNotice:
 
         monkeypatch.setenv("L2_LLM_PROVIDER", "google")
         monkeypatch.setenv("L2_LLM_MODEL", "既定のモデル")
-        vn.tell_studio_down("mimi", "はい。", stage.outlet)
+        vn.tell_studio_remark("mimi", "はい。", stage.outlet)
         kwargs = model.calls[0][1]
         assert (True, kwargs["provider"], kwargs["model"]) == _get_llm_mode(CHARACTER_REGISTRY["octamaid"])
         assert kwargs["system_prompt"] == load_system_prompt(CHARACTER_REGISTRY["octamaid"])
         assert kwargs["max_retries"] == 1  # google は 0 を「既定の回数だけ再試行」と読む
 
     @pytest.mark.parametrize("tell,instruction,line", [
-        (lambda o: vn.tell_studio_down("sakura", "はい。", o),
-         "スタジオのマイクが不調で、さくらさんの声が地上に届きませんでした。",
-         "スタジオのマイクが不調です。さくらさんの声が、地上に届いていません。発言は、タブレットに残しています。ルカ、対応をお願いします。"),
+        (lambda o: vn.tell_studio_remark("sakura", "はい。", o),
+         "マイクが不調なことと、声が届いていないことは、もう言わないでください。",
+         "発言は、ディスプレイに残しています。ルカ、対応をお願いします。"),
+        (lambda o: vn.tell_studio_remark("sakura", "はい。", o, still=True),
+         "ルカに対応を求めることは、もう伝えてあるので、言わないでください。",
+         "発言は、ディスプレイに残しています。"),
         (lambda o: vn.tell_voice_missed("sakura", "はい。", o),
          "1. スタジオのマイクが、さくらさんの声を拾えなかったこと。",
-         "スタジオのマイクが、さくらさんの声を拾えませんでした。発言は、タブレットに残しています。ルカ、確認をお願いします。"),
+         "スタジオのマイクが、さくらさんの声を拾えませんでした。発言は、ディスプレイに残しています。ルカ、確認をお願いします。"),
         (lambda o: vn.tell_voice_missed("sakura", "はい。", o, again=True),
          "1. さくらさんの声を、まだ拾えていないこと。",
          "さくらさんの声を、まだ拾えていません。"),
@@ -313,6 +316,14 @@ class TestOctamaidNotice:
         assert instruction in model.calls[0][0]
         assert (result.text, result.source, result.reason, result.discarded) == (line, "fixed", None, "llm_error")
         assert "".join(text for text, _, _ in stage.chunks) == line
+
+    def test_the_plea_is_the_only_difference(self, model, providers, stage):
+        """不調が続いている間の要点は、1 回目の指示から、ルカへのお願いだけを外した文。"""
+        for still in (False, True):
+            vn.tell_studio_remark("mimi", "はい。", stage.outlet, still=still)
+        first, second = (set(call[0].splitlines()) for call in model.calls)
+        assert first - second == {"2. ルカに対応を求める一言。"}
+        assert second - first == {"ルカに対応を求めることは、もう伝えてあるので、言わないでください。"}
 
     @pytest.mark.parametrize("reply", [
         "ミミ様の声を拾えませんでした。",                       # 目印が無い
@@ -338,20 +349,22 @@ class TestOctamaidNotice:
 
     def test_malfunction_is_allowed_when_the_whole_path_is_down(self, model, providers, stage):
         model.reply = "SAY: スタジオのマイクが不調です。\nLOG: 状態=不調"
-        assert vn.tell_studio_down("mimi", "はい。", stage.outlet).source == "llm"
+        assert vn.tell_studio_remark("mimi", "はい。", stage.outlet).source == "llm"
 
     def test_empty_remark_uses_the_fixed_line(self, model, providers, stage):
-        result = vn.tell_studio_down("mimi", "", stage.outlet)
+        result = vn.tell_studio_remark("mimi", "", stage.outlet)
         assert (result.source, result.discarded, model.calls) == ("fixed", "unfilled", [])
 
 
 class TestFixedLines:
     @pytest.mark.parametrize("say,expected,kind", [
+        (lambda o: vn.say_studio_down("chisame", o),
+         "スタジオのマイクが不調です。ちさめさんの声が、地上に届いていません。", "notice"),
         (lambda o: vn.say_studio_still_down("chisame", o), "ちさめさんの声は、まだ地上に届いていません。", "notice"),
+        (lambda o: vn.say_studio_still_down("chisame", o, again=True), "ちさめさんの声が、また地上に届いていません。", "notice"),
         (lambda o: vn.say_target_missed("aruka", "sakura", o),
          "スタジオのマイクが、アルカの声を拾えませんでした。さくらさん、代わりに伝えてください。", "notice"),
-        (lambda o: vn.say_recovery(voice_paths.SENDER, o),
-         "送り出しが戻りました。オクタメイドの声は、地上に届いています。", "recovery"),
+        (lambda o: vn.say_recovery(voice_paths.SENDER, o), "送り出しが戻りました。", "recovery"),
         (lambda o: vn.say_recovery(voice_paths.STUDIO, o), "スタジオのマイクが戻りました。", "recovery"),
     ])
     def test_spoken_without_the_model(self, model, providers, stage, say, expected, kind):
@@ -419,7 +432,8 @@ class TestStops:
     @pytest.mark.parametrize("path,tell", [
         ("studio", lambda o: vn.tell_voice_unheard("octamaid", "mimi", o)),
         ("studio", lambda o: vn.tell_answer("octamaid", "はい。", o)),
-        ("sender", lambda o: vn.tell_studio_down("mimi", "はい。", o)),
+        ("sender", lambda o: vn.say_studio_down("mimi", o)),
+        ("sender", lambda o: vn.tell_studio_remark("mimi", "はい。", o)),
         ("sender", lambda o: vn.tell_voice_missed("mimi", "はい。", o)),
         ("sender", lambda o: vn.say_target_missed("mimi", "sakura", o)),
         ("sender", lambda o: vn.say_studio_still_down("mimi", o)),
@@ -439,7 +453,7 @@ class TestStops:
     def test_cancelled_while_the_model_was_thinking(self, model, providers, stage, reply):
         model.reply = reply
         model.before = lambda: setattr(stage, "cancelled", True)
-        assert vn.tell_studio_down("mimi", "はい。", stage.outlet).reason == "cancelled"
+        assert vn.tell_studio_remark("mimi", "はい。", stage.outlet).reason == "cancelled"
         assert (providers.calls, stage.chunks, stage.cards) == ([], [], [])
 
     def test_cancelled_during_synthesis_keeps_the_rest_out_of_the_queue(self, model, providers, stage):
@@ -452,6 +466,19 @@ class TestStops:
         assert stage.chunks == ["オクタメイドの声が、いま届いていません。"]
         assert (result.spoken, result.text, result.reason, result.tts) == (True, stage.chunks[0], "cancelled", None)
         assert stage.manager.get_status("aruka") == CharacterStatus.READY
+
+    @pytest.mark.parametrize("taken", [0, 1])
+    def test_dropped_on_the_way_to_the_queue(self, model, providers, stage, taken):
+        """渡した先が、列に入れずに捨てた。捨てられた分は、話したことにしない。残りも渡さない。"""
+        offered = []
+
+        def put(url, text, is_last, slug):
+            offered.append(text)
+            return len(offered) <= taken
+
+        result = vn.tell_voice_unheard("octamaid", "mimi", dataclasses.replace(stage.outlet, on_tts_chunk=put))
+        assert len(offered) == taken + 1
+        assert (result.text, result.reason, result.tts) == ("".join(offered[:taken]), "cancelled", None)
 
     @pytest.mark.parametrize("fail_at,text", [(0, ""), (1, "オクタメイドの声が、いま届いていません。")])
     def test_failed_synthesis(self, model, providers, stage, fail_at, text):
@@ -501,6 +528,73 @@ class TestStops:
         assert vn.tell_voice_unheard("octamaid", "mimi", vn.VoiceOutlet(str(tmp_path))).spoken
 
 
+# ─── 前に置く間、言う直前の確かめ、2 つを 1 つにまとめる ─────────────
+
+
+class TestQuiet:
+    @pytest.mark.parametrize("tell, seconds", [
+        (lambda o: vn.tell_voice_unheard("octamaid", "mimi", o), 3.0),  # アルカ
+        (lambda o: vn.tell_answer("octamaid", "はい。", o), 3.0),
+        (lambda o: vn.say_studio_down("mimi", o), 3.0),
+        (lambda o: vn.say_studio_still_down("mimi", o), 3.0),
+        (lambda o: vn.tell_voice_missed("mimi", "はい。", o), 3.0),
+        (lambda o: vn.say_target_missed("mimi", "sakura", o), 3.0),
+        (lambda o: vn.tell_studio_remark("mimi", "", o), 1.0),  # 同じ人の続きなので短い
+        (lambda o: vn.say_recovery(voice_paths.SENDER, o), None),  # 復旧の声には置かない
+    ])
+    def test_marks_only_the_first_chunk(self, model, providers, stage, tell, seconds):
+        seen = []
+        outlet = dataclasses.replace(stage.outlet, on_tts_chunk=lambda *a: seen.append(vn.quiet_before.get()))
+        assert tell(outlet).spoken
+        assert seen == [seconds, *[None] * (len(seen) - 1)]
+        assert vn.quiet_before.get() is None  # 知らせの後の声には残らない
+
+    def test_counted_from_the_later_of_the_last_sound_and_the_turn(self, monkeypatch):
+        clock = SimpleNamespace(now=100.0)
+        monkeypatch.setattr(vn, "_monotonic", lambda: clock.now)
+        monkeypatch.setattr(vn, "_sound_ended_at", float("-inf"))
+        assert vn.quiet_left(3.0, 99.0) == 2.0  # まだ何も鳴っていない
+        vn.note_sound_ended()
+        clock.now = 101.0
+        assert vn.quiet_left(3.0, 99.0) == 2.0
+        assert vn.quiet_left(3.0, 100.5) == 2.5  # 最後の音は、前のターン
+        clock.now = 110.0
+        assert vn.quiet_left(3.0, 99.0) == 0.0
+
+
+class TestMayStart:
+    @pytest.mark.parametrize("answer", [True, False])
+    def test_asked_once_before_anything_changes(self, model, providers, stage, answer):
+        asked = []
+
+        def may_start():
+            asked.append((list(stage.cards), list(stage.chunks)))
+            return answer
+
+        result = vn.say_studio_down("mimi", dataclasses.replace(stage.outlet, may_start=may_start))
+        assert asked == [([], [])]
+        assert (result.spoken, result.reason) == ((True, None) if answer else (False, "cancelled"))
+        assert len(stage.chunks) == (2 if answer else 0) and bool(stage.cards) is answer
+
+
+class TestFollowedBy:
+    def test_two_notices_become_one(self, model, providers, stage):
+        first, rest = vn.say_studio_down("mimi", stage.outlet), vn.tell_studio_remark("mimi", "", stage.outlet)
+        both = first.followed_by(rest)
+        assert (both.speaker, both.text, both.tts.duration_ms) == ("octamaid", first.text + rest.text, 200)
+
+    def test_an_unspoken_one_adds_nothing(self, model, providers, stage):
+        first = vn.say_studio_down("mimi", stage.outlet)
+        providers.fail_at = 0
+        assert first.followed_by(vn.tell_studio_remark("mimi", "", stage.outlet)) is first
+
+    def test_cut_in_the_middle_has_no_sound_of_its_own(self, model, providers, stage):
+        first = vn.say_studio_down("mimi", stage.outlet)
+        providers.fail_at = 1
+        both = first.followed_by(vn.tell_studio_remark("mimi", "", stage.outlet))
+        assert (both.text, both.tts) == (first.text + "発言は、ディスプレイに残しています。", None)
+
+
 # ─── ログ ─────────────────────────────────────────────────────────
 
 
@@ -521,7 +615,7 @@ class TestLog:
     def test_line_shows_who_and_why(self, model, providers, stage, caplog):
         model.reply = "SAY: エラーです。"
         with caplog.at_level(logging.INFO, logger=vn.__name__):
-            vn.tell_studio_down("mimi", "はい。", stage.outlet)
+            vn.tell_studio_remark("mimi", "はい。", stage.outlet)
         assert caplog.messages[-1] == (
             "VOICE NOTICE speaker=octamaid spoken=True source=fixed reason=- discarded=banned_word"
         )

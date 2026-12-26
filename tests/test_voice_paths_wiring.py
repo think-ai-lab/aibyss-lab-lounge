@@ -10,6 +10,7 @@ import json
 import logging
 import socket
 import threading
+import time
 import wave
 from io import BytesIO
 from types import SimpleNamespace
@@ -391,9 +392,19 @@ class TestCallers:
         monkeypatch.setattr(
             filler, "select_filler_path", lambda slug, category="opener", last_index=-1: (tmp_path / "a.wav", 0),
         )
+        # 声の失敗の後は、作り置きの声を飛ばし、2 本目の独り言まで進まない。ここでは数え方だけを見るので、鳴らしたことにする
+        monkeypatch.setattr(filler, "should_skip_ready_made", lambda slug, kind: False)
         with patch("lab_lounge.audio_io.play_audio_file"), patch("time.sleep"):
             filler.run_filler_loop("mimi", stop)
-        rows = [r.getMessage() for r in caplog.records if r.getMessage().startswith("VOICE SYNTH ")]
+
+        def synth_rows() -> list[str]:
+            return [r.getMessage() for r in caplog.records if r.getMessage().startswith("VOICE SYNTH ")]
+
+        # 2 本目は別のスレッドで作る。輪は止める合図で先に終わるので、行が出るまで待つ
+        deadline = time.monotonic() + 5
+        while len(synth_rows()) < 2 and time.monotonic() < deadline:
+            real_wait(threading.Event(), 0.01)
+        rows = synth_rows()
         assert len(rows) == 2 and all(" voice=mimi " in row and " kind=filler " in row for row in rows)
         assert [" counted=yes" in row for row in rows] == [True, False]  # 同じターンの 2 つ目
         assert _bands() == {"voice_studio_missed": (1, "mimi")}

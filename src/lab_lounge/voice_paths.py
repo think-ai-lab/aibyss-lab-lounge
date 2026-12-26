@@ -9,6 +9,7 @@ voice_paths.py — 声の道の状態と見張り（壊れたか、だれの声�
 責務:
   - 合成 1 回ごとの成功と失敗を受け取り、「道の不調」か「一人の声だけの不調」かを 1 か所で決める
   - 決めたとおりに、帯（system.degraded の voice_studio_down / voice_sender_down / voice_studio_missed）を出し入れする
+  - 不調について話している間は、途中で直っても、その帯を残す（画面と、聞こえてくる話を食い違わせないため）
   - 不調をすでに声で知らせたか、復旧の声を鳴らしたかを、単位ごとの帳簿に持つ（同じ知らせを繰り返さないため）
   - 道のサーバが応答しているかを見守り、応答があるのに不調の間は、短い文の試し合成で直ったかを確かめる
 声で知らせること自体は、ここではしない（知らせる側が、ここの判定を読んで使う）。
@@ -41,6 +42,13 @@ sender の失敗は、すべて道の不調。
     「失敗 → 作れた → 失敗」で、最後の失敗の帯が出るように
   - 数えない 2 つ目でも、接続の失敗なら道の不調に上げる（1 つ目が HTTP 500、2 つ目が時間切れ、など）
   - 試し合成と点検の失敗、最初の begin_turn() より前の失敗は数えない
+
+帯を残す（変えるのは帯だけ。is_down などの本当の状態と、予約や試し合成は、直った時に変わる）:
+  - 残し始める: 話の中身（本編か、協働の相手の答え）が 1 つも届かなかったと判定した時と、keep_band() を呼んだ時
+  - 消す:       残す理由が無くなって（release_band、end_voices）、本当に直っているとき
+  - その人の声が鳴る直前（about_to_play）には、残す理由があっても消す。声が聞こえているのに「不調」と出さないため
+  - 残せるのは、run_loop がターンの声を鳴らしている間（begin_voices から end_voices まで）だけ。ターンが終わった後に
+    失敗した分は残さないので、消す人のいない帯にならない
 
 スレッド:
   - 本編、協働の背景、フィラー、試し合成、見守りの各スレッドから呼ばれる。状態はロック 1 本で守る
@@ -202,6 +210,8 @@ class _Ledger:
 
     Attributes:
         told:         不調を声で知らせたか
+        told_turn:    知らせたターンの番号（知らせていないか、ターンの外なら None）
+        said_back:    最後に声で言ったのが「戻りました」か（不調が続いているともう一度言えば、False に戻る）
         played:       復旧の声を鳴らしたか（1 つの不調で 1 回だけ）
         reserved:     復旧の声の予約があるか（path の単位だけ）
         claimed:      予約を取った人が、いま鳴らそうとしているか
@@ -209,10 +219,31 @@ class _Ledger:
     """
 
     told: bool = False
+    told_turn: int | None = None
+    said_back: bool = False
     played: bool = False
     reserved: bool = False
     claimed: bool = False
     recovered_at: float | None = None
+
+
+@dataclass
+class _Band:
+    """いま出している帯 1 つ。
+
+    Attributes:
+        voice: voice_studio_missed の帯の人（声のキー）。道の帯なら None
+        since: 直近に失敗した時の通し番号（_State.serial）
+        kept:  直っても、まだ消さない理由の名前。空なら、直った時に消える
+    """
+
+    voice: str | None = None
+    since: int = 0
+    kept: set[str] = field(default_factory=set)
+
+
+# 帯を残す理由のうち、話の中身が届かなかった分。そのターンの声が全部鳴り終わるまで残す。
+_KEPT_FOR_TURN = "turn"
 
 
 @dataclass
@@ -229,8 +260,14 @@ class _State:
     marks: dict[str, int] = field(default_factory=dict)
     # studio の声のキー → 最後に作れた時の ok_serial
     last_ok: dict[str, int] = field(default_factory=dict)
-    # voice_studio_missed の帯に出している人（一度に 1 人だけ）
+    # 一人の声だけの不調として、voice_studio_missed の帯に出す人（一度に 1 人だけ）。直れば None
     missed: str | None = None
+    # いま出している帯。直っても残している分と、直る前に消した分があるので、上の状態とは別に持つ
+    bands: dict[str, _Band] = field(default_factory=dict)
+    # 失敗のたびに進む通し番号。声ができたのが、その失敗の前か後かを比べる
+    serial: int = 0
+    # 声を鳴らしている最中のターンの番号。None なら、帯は残せない
+    voices_turn: int | None = None
     turn: int | None = None
     trace_id: str | None = None
     # もう数えた（ターンの番号、声のキー）→ その声の道（道が回復した時に、その道の分をまとめて外す）
@@ -271,22 +308,105 @@ def begin_turn(trace_id: str | None = None) -> int:
     graph.begin_turn_stats とは別のもの。あちらは 1 ターンの LLM や道具の回数を集計する入れ物を置く。
     こちらは、声の失敗を同じターンの中で 1 回に束ねるための番号を進める。
 
+    前のターンが残した帯があれば、ここで片づける（end_voices が呼ばれないままターンが終わったときの備え）。
+
     Args:
         trace_id: ログ（VOICE SYNTH の trace）に残すためだけに受け取る。省ける
 
     Returns:
         新しいターンの番号（1 から）
     """
+    state = _state
     with _lock:
-        _state.turn = (_state.turn or 0) + 1
-        _state.trace_id = trace_id
-        return _state.turn
+        _stop_keeping(state)
+        state.turn = turn = (state.turn or 0) + 1
+        state.trace_id = trace_id
+    _flush(state)
+    return turn
 
 
 def current_turn() -> int | None:
     """今のターンの番号を返す。まだ 1 度も始まっていなければ None。"""
     with _lock:
         return _state.turn
+
+
+# ─── 話している間、帯を残す ─────────────────────────────────────────
+
+
+def begin_voices() -> None:
+    """今のターンの声を鳴らし始める。ここから end_voices() まで、直っても帯を残せる。再生するターンだけ呼ぶ。"""
+    with _lock:
+        _state.voices_turn = _state.turn
+
+
+def end_voices() -> None:
+    """今のターンの声が、全部鳴り終わった。残していた帯のうち、もう直っている分を消す。"""
+    state = _state
+    with _lock:
+        _stop_keeping(state)
+    _flush(state)
+
+
+def keep_band(path: str, reason: str) -> bool:
+    """道が今も不調なら、その帯を、直っても残すことにする。
+
+    WHY 見るのと残すのを一緒にする: 分けると、その間に直ったとき、帯が消えた後で「不調です」と言ってしまう。
+
+    Args:
+        path:   道
+        reason: 残す理由の名前。同じ名前で release_band() を呼ぶまで残る
+
+    Returns:
+        道が不調か。False なら、もう直っているので、言う必要も無い
+    """
+    with _lock:
+        if not _state.paths[path].down:
+            return False
+        _keep(_state, _DOWN_BAND[path], reason)
+        return True
+
+
+def keep_band_for_turn(path: str) -> bool:
+    """keep_band と同じ。ただし、そのターンの声が全部鳴り終わる（end_voices）まで残す。"""
+    return keep_band(path, _KEPT_FOR_TURN)
+
+
+def release_band(reason: str) -> None:
+    """keep_band() の理由を取り下げる。ほかに理由が無く、もう直っていれば、帯を消す。"""
+    state = _state
+    with _lock:
+        _drop_reason(state, reason)
+    _flush(state)
+
+
+def made_now() -> int:
+    """声の一切れができた時の番号。再生の列に入れる時に取っておき、about_to_play() に渡す。"""
+    with _lock:
+        return _state.serial
+
+
+def about_to_play(path: str | None, voice: str, made_at: int) -> None:
+    """その人の声を鳴らす直前に呼ぶ。その人の道と、その人だけの不調の帯を消す。作り置きの声では呼ばない。
+
+    道がまだ「不調」のままでも消す。
+    WHY: 直ったと分かるのは、文を全部作り終えた時。長い答えだと、最初の一切れが聞こえている間も帯が残ってしまう。
+         残りが作れなければ、その失敗で、また出る。
+
+    Args:
+        path:    その人の声の道（path_of の値）。None（見張らない声）なら何もしない
+        voice:   声のキー（キャラの slug）
+        made_at: その一切れの made_now()。直近の失敗より前にできていた声では、消さない
+                 （協働の導入セリフが鳴っている間に、裏で相手の声が失敗したときなど）
+    """
+    if path is None:
+        return
+    state = _state
+    with _lock:
+        for name, band in list(state.bands.items()):
+            if (name == _DOWN_BAND[path] or band.voice == voice) and band.since <= made_at:
+                _hide(state, name)
+    _flush(state)
 
 
 # ─── 今の状態を読む ────────────────────────────────────────────────
@@ -304,12 +424,57 @@ def is_unresponsive(path: str) -> bool:
         return _state.paths[path].unresponsive
 
 
+def band_of_voice(provider: str | None, voice: str) -> str | None:
+    """その人の声が今、地上に届いていないなら、出ている帯の名前を返す。届いているなら None。
+
+    「届いていない」は、その人の声の道の不調か、その人だけの不調（voice_studio_missed）の間。直った後も帯を残して
+    いる間は、同じに扱う。作り置きの声を鳴らす直前に見る（画面が「不調」なのに、本人の声が鳴る矛盾を防ぐ）。
+
+    Args:
+        provider: その人の TTS の provider
+        voice:    声のキー（キャラの slug）
+
+    Returns:
+        "voice_studio_down"、"voice_sender_down"、"voice_studio_missed" のどれか。届いているか、見張らない声なら None
+    """
+    path = path_of(provider)
+    if path is None:
+        return None
+    with _lock:
+        if _state.paths[path].down:
+            return _DOWN_BAND[path]
+        if _in_trouble(_state, voice_unit(voice)):
+            return _MISSED_BAND
+        return next((
+            name for name, band in _state.bands.items() if name == _DOWN_BAND[path] or band.voice == voice
+        ), None)
+
+
 def is_told(unit: str) -> bool:
     """その単位の不調を、もう声で知らせたか。回復して窓が過ぎた不調の分は False。"""
     with _lock:
         now = _monotonic()
         _prune(_state, now)
         return _told(_state.ledgers.get(unit), now)
+
+
+def is_told_in(unit: str, turn: int | None) -> bool:
+    """その単位の不調を、このターンの中で声で知らせたか（前のターンまでに知らせた分は False）。
+
+    Args:
+        unit: VoiceFailure.unit と同じ形
+        turn: ターンの番号（VoiceFailure.turn か current_turn()）。None（ターンの外）なら、いつも False
+    """
+    with _lock:
+        ledger = _state.ledgers.get(unit)
+        return turn is not None and _told(ledger, _monotonic()) and ledger.told_turn == turn
+
+
+def said_recovered(unit: str) -> bool:
+    """その単位について、最後に声で言ったのが「戻りました」か。True の間の再発に「まだ届いていません」と言うと、合わない。"""
+    with _lock:
+        ledger = _state.ledgers.get(unit)
+        return ledger is not None and ledger.said_back
 
 
 def failure_of(exc: BaseException | None) -> VoiceFailure | None:
@@ -339,6 +504,7 @@ def snapshot() -> dict:
             },
             "marks": sorted(_state.marks),
             "missed": _state.missed,
+            "kept": {name: sorted(band.kept) for name, band in _state.bands.items() if band.kept},
             "last_studio_voice": max(_state.last_ok, key=_state.last_ok.__getitem__, default=None),
             "ledgers": {
                 unit: {
@@ -370,7 +536,7 @@ def mark_told(unit: str, *, scene: str = "-") -> bool:
 
     Args:
         unit:  VoiceFailure.unit（"studio"、"sender"、"voice:<slug>"）
-        scene: ログに残す場面の名前。知らせに使った関数の名前を入れる（例 "tell_studio_down"）
+        scene: ログに残す場面の名前。知らせに使った関数の名前を入れる（例 "say_studio_down"）
 
     Returns:
         今回はじめて「知らせた」になったら True。もう知らせてあったら False
@@ -386,7 +552,7 @@ def mark_told(unit: str, *, scene: str = "-") -> bool:
             ledger = state.ledgers[unit] = _Ledger(recovered_at=None if _in_trouble(state, unit) else now)
         if _told(ledger, now):
             return False
-        ledger.told = True
+        ledger.told, ledger.told_turn = True, state.turn
         _log_state(state, unit, "notice", scene=scene)
         if ledger.recovered_at is not None:
             # 前の予約のために、窓を過ぎても残っていた帳簿なら、時計も今からにする。
@@ -394,6 +560,14 @@ def mark_told(unit: str, *, scene: str = "-") -> bool:
             _reserve_recovery(state, unit, ledger)
     _flush(state)
     return True
+
+
+def mark_still_down_said(unit: str) -> None:
+    """知らせた後も不調が続いていると、声で言った（said_recovered を False に戻す）。"""
+    with _lock:
+        ledger = _state.ledgers.get(unit)
+        if ledger is not None:
+            ledger.said_back = False
 
 
 def recovery_reserved(path: str) -> bool:
@@ -404,8 +578,24 @@ def recovery_reserved(path: str) -> bool:
         return ledger is not None and ledger.reserved
 
 
-def claim_recovery(path: str) -> bool:
+def is_back(path: str, made_at: int | None = None) -> bool:
+    """道が「戻りました」と言ってよい状態か。
+
+    Args:
+        path:    道
+        made_at: この道で声の一切れができた時の made_now()。渡すと、道がまだ「不調」の判定のままでも、
+                 直近の失敗より後にできた声なら、直った印と見る
+                 （判定が直るのは、文を最後まで作り終えた時なので、長い答えでは最初の一切れに間に合わない）
+    """
+    with _lock:
+        return _is_back(_state, path, made_at)
+
+
+def claim_recovery(path: str, made_at: int | None = None) -> bool:
     """復旧の声の予約を取る。True を受け取った人だけが鳴らす。
+
+    made_at（is_back と同じ）を渡すと、道がまだ「不調」の判定のままで予約が立っていなくても、声で知らせた不調で、
+    まだ「戻りました」と言っていなければ取れる。
 
     取った後は、必ず次のどれかを呼ぶ:
       - mark_recovery_played: 鳴らした
@@ -413,12 +603,15 @@ def claim_recovery(path: str) -> bool:
       - release_recovery:     鳴らせなかったので、次のターンへ持ち越す
 
     Returns:
-        予約があり、道が今は不調でなければ True。同時に呼ばれても、True を受け取るのは 1 つだけ
+        取れたか。同時に呼ばれても、True を受け取るのは 1 つだけ
     """
     with _lock:
         _prune(_state, _monotonic())
         ledger = _state.ledgers.get(path)
-        if ledger is None or not ledger.reserved or _state.paths[path].down:
+        if ledger is None or not _is_back(_state, path, made_at):
+            return False
+        unsaid = ledger.told and not (ledger.played or ledger.claimed)
+        if not (ledger.reserved or (_state.paths[path].down and unsaid)):
             return False
         ledger.reserved = False
         ledger.claimed = True
@@ -455,7 +648,7 @@ def _finish_recovery(path: str, event: str) -> None:
             return
         ledger.reserved = ledger.claimed = False
         if event == "recovery_played":
-            ledger.played = True
+            ledger.played = ledger.said_back = True
         _log_state(state, path, event)
     _flush(state)
 
@@ -657,6 +850,21 @@ def _judge_failure(
         # 固まった時間切れには気づけない。上げないと、次のターンまで一人だけの不調のままで、試し合成も始まらない。
         _path_down(state, path, now, status, turn)
     scope = "path" if path == SENDER or line.down else "voice"
+    band, in_trouble, shown = (
+        (_DOWN_BAND[path], line.down, None) if scope == "path" else (_MISSED_BAND, state.missed == voice, voice)
+    )
+    if not counted and in_trouble and turn is not None and attempt.kind not in _UNCOUNTED_KINDS:
+        # 束ねて数えない失敗。about_to_play が先に消した帯は出し直し（長い答えの途中で、また作れなくなった形）、
+        # 出ている帯は、この失敗より前にできていた声では消えないようにする。
+        if band not in state.bands:
+            _show(state, band, status, voice=shown)
+        else:
+            state.serial += 1
+            state.bands[band].since = state.serial
+    if attempt.kind in _MAIN_KINDS and attempt.chunks == 0 and turn is not None and turn == state.voices_turn:
+        # WHY ここで残し始める: 知らせると決めるのは、この少し後。その間に別のスレッドで直ると、帯が 1 度消える。
+        #     途中で切れた声では知らせないので、残さない。
+        _keep(state, band, _KEPT_FOR_TURN)
     ledger = state.ledgers.get(path if scope == "path" else voice_unit(voice))
     return VoiceFailure(
         path=path, voice=voice, kind=attempt.kind, scope=scope,
@@ -677,16 +885,17 @@ def _is_path_trouble(state: _State, voice: str, connection: bool) -> bool:
 def _path_down(state: _State, path: str, now: float, status: int | None, turn: int | None) -> None:
     """道を不調にして、帯を出す。すでに不調なら、帯の count が増えるだけ。"""
     line = state.paths[path]
+    kept: set[str] = set()
     if not line.down:
         line.down = True
-        if path == STUDIO and state.missed is not None:
-            # 一人だけの不調から、道の不調に上がった。同じ不調の帯を 2 つ並べない。
-            state.outbox.append(("ok", _MISSED_BAND))
+        if path == STUDIO:
+            # 一人だけの不調から、道の不調に上がった。同じ不調の帯を 2 つ並べない。残す理由は、道の帯へ移す。
+            kept = _hide(state, _MISSED_BAND)
             state.missed = None
         if _enter_trouble(state, path, now):
             _log_state(state, path, "relapse", turn=turn)
         _log_state(state, path, "down", turn=turn)
-    state.outbox.append(("fail", _DOWN_BAND[path], _PROVIDER_OF[path], status))
+    _show(state, _DOWN_BAND[path], status, kept=kept)
 
 
 def _voice_missed(state: _State, voice: str, now: float, status: int | None, turn: int | None) -> None:
@@ -696,7 +905,72 @@ def _voice_missed(state: _State, voice: str, now: float, status: int | None, tur
         _log_state(state, unit, "relapse", turn=turn)
     _log_state(state, unit, "missed", turn=turn)
     state.missed = voice
-    state.outbox.append(("fail", _MISSED_BAND, voice, status))
+    _show(state, _MISSED_BAND, status, voice=voice)
+
+
+def _show(
+    state: _State, name: str, status: int | None, *, voice: str | None = None, kept: Iterable[str] = (),
+) -> None:
+    """帯を出す。もう出ていれば、count が増え、だれの不調かが新しいほうに替わる。
+
+    Args:
+        voice: voice_studio_missed の帯の人。道の帯なら None
+        kept:  別の帯から引き継ぐ、残す理由
+    """
+    band = state.bands.setdefault(name, _Band())
+    state.serial += 1
+    band.voice, band.since = voice, state.serial
+    band.kept.update(kept)
+    path = next((path for path, down in _DOWN_BAND.items() if down == name), None)
+    state.outbox.append(("fail", name, voice if path is None else _PROVIDER_OF[path], status))
+
+
+def _hide(state: _State, name: str) -> set[str]:
+    """帯を消す。残す理由があっても消す。
+
+    Returns:
+        消した帯に付いていた、残す理由
+    """
+    band = state.bands.pop(name, None)
+    if band is None:
+        return set()
+    state.outbox.append(("ok", name))
+    return band.kept
+
+
+def _hide_if_over(state: _State, name: str) -> None:
+    """もう直っていて、残す理由も無ければ、帯を消す。"""
+    band = state.bands.get(name)
+    if band is None or band.kept:
+        return
+    if name == _MISSED_BAND:
+        over = state.missed is None
+    else:
+        over = not any(state.paths[path].down for path, down in _DOWN_BAND.items() if down == name)
+    if over:
+        _hide(state, name)
+
+
+def _keep(state: _State, name: str, reason: str) -> None:
+    """出ている帯に、残す理由を付ける。声を鳴らしている最中でないか、帯が出ていなければ、何もしない。"""
+    band = state.bands.get(name)
+    if band is not None and state.voices_turn is not None:
+        band.kept.add(reason)
+
+
+def _drop_reason(state: _State, reason: str) -> None:
+    """残す理由を 1 つ取り下げて、消せる帯を消す。"""
+    for name, band in list(state.bands.items()):
+        band.kept.discard(reason)
+        _hide_if_over(state, name)
+
+
+def _stop_keeping(state: _State) -> None:
+    """残す理由を全部取り下げて、消せる帯を消す。次の begin_voices() まで、残さない。"""
+    state.voices_turn = None
+    for name, band in list(state.bands.items()):
+        band.kept.clear()
+        _hide_if_over(state, name)
 
 
 def _set_mark(state: _State, voice: str, now: float) -> None:
@@ -720,7 +994,7 @@ def _judge_success(state: _State, path: str, voice: str, kind: str) -> None:
         state.last_ok[voice] = line.ok_serial
         if state.missed == voice:
             state.missed = None
-            state.outbox.append(("ok", _MISSED_BAND))
+            _hide_if_over(state, _MISSED_BAND)
             _log_state(state, voice_unit(voice), "recovered")
         _clear_mark(state, voice, now)
     recovered = line.down
@@ -730,7 +1004,7 @@ def _judge_success(state: _State, path: str, voice: str, kind: str) -> None:
             del state.counted[key]
     if recovered:
         line.down = False
-        state.outbox.append(("ok", _DOWN_BAND[path]))
+        _hide_if_over(state, _DOWN_BAND[path])
         _log_state(state, path, "recovered")
         if path == STUDIO:
             # WHY 全員の印を消す: 回復の前の失敗は、道のせいだったかもしれない。残すと、回復のあとに
@@ -753,6 +1027,15 @@ def _in_trouble(state: _State, unit: str) -> bool:
     """単位が今、不調か（道は down、一人の声は印の有無）。"""
     line = state.paths.get(unit)
     return line.down if line is not None else unit.removeprefix("voice:") in state.marks
+
+
+def _is_back(state: _State, path: str, made_at: int | None) -> bool:
+    """is_back の中身。"""
+    if not state.paths[path].down:
+        return True
+    band = state.bands.get(_DOWN_BAND[path])
+    # 不調のままで帯が無いのは、直近の失敗の後にできた声を鳴らして消した時（about_to_play）
+    return made_at is not None and (band is None or band.since <= made_at)
 
 
 def _enter_trouble(state: _State, unit: str, now: float) -> bool:

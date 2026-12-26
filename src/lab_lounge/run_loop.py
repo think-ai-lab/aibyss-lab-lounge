@@ -41,14 +41,25 @@ run_loop.py — ウェイクワード → 録音 → STT → Pipeline → TTS �
       ターンが例外で終わっても (Pipeline 失敗)、定型句を鳴らしてから次のループへ
     - 話し手の声だけが届かない (irodori と VOICEVOX の失敗) → 定型句は鳴らさず、決まった役が声で知らせる。
       届かなかった文は、話し手のカードに、次に考え始めるまで残す (graph._tts_node、voice_notices.py)
+    - スタジオのマイクの不調を、まだ知らせていなければ、答えを待たずにオクタメイドが一言だけ言う (_WaitingNotice)。
+      話の要点は、答えができてから graph が続ける。言ったターンのうちに直ったら、本人の声より先に「戻りました」と言う
+      (_BackBeforeAnswer)
+    - 不調について話している間は、途中で直っても、画面の帯を残す (voice_paths.begin_voices から end_voices まで)。
+      その人の声が鳴る直前には消す (_run_playback_worker)
+    - 知らせの前には、最後の音が鳴り終わってから 3 秒の間を置く (_run_playback_worker)
     - 劣化 (失敗の連続) は system.degraded として V2 の /status の赤い帯に出す (degradation.py)
     - 声の道 (スタジオのマイクと、オクタメイドの送り出し) は、本物の TTS のときだけ別のスレッドで見守る
       (voice_paths.py)。応答が無ければ帯を出し、直ったかは短い試し合成で確かめる
-    - オクタメイドの送り出しが直ったら、次のターンの最初に、本人が「戻りました」と一度だけ言う (_SenderRecovery)。
-      LLM はその間も先へ進む。3 秒で声ができなければ鳴らさず、その次のターンへ持ち越す
+    - 声で知らせた不調が直ったら、オクタメイドが「戻りました」と一度だけ言う (_Recovery)。呼ばれたのがオクタメイドなら、
+      送り出しの分はターンの最初。不調と言ったターンのうちに直った分は、本人の声の前 (上の _BackBeforeAnswer)。
+      ほかは、そのターンの声が全部鳴り終わってから (_play_recoveries_after_turn)。
+      オクタメイドに聞く協働の中では、本人が答える直前に ask_character が鳴らす。
+      3 秒で声ができなければ鳴らさず、その次のターンへ持ち越す
 """
 
 import argparse
+import contextlib
+import functools
 import logging
 import os
 import queue
@@ -196,6 +207,9 @@ def _spawn_handraise_phrase_playback(
                      用途で 1.5 秒程度の値が渡される (default 0 = IDLE 即時再生時)
         play_audio_fn: テスト差し替え用。None なら ``audio_io.play_audio_file``
 
+    その人の声が地上に届いていない間は、鳴らさない (should_skip_ready_made)。吹き出しと合図の音は、
+    別の所で出しているので変わらない。
+
     Returns:
         起動した daemon thread。phrase_path=None なら None。
     """
@@ -208,7 +222,11 @@ def _spawn_handraise_phrase_playback(
         if padding_sec > 0:
             time.sleep(padding_sec)
         try:
+            from .filler import should_skip_ready_made
+            if should_skip_ready_made(slug, "handraise"):
+                return
             play_audio_fn(str(phrase_path))
+            voice_notices.note_sound_ended()
         except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "handraise phrase 再生失敗: slug=%s err=%s", slug, exc,
@@ -504,7 +522,7 @@ def _is_filler_enabled() -> bool:
 
 
 def _run_filler_safe(
-    slug: str, stop_event: threading.Event, user_text: str = "", recovery: "_SenderRecovery | None" = None,
+    slug: str, stop_event: threading.Event, user_text: str = "", recovery: "_Recovery | None" = None,
 ) -> None:
     """フィラー再生ループ（例外を握り潰してログに出す）。
 
@@ -560,6 +578,7 @@ def _queue_degraded_line(speaker_hint: str | None, on_tts_chunk) -> str:
 
     音声は filler.prepare_degraded_audio で用意する (前もって作った WAV の写し。無ければ、本物の TTS のときだけ
     文面を合成する)。定型句も音も無ければ何もしない (ログと帯だけ)。例外は外へ出さない。
+    前もって作った WAV は、その人の声が地上に届いていない間は鳴らさない (should_skip_ready_made)。代わりの声も無い。
 
     Args:
         speaker_hint: wake で分かったキャラ (無ければ既定のキャラが話す)
@@ -571,19 +590,23 @@ def _queue_degraded_line(speaker_hint: str | None, on_tts_chunk) -> str:
     if on_tts_chunk is None:
         return ""
     try:
-        from .filler import prepare_degraded_audio, select_degraded_line
+        from .filler import as_ready_made, prepare_degraded_audio, select_degraded_line, should_skip_ready_made
 
         slug = _degraded_speaker(speaker_hint)
         line = select_degraded_line(slug)
         if line is None:
             logger.warning("定型句がありません [character=%s]。音なしで続けます。", slug)
             return ""
+        ready_made = line.audio is not None
+        if ready_made and should_skip_ready_made(slug, "degraded"):
+            return ""
         use_real_tts, _, _, _, output_dir = _get_tts_mode()
         audio = prepare_degraded_audio(slug, line, output_dir, allow_synthesis=use_real_tts)
         if audio is None:
             logger.warning("定型句の音声を用意できませんでした [character=%s]。音なしで続けます。", slug)
             return ""
-        on_tts_chunk(audio.url, line.text, True, slug)
+        with as_ready_made("degraded" if ready_made else None):
+            on_tts_chunk(audio.url, line.text, True, slug)
         logger.info("定型句で続けます [character=%s]: kind=pipeline_error text=%r", slug, line.text)
         return line.text
     except Exception as exc:  # noqa: BLE001 - 最後の砦の中の失敗で、ループを止めない
@@ -591,112 +614,436 @@ def _queue_degraded_line(speaker_hint: str | None, on_tts_chunk) -> str:
         return ""
 
 
-# ─── 送り出しの復旧の声 ───────────────────────────────────────────
+# ─── 本編を待たせずに、裏で作って鳴らす声 ─────────────────────────────
 
-# 復旧の声の最初の一切れを待つ上限 (ターンの頭から)。越えたら、そのターンでは鳴らさない。
-_SENDER_RECOVERY_WAIT_SEC = 3.0
-# 最初の一切れが入ってから、残りが列に入るのを待つ上限。越えたら残りをあきらめ、本編を先へ進める。
-_SENDER_RECOVERY_REST_SEC = 30.0
-# 全部が列に入ってから、鳴り終わるのをつなぎの言葉が待つ上限。
-# WHY: 挙手の片づけが列の中身を捨てると、「鳴り終わった」の印が立たない。待ち続けないための上限。
-_SENDER_RECOVERY_PLAY_SEC = 15.0
-_SENDER_RECOVERY_POLL_SEC = 0.05
+# 列に入れ始めた声の残り (または、作っている途中の知らせ) を、本編が待つ上限。越えたらあきらめて、先へ進む。
+_SIDE_VOICE_WAIT_SEC = 30.0
+_SIDE_VOICE_POLL_SEC = 0.05
 
 
-class _SenderRecovery:
-    """オクタメイドの「送り出しが戻りました」を、ターンの最初に一度だけ鳴らす。1 ターンに 1 つ作る。
+class _SideVoice:
+    """別のスレッドで作り、本編と同じ再生の列に入れる声の、共通の部分。1 ターンに 1 つ作る。
 
-    合成は別のスレッドで行い、本編 (run_pipeline) を待たせない。鳴る順は、復旧の声 → つなぎの言葉 → 本編。
-
-      - つなぎの言葉 (フィラー) は再生の列を通らずに直接鳴るので、wait_played() で鳴り終わるのを待ってから始める
-      - 本編のチャンクと、列の終わりの印は、wait_queued() で復旧の声が片づくのを待ってから列に入れる
+    「列に入れる」と「あきらめる」を、錠 1 つで必ずどちらか先に決める。あきらめた後にできた分は列に入れない
+    (もう始まったつなぎの言葉や本編と、声が重なったり、順番が入れ替わったりするため)。
 
     「片づいた」は、最後の一切れまで列に入ったか、このターンではもう鳴らさないと決まったこと。
 
-    WHY _on_tts_chunk を通さない: あちらはフィラーを止める (復旧の声の後には、つなぎの言葉を鳴らしたい)。
-    本編のチャンクの数も増えるので、チャンクを出さない TTS の本編を最後に鳴らす道が動かなくなる。
+    WHY _on_tts_chunk を通さない: あちらはフィラーを止め、鳴らした本編の数を数える。ここの声をその数に入れると、
+    チャンクを出さない TTS の本編を最後に鳴らす道が動かなくなる。
     """
+
+    _label = "裏で作る声"  # ログに出す名前
 
     def __init__(
         self, playback_queue: "queue.Queue[dict | None]", *, output_dir: str,
-        status_manager: "CharacterStatusManager | None", speaker_hint: str | None,
+        status_manager: "CharacterStatusManager | None",
     ) -> None:
         """
         Args:
             playback_queue: このターンの再生の列
             output_dir:     音声ファイルの置き場所
-            status_manager: カードの状態の管理役 (無ければ None)
-            speaker_hint:   このターンで呼ばれたキャラ (分からなければ None)
+            status_manager: カードの状態の管理役 (触らないなら None)
         """
         self._queue = playback_queue
-        # 話し手がオクタメイドなら、考え中のカードに触らない。鳴り終わっても READY にせず (is_last の印を付けない)、
-        # 考えている間にカードが灰色になるのを防ぐ。
-        self._keep_card = speaker_hint == voice_notices.OCTAMAID
-        self._status_manager = None if self._keep_card else status_manager
         self._output_dir = output_dir
-        self._give_up_at = time.monotonic() + _SENDER_RECOVERY_WAIT_SEC
-        self._lock = threading.Lock()  # 「列に入れる」と「あきらめる」を、必ずどちらか先に決める
+        self._status_manager = status_manager
+        self._lock = threading.Lock()
         self._given_up = False
+        self._wait_since: float | None = None  # 列に入り始めた声の残りを、本編が待ち始めた時刻
         self._settled = threading.Event()
         # 列に入れた一切れごとの「鳴り終わった」の印。最後の一切れが欠けても、入った所までを待てるように全部に付ける。
         self._played: list[threading.Event] = []
 
+    def _deadline(self) -> float | None:
+        """この時刻を過ぎたらあきらめる。None なら、まだ期限は無い。錠を持って呼ばれる。"""
+        raise NotImplementedError
+
+    def _task(self, is_last: bool) -> dict:
+        """列に入れる一切れに足す項目。錠を持って呼ばれる。"""
+        return {"is_last": is_last}
+
+    def _is_given_up(self) -> bool:
+        """このターンではもう鳴らさないか。期限を過ぎていれば、ここであきらめる。"""
+        with self._lock:
+            limit = self._deadline()
+            if not self._given_up and not self._settled.is_set() and limit is not None and time.monotonic() >= limit:
+                self._given_up = True
+                self._settled.set()
+                logger.info("%sを待つのをやめました [列に入った数=%d]", self._label, len(self._played))
+            return self._given_up
+
+    def _enqueue(self, url: str, chunk_text: str, is_last: bool, character: str) -> bool:
+        """一切れを列に入れる。あきらめた後に届いた分は捨てる。
+
+        Returns:
+            列に入れたか。捨てたら False (voice_notices が、話したことに数えないため)
+        """
+        with self._lock:
+            if not self._given_up:
+                played = threading.Event()
+                self._queue.put({
+                    "url": url, "text": chunk_text, "character": character, "pose": None, "done_event": played,
+                    **self._task(is_last),
+                })
+                self._played.append(played)
+                logger.info("%sを再生キューに投入 [character=%s]: is_last=%s", self._label, character, is_last)
+                return True
+        # あきらめたのと入れ違いに届いた一切れ。もう TALKING になっているカードを戻す (鳴らないので、再生の側は戻さない)。
+        if self._status_manager is not None:
+            self._status_manager.set_status(character, CharacterStatus.READY)
+        return False
+
+    def _give_up(self) -> None:
+        """このターンではもう言わないと決める。錠を持って呼ぶ。"""
+        self._given_up = True
+        self._settled.set()
+
+    def give_way(self) -> bool:
+        """ほかの声か終わりの印を、列に入れる直前に呼ぶ。まだ列に入っていなければ言うのをやめ、入り始めていれば残りを待つ。
+
+        Returns:
+            一切れでも列に入ったか
+        """
+        with self._lock:
+            if not self._played:
+                self._give_up()
+                return False
+            self._wait_since = self._wait_since or time.monotonic()
+        return self.wait_queued()
+
+    def wait_queued(self) -> bool:
+        """片づくまで待つ。本編のチャンクと終わりの印を、列に入れる直前に呼ぶ。
+
+        Returns:
+            一切れでも列に入ったか
+        """
+        while not self._settled.wait(_SIDE_VOICE_POLL_SEC):
+            self._is_given_up()
+        return bool(self._played)
+
+
+# ─── スタジオのマイクの不調を、答えを待つ間に知らせる ──────────────────
+
+
+def _path_of(slug: str | None) -> str | None:
+    """その人の声の道 (voice_paths.STUDIO か SENDER)。見張らない声と、知らない slug は None。"""
+    from .characters import get_character
+
+    try:
+        return voice_paths.path_of(get_character(slug).tts_provider) if slug else None
+    except KeyError:
+        return None
+
+
+class _WaitingNotice(_SideVoice):
+    """答えを待っている間にスタジオのマイクの不調が分かったら、答えを待たずに、オクタメイドが一言だけ知らせる。
+
+    言うのは、次の全部がそろったとき:
+      - 呼ばれた人の声が、スタジオの道 (start_if_studio)
+      - スタジオの道の不調で、まだ声で知らせていない。言う直前にもう一度見て、直っていれば言わない
+      - このターンの声 (導入セリフ、協働の相手、本編) が、まだ 1 つも列に入っていない
+      - 最後の音 (何も鳴っていなければ、ターンの頭) から 3 秒たっている。鳴っているつなぎは最後まで待つ
+    言えなければ (送り出しも不調、など)、このターンではやり直さない。
+
+    言ったターンのうちに道が直ったら、続けて「戻りました」と言う (_BackBeforeAnswer が受け持つ)。
+
+    呼ぶ側の約束:
+      - 本編のチャンクを列に入れる前に、give_way() を呼ぶ。まだ列に入っていなければ、言うのをやめる。
+        列に入れるのは before_voice() の中で
+      - 終わりの印を列に入れる前に、close() を呼ぶ
+      - 話し手の声が届かなかったと分かって、次に言うことを決める前に、settle() を呼ぶ (graph が voice_notices 経由で)。
+        作っている途中なら、列に入るまで待つ
+    """
+
+    _label = "答えを待つ間の知らせ"
+
+    def __init__(self, playback_queue: "queue.Queue[dict | None]", *, speaker: str, hush, **kwargs) -> None:
+        """
+        Args:
+            speaker: 呼ばれた人の slug
+            hush:    つなぎの言葉を止め、鳴っている分が終わるまで待つ関数
+        """
+        super().__init__(playback_queue, **kwargs)
+        self._speaker = speaker
+        self._hush = hush
+        self._started_at = voice_notices.now()
+        self._begun = False  # 言うと決めて、作り始めたか
+        self._result: "voice_notices.NoticeResult | None" = None
+        self._ended = threading.Event()  # 言い終わったか
+        self._back = _BackBeforeAnswer(
+            playback_queue, output_dir=self._output_dir, status_manager=self._status_manager,
+        )
+        self.before_voice = self._back.before_voice
+
     @classmethod
-    def start_if_reserved(cls, playback_queue: "queue.Queue[dict | None]", **kwargs) -> "_SenderRecovery | None":
-        """復旧の声の予約があれば、別のスレッドで作り始めて返す。無ければ None (引数は __init__ と同じ)。"""
-        if not voice_paths.recovery_reserved(voice_paths.SENDER):
+    def start_if_studio(
+        cls, playback_queue: "queue.Queue[dict | None]", *, speaker_hint: str | None, **kwargs,
+    ) -> "_WaitingNotice | None":
+        """呼ばれた人の声がスタジオの道なら、別のスレッドで見張り始めて返す。違うか、分からなければ None。"""
+        if _path_of(speaker_hint) != voice_paths.STUDIO:
             return None
-        recovery = cls(playback_queue, **kwargs)
+        notice = cls(playback_queue, speaker=speaker_hint, **kwargs)
+        threading.Thread(target=notice._run, name="waiting-notice", daemon=True).start()
+        return notice
+
+    def _deadline(self) -> float | None:
+        return None if self._wait_since is None else self._wait_since + _SIDE_VOICE_WAIT_SEC
+
+    def _task(self, is_last: bool) -> dict:
+        # 間は _may_start で待ち終わっている。その後に別の音が入り込んだときのために、再生の側にも頼んでおく。
+        first = {} if self._played else {"quiet_sec": voice_notices.QUIET_BEFORE_NOTICE_SEC}
+        return {"is_last": is_last, **first}
+
+    @staticmethod
+    def _needed() -> bool:
+        """知らせる必要があるか (道の不調で、まだ知らせていない)。"""
+        return voice_paths.is_down(voice_paths.STUDIO) and not voice_paths.is_told(voice_paths.STUDIO)
+
+    def _run(self) -> None:
+        try:
+            while not self._needed():
+                if self._settled.wait(_SIDE_VOICE_POLL_SEC):
+                    return
+            with self._lock:
+                if self._given_up:
+                    return
+                self._begun = True
+            result = voice_notices.say_studio_down(self._speaker, voice_notices.VoiceOutlet(
+                output_dir=self._output_dir, on_tts_chunk=self._enqueue, status_manager=self._status_manager,
+                is_cancelled=self._is_given_up, may_start=self._may_start,
+            ))
+            if result.spoken:
+                voice_paths.mark_told(voice_paths.STUDIO, scene="say_studio_down")
+                self._result = result
+                self._back.allow()
+        except Exception as exc:  # noqa: BLE001 - 知らせが出ないだけで、本編は続ける (答えができた時に graph が知らせる)
+            logger.warning("%sに失敗しました: %s", self._label, type(exc).__name__)
+        finally:
+            self._queue.put({"_reached": self._on_ended})
+            self._settled.set()
+        self._back.watch(self._ended)
+
+    def _on_ended(self) -> None:
+        """言い終わった (再生の側が呼ぶ)。画面の「不調」を残すのをやめる。"""
+        voice_paths.release_band(self._label)
+        self._ended.set()
+
+    def _may_start(self) -> bool:
+        """つなぎを止め、前の音からの間が空くのを待ってから、まだ言う必要があるかを見る。言うなら、画面の「不調」も残す。"""
+        self._hush()
+        while (left := voice_notices.quiet_left(voice_notices.QUIET_BEFORE_NOTICE_SEC, self._started_at)) > 0:
+            if self._settled.wait(left):
+                return False
+        return self._needed() and voice_paths.keep_band(voice_paths.STUDIO, self._label)
+
+    def close(self) -> bool:
+        """ターンの声が出そろった。give_way() をして、「戻りました」を作っている途中なら、それも列に入るまで待つ。
+
+        Returns:
+            知らせが一切れでも列に入ったか
+        """
+        told = self.give_way()
+        self._back.finish()
+        return told
+
+    def settle(self) -> "voice_notices.NoticeResult | None":
+        """作り始めていなければやめ、作っている途中なら列に入るまで待つ。言ったなら、その結果を返す。
+
+        「戻りました」は、まだ列に入っていなければ、このターンではもう言わない。
+        WHY: この後に話すのは、届かなかった話の要点。そこへ「戻りました」を挟むと、話が合わない。
+        """
+        with self._lock:
+            if not self._begun:
+                self._give_up()
+                return None
+            self._wait_since = self._wait_since or time.monotonic()
+        self.wait_queued()
+        self._back.give_way()
+        return self._result
+
+
+class _BackBeforeAnswer:
+    """不調と言ったターンのうちにスタジオのマイクが直ったら、スタジオの人の声より先に「戻りました」と言う。
+
+    WHY: 言わずに本人が話すと、「声が届いていません」が間違いだったように聞こえる。
+
+    言う時は、次の早いほう。上で言えなければ、下でもう一度だけ試す (2 回言わないことは、予約が守る):
+      - 知らせが鳴り終わっていて、直ったと分かった時 (watch)。その前にほかの声が列に入っていれば、割り込まない
+      - 次の声を列に入れる直前 (before_voice)。スタジオの人の、その場で作った声なら、まだ「不調」の判定でも、
+        一切れできたことを直った印と見る
+    言えなければ (間に合わない、送り出しも不調、また壊れた) 予約を残し、_play_recoveries_after_turn に任せる。
+    """
+
+    def __init__(self, playback_queue: "queue.Queue[dict | None]", **kwargs) -> None:
+        """引数は _Recovery と同じ。知らせを言うまでは何もしない (allow)。"""
+        self._start = functools.partial(
+            _Recovery.start_if_reserved, playback_queue, path=voice_paths.STUDIO, **kwargs,
+        )
+        # 声を列に並べる順番。「戻りました」を作っている間、ほかの声は後ろで待つ。
+        self._order = threading.Lock()
+        self._lock = threading.Lock()  # 「言うと決める」と「もう言わない」を、どちらか先に決める
+        self._open = False  # このターンで、まだ言えるか
+        self._recovery: "_Recovery | None" = None
+        self._others = threading.Event()  # 見張りを終えるか (ほかの声が並んだ、もう言わない)
+
+    def allow(self) -> None:
+        """不調を知らせた。ここから言えるようにする。"""
+        self._open = True
+
+    def watch(self, notice_ended: threading.Event) -> None:
+        """知らせが鳴り終わるのを待ち、直ったら言う。ほかの声が並ぶか、もう言わないと決まるまで続ける。
+
+        WHY 鳴り終わりを待つ: 先に作っておくと、鳴るまでの間に、また壊れることがある。
+        """
+        while self._open and not self._others.wait(_SIDE_VOICE_POLL_SEC):
+            if not notice_ended.is_set() or not voice_paths.recovery_reserved(voice_paths.STUDIO):
+                continue
+            with self._order:
+                if not self._others.is_set():
+                    self._say()
+
+    @contextlib.contextmanager
+    def before_voice(self, character: str, made_at: int, *, ready_made: bool):
+        """声の一切れを列に入れる所を、この with で包む。必要なら、その前に「戻りました」を並べる。
+
+        Args:
+            character:  その声の人の slug
+            made_at:    その一切れの voice_paths.made_now()
+            ready_made: 作り置きの声か (道が直った印にならない)
+        """
+        studio = _path_of(character) == voice_paths.STUDIO
+        with self._order:
+            first = not self._others.is_set()
+            self._others.set()
+            # ほかの道の人の話の途中には挟まない。その人が話し始める前なら、直ったと分かっている分は先に言う。
+            if studio or first:
+                self._say(made_at if studio and not ready_made else None)
+            if studio and not ready_made:
+                self._open = False  # 言えずに本人が話し始めたら、話の途中には挟まない
+            yield
+
+    def _say(self, made_at: int | None = None) -> None:
+        """「戻りました」を列に入れ終わるか、言えないと決まるまで待つ。直っていなければ何もしない。順番を持って呼ぶ。"""
+        with self._lock:
+            now = voice_paths.made_now()  # 予約を見る前に取る。見た後の新しい失敗と区別するため
+            if voice_paths.recovery_reserved(voice_paths.STUDIO):
+                made_at = now
+            elif made_at is None or not voice_paths.is_back(voice_paths.STUDIO, made_at):
+                return
+            if not self._open:
+                return
+            self._recovery = recovery = self._start(made_at=made_at)
+        self._others.set()
+        if recovery is not None:
+            recovery.wait_queued()
+
+    def give_way(self) -> None:
+        """このターンではもう言わない。まだ列に入っていなければやめさせ、入り始めていれば残りを待つ。"""
+        with self._lock:
+            self._open, recovery = False, self._recovery
+        self._others.set()
+        if recovery is not None:
+            recovery.give_way()
+
+    def finish(self) -> None:
+        """このターンではもう言わない。作っている途中なら、列に入るまで待つ。"""
+        self._others.set()
+        with self._order:
+            self._open = False
+
+
+# ─── 復旧の声 ─────────────────────────────────────────────────────
+
+# 復旧の声の最初の一切れを待つ上限 (作り始めてから)。越えたら、そのターンでは鳴らさない。
+_RECOVERY_WAIT_SEC = 3.0
+# 全部が列に入ってから、鳴り終わるのをつなぎの言葉が待つ上限。
+# WHY: 挙手の片づけが列の中身を捨てると、「鳴り終わった」の印が立たない。待ち続けないための上限。
+_RECOVERY_PLAY_SEC = 15.0
+
+
+class _Recovery(_SideVoice):
+    """直った道の「戻りました」を、オクタメイドの声で一度だけ鳴らす。間に合わなければ、次のターンへ持ち越す。
+
+    ターンの最初に使うとき (呼ばれたのがオクタメイドで、送り出しが直っていた) は、合成は別のスレッドで進み、
+    本編 (run_pipeline) を待たせない。鳴る順は、復旧の声 → つなぎの言葉 → 本編。
+    答えの前に使うとき (made_at。_BackBeforeAnswer) は、鳴らせなくても予約を捨てず、画面の「不調」を消してから鳴る。
+
+      - つなぎの言葉 (フィラー) は再生の列を通らずに直接鳴るので、wait_played() で鳴り終わるのを待ってから始める
+      - 本編のチャンクと、列の終わりの印は、wait_queued() で復旧の声が片づくのを待ってから列に入れる
+    """
+
+    _label = "復旧の声"
+
+    def __init__(
+        self, playback_queue: "queue.Queue[dict | None]", *, path: str, output_dir: str,
+        status_manager: "CharacterStatusManager | None" = None, before_answer: bool = False, made_at: int | None = None,
+    ) -> None:
+        """
+        Args:
+            playback_queue: このターンの再生の列
+            path:           直った道 (voice_paths.STUDIO か SENDER)
+            output_dir:     音声ファイルの置き場所
+            status_manager: カードの状態の管理役 (無ければ None)
+            before_answer:  この後に、オクタメイド本人の答えが続くか
+            made_at:        不調と言ったターンの、答えの前に言うとき、直った印になる声の voice_paths.made_now()
+        """
+        # 本人の答えが続くなら、考え中のカードに触らない。鳴り終わっても READY にせず (is_last の印を付けない)、
+        # 考えている間にカードが灰色になるのを防ぐ。
+        self._path = path
+        self._before_answer = before_answer
+        self._made_at = made_at
+        super().__init__(
+            playback_queue, output_dir=output_dir, status_manager=None if before_answer else status_manager,
+        )
+        self._give_up_at = time.monotonic() + _RECOVERY_WAIT_SEC
+
+    @classmethod
+    def start_if_reserved(
+        cls, playback_queue: "queue.Queue[dict | None]", *, path: str, made_at: int | None = None, **kwargs,
+    ) -> "_Recovery | None":
+        """復旧の声の予約があれば、別のスレッドで作り始めて返す。無ければ None (引数は __init__ と同じ)。
+
+        made_at を渡したときは、呼ぶ側が直ったことを見てある。予約が立つ前でも作り始める。
+        """
+        if made_at is None and not voice_paths.recovery_reserved(path):
+            return None
+        recovery = cls(playback_queue, path=path, made_at=made_at, **kwargs)
         threading.Thread(target=recovery._run, daemon=True).start()
         return recovery
 
     def _run(self) -> None:
         """復旧の声を作って列に入れる。予約の始末 (鳴らした、持ち越す、捨てる) は voice_notices がする。"""
         try:
-            voice_notices.play_reserved_recovery(voice_paths.SENDER, voice_notices.VoiceOutlet(
+            voice_notices.play_reserved_recovery(self._path, voice_notices.VoiceOutlet(
                 output_dir=self._output_dir,
                 on_tts_chunk=self._enqueue,
                 status_manager=self._status_manager,
                 is_cancelled=self._is_given_up,
-            ))
+                may_start=self._may_start,
+            ), made_at=self._made_at)
         finally:
             self._settled.set()
 
-    def _is_given_up(self) -> bool:
-        """このターンではもう鳴らさないか。最初の一切れが間に合わなければ、ここであきらめる。"""
-        with self._lock:
-            limit = self._give_up_at + (_SENDER_RECOVERY_REST_SEC if self._played else 0.0)
-            if not self._given_up and not self._settled.is_set() and time.monotonic() >= limit:
-                self._given_up = True
-                self._settled.set()
-                logger.info("復旧の声を待つのをやめました [列に入った数=%d]", len(self._played))
-            return self._given_up
+    def _may_start(self) -> bool:
+        """作っている間に、また壊れていれば言わない。答えの前に言うときは、鳴る前に画面の「不調」を消すようにもする。"""
+        if not voice_paths.is_back(self._path, self._made_at):
+            return False
+        if self._made_at is not None:
+            # 直ったと分かる前や、届かなかった話を続けている間は、帯が残っている。「戻りました」とは合わない
+            self._queue.put({"_reached": functools.partial(
+                voice_paths.about_to_play, self._path, voice_notices.OCTAMAID, self._made_at,
+            )})
+        return True
 
-    def _enqueue(self, url: str, chunk_text: str, is_last: bool, character: str) -> None:
-        """一切れを列に入れる。あきらめた後に届いた分は捨てる (もう始まったつなぎの言葉や本編と、声が重なるため)。"""
-        with self._lock:
-            if not self._given_up:
-                played = threading.Event()
-                self._queue.put({
-                    "url": url, "text": chunk_text, "character": character, "pose": None,
-                    "is_last": is_last and not self._keep_card, "done_event": played,
-                })
-                self._played.append(played)
-                logger.info("復旧の声を再生キューに投入 [character=%s]: is_last=%s", character, is_last)
-                return
-        # あきらめたのと入れ違いに届いた一切れ。もう TALKING になっているカードを戻す (鳴らないので、再生の側は戻さない)。
-        if self._status_manager is not None:
-            self._status_manager.set_status(character, CharacterStatus.READY)
+    def _deadline(self) -> float:
+        return self._give_up_at + (_SIDE_VOICE_WAIT_SEC if self._played else 0.0)
 
-    def wait_queued(self) -> bool:
-        """復旧の声が片づくまで待つ。本編のチャンクと終わりの印を、列に入れる直前に呼ぶ。
-
-        Returns:
-            復旧の声が一切れでも列に入ったか
-        """
-        while not self._settled.wait(_SENDER_RECOVERY_POLL_SEC):
-            self._is_given_up()
-        return bool(self._played)
+    def _task(self, is_last: bool) -> dict:
+        # 同じ人が「不調です」と言ったすぐ後なので、少し間を空ける。
+        first = self._made_at is not None and not self._played
+        quiet = {"quiet_sec": voice_notices.QUIET_BEFORE_REMARK_SEC} if first else {}
+        return {"is_last": is_last and not self._before_answer, **quiet}
 
     def wait_played(self, stop_event: threading.Event) -> bool:
         """復旧の声が鳴り終わるか、鳴らさないと決まるまで待つ。つなぎの言葉を始める前に呼ぶ。
@@ -710,13 +1057,52 @@ class _SenderRecovery:
         """
         while not self._settled.is_set():
             self._is_given_up()
-            if stop_event.wait(_SENDER_RECOVERY_POLL_SEC):
+            if stop_event.wait(_SIDE_VOICE_POLL_SEC):
                 return False
-        play_limit = time.monotonic() + _SENDER_RECOVERY_PLAY_SEC
+        play_limit = time.monotonic() + _RECOVERY_PLAY_SEC
         while self._played and not self._played[-1].is_set() and time.monotonic() < play_limit:
-            if stop_event.wait(_SENDER_RECOVERY_POLL_SEC):
+            if stop_event.wait(_SIDE_VOICE_POLL_SEC):
                 return False
         return not stop_event.is_set()
+
+
+def _wait_until_played(playback_queue: "queue.Queue[dict | None]", playback_thread: threading.Thread) -> bool:
+    """いま再生の列に入っている声が、全部鳴り終わるまで待つ。再生の側が先に終わっていたら False。"""
+    reached = threading.Event()
+    playback_queue.put({"_reached": reached.set})
+    while not reached.wait(_SIDE_VOICE_POLL_SEC):
+        if not playback_thread.is_alive():
+            return False
+    return True
+
+
+def _play_recoveries_after_turn(
+    playback_queue: "queue.Queue[dict | None]", playback_thread: threading.Thread, voices_heard: set[str], *,
+    sender: bool, output_dir: str, status_manager: "CharacterStatusManager | None",
+) -> None:
+    """直った道の「戻りました」を鳴らす。そのターンの声が全部鳴り終わってから、終わりの印 (None) を入れる前に呼ぶ。
+
+    順は、オクタメイドの送り出し → スタジオのマイク。1 つ目が鳴り終わってから、2 つ目を言うかどうかを決める。
+    WHY 前の声を待つ: 先に作っておくと、それが鳴るまでの間に、また壊れることがある。
+    スタジオのマイクの分は、このターンで、スタジオの人の声が届いたときだけ。届いていなければ次へ持ち越す。
+
+    Args:
+        playback_queue:  このターンの再生の列
+        playback_thread: 再生の側のスレッド
+        voices_heard:    このターンで声が鳴った人の slug (再生の側が足す)
+        sender:          送り出しの分も鳴らすか (ターンの最初に鳴らすターンなら False)
+        output_dir:      音声ファイルの置き場所
+        status_manager:  カードの状態の管理役 (無ければ None)
+    """
+    for path in (voice_paths.SENDER, voice_paths.STUDIO) if sender else (voice_paths.STUDIO,):
+        if path == voice_paths.STUDIO and not any(_path_of(slug) == path for slug in voices_heard):
+            continue
+        recovery = _Recovery.start_if_reserved(
+            playback_queue, path=path, output_dir=output_dir, status_manager=status_manager,
+        )
+        if recovery is not None:
+            recovery.wait_queued()
+            _wait_until_played(playback_queue, playback_thread)
 
 
 def _run_playback_worker(
@@ -729,15 +1115,20 @@ def _run_playback_worker(
     done_delay_seconds: float = 5.0,
     on_last_chunk_played=None,
     status_manager: "CharacterStatusManager | None" = None,
+    voices_heard: set[str] | None = None,
 ) -> None:
     """
     再生ワーカー: キューから task dict を受け取り、音声再生と bubble publish を調停する。
 
     動作:
-    1. task dict 受信時:
+    1. task dict 受信時 (作り置きの声の印 "ready_made" があり、その人の声が地上に届いていなければ、
+       後始末だけして次へ進む。前の声の続きとして扱うので、間も立ち絵も変えない):
+       - 間を置く。不調の知らせの最初の一切れ ("quiet_sec" がある) は、最後の音が鳴り終わってからその秒数に
+         足りない分だけ。それ以外は、話す人が替わるときに 0.5 秒
        - キャラクターが変わったら set_pose_fn で立ち絵切替 (再生直前、正確なタイミング)
        - 前に話していた人の最後のチャンクに is_last の印が無く (声が途中で切れた)、立ち絵が neutral で
          ないままなら、その人を done_delay_seconds 秒後に neutral へ戻す
+       - その人の声の不調の帯が残っていれば消す (voice_paths.about_to_play。作り置きの声では消さない)
        - publish_bubble_fn(character, "speaking", chunk_text) を呼ぶ
        - play_audio_fn(url) で再生（ブロッキング）
        - cleanup_audio_fn(url) で後始末
@@ -749,6 +1140,7 @@ def _run_playback_worker(
          - done_delay_seconds 秒待って publish_bubble_fn(last_character, "done", "") を呼ぶ
          - break
        - 未 publish なら即 break（bubble は V2 安全弁で消える）
+    3. {"_reached": 関数} 受信時: その関数を呼ぶだけ（ここまでの声が、全部鳴り終わったことを知らせる）
 
     Sprint Axis D Block 1: OBS セリフテロップ表示
     Phase 3: 立ち絵切替を再生時点に移動 (TTS 生成時点ではなく)
@@ -757,7 +1149,10 @@ def _run_playback_worker(
     Args:
         q:                   queue.Queue[dict | None] — task dict または None sentinel
             task dict: {"url": str, "text": str, "is_last": bool, "character": str,
-                        "pose": str (optional)}
+                        "pose": str (optional),
+                        "ready_made": str (optional。作り置きの声の種類),
+                        "quiet_sec": float (optional。最後の音からこれだけ間を空けて鳴らす),
+                        "made_at": int (本編と協働の声だけ。その声ができた時の voice_paths.made_now())}
         publish_bubble_fn:   (character: str, step: str, text: str) -> None
         play_audio_fn:       (url: str) -> None  — ブロッキング再生
         cleanup_audio_fn:    (url: str) -> None  — 再生後のファイル削除等
@@ -779,6 +1174,8 @@ def _run_playback_worker(
                               害なし。もう READY のカードには触らない (_set_ready。
                               届かなかった文を消さないため)。
                               None (default) なら反映スキップ (= 後方互換)。
+        voices_heard:         鳴らした声の人の slug を足していく set。作り置きの声は、道が直った証しにならないので
+                              足さない。None なら何もしない。
     """
     speaking_published = False
     last_character: str | None = None
@@ -792,6 +1189,8 @@ def _run_playback_worker(
     prev_played_character: str | None = None
     # 直前に鳴らしたチャンクが、その人の最後のチャンクだったか。False のまま列が終われば、声が途中で切れている。
     prev_played_is_last = True
+    # 再生の側はターンの頭に始まる。このターンでまだ何も鳴っていないときの、知らせの前の間の起点。
+    started_at = voice_notices.now()
 
     def _return_to_neutral_later(character_slug: str) -> None:
         """done_delay_seconds 秒後に、立ち絵を neutral へ戻す (set_pose_fn が None なら何もしない)。"""
@@ -808,6 +1207,20 @@ def _run_playback_worker(
                 )
 
         threading.Timer(done_delay_seconds, _delayed_neutral).start()
+
+    def _skip_if_unheard(task: dict) -> bool:
+        """協働の相手のつなぎ (作り置きの声) を、その人の声が地上に届いていなければ、後始末だけして飛ばす。
+
+        Returns:
+            飛ばしたか。その場で作った声 ("ready_made" の印が無い task) は、いつも False
+        """
+        if not task.get("ready_made"):
+            return False
+        from .filler import should_skip_ready_made
+        if not should_skip_ready_made(task["character"], task["ready_made"]):
+            return False
+        cleanup_audio_fn(task["url"])
+        return True
 
     while True:
         task = q.get()
@@ -829,9 +1242,9 @@ def _run_playback_worker(
                 while q.queue:
                     item = q.queue.popleft()
                     if item is None or (
-                        isinstance(item, dict) and item.get("_drain")
+                        isinstance(item, dict) and (item.get("_drain") or item.get("_reached"))
                     ):
-                        # sentinel と他の drain task は維持 (= 後続の cleanup 経路で消費)
+                        # sentinel と他の drain task と、待っている人のいる目印は維持 (= 後続の cleanup 経路で消費)
                         kept.append(item)
                     else:
                         discarded += 1
@@ -863,6 +1276,14 @@ def _run_playback_worker(
                 time.sleep(done_delay_seconds)
                 publish_bubble_fn(last_character, "done", "")
             break
+
+        if task.get("_reached") is not None:
+            task["_reached"]()
+            continue
+
+        # 声が届いていない人のつなぎは鳴らさず、無かったものとして進む。もう分かっているなら、下の間も入れない。
+        if _skip_if_unheard(task):
+            continue
 
         # chunk dict に inline metadata (`_pre_play_status` / `_pre_play_bubble`) が
         # 埋め込まれていれば、worker が pop した直後 (= 物理再生開始の直前) に発火する。
@@ -912,8 +1333,20 @@ def _run_playback_worker(
         # 同一キャラ連続 chunks (= caller の長い応答を分割した chunk 2, 3, ...) では
         # 間を入れない (= 同じキャラが続けて話している自然な流れを保つ)。
         character = task["character"]
-        if prev_played_character is not None and character != prev_played_character:
-            time.sleep(0.5)
+        speaker_changed = prev_played_character is not None and character != prev_played_character
+        quiet_sec = task.get("quiet_sec")
+        if quiet_sec is not None:
+            # 知らせの前の間。話す人が替わる間もこの中に入っているので、足し合わせない。
+            pause = voice_notices.quiet_left(quiet_sec, started_at)
+        else:
+            pause = 0.5 if speaker_changed else 0.0
+        if pause > 0:
+            time.sleep(pause)
+        if speaker_changed:
+            # WHY もう一度見る: 相手の答えの合成は裏で進んでいて、この間に失敗することがある。見ないと、不調の帯が
+            # 出た直後に、つなぎが鳴る。
+            if _skip_if_unheard(task):
+                continue
             # 声が途中で切れた協働の相手には is_last のチャンクが来ないので、話す人が替わったここで戻す。
             # WHY 立ち絵も見る: 導入セリフと、相手のつなぎの言葉も is_last の印が無い。どちらも neutral のまま
             # 話すので、余分な切り替えを送らない。
@@ -923,6 +1356,9 @@ def _run_playback_worker(
                 and current_pose != "neutral"
             ):
                 _return_to_neutral_later(prev_played_character)
+
+        if "made_at" in task and not task.get("ready_made"):
+            voice_paths.about_to_play(_path_of(character), character, task["made_at"])
 
         # Phase 3: 再生直前にキャラクターが変わったら立ち絵切替 + HUD 通知
         # task["pose"] の値:
@@ -969,6 +1405,9 @@ def _run_playback_worker(
             speaking_published = True
             last_character = character
         play_audio_fn(task["url"])
+        voice_notices.note_sound_ended()
+        if voices_heard is not None and not task.get("ready_made"):
+            voices_heard.add(character)
         cleanup_audio_fn(task["url"])
 
         # Phase 0.5-D-3 follow-up 3: 物理再生完了後に prev_played_character を更新。
@@ -1078,6 +1517,8 @@ def run_loop(
     # router / filler / graph / bus などが記録した劣化を、このセッションの識別子で publish する。
     # 登録より前に記録した失敗 (起動の途中など) は、ここで送られる (degradation.configure を参照)。
     degradation.configure(_make_degraded_publisher(session_stream_id, session_id_root))
+    # 前の L2 が出したままの帯を消す (止めた L2 は回復を送れないので、V2 に 180 秒残る)。
+    degradation.clear_leftovers()
 
     # ─── 配信文脈の読み込み (起動時1回) ────────────────────────────
     # 「今日の配信内容」(data/stream_context/current.md) を読み込み、
@@ -1454,7 +1895,15 @@ def run_loop(
             _playback_thread: threading.Thread | None = None
             _filler_stop = threading.Event()
             _filler_thread: threading.Thread | None = None
-            _recovery: _SenderRecovery | None = None
+            _recovery: _Recovery | None = None
+            _voices_heard: set[str] = set()
+            _waiting: _WaitingNotice | None = None
+
+            def _hush_filler() -> None:
+                """つなぎの言葉を止め、鳴っている分が終わるまで待つ。"""
+                _filler_stop.set()
+                if _filler_thread is not None:
+                    _filler_thread.join(timeout=30)
 
             def _publish_bubble_safe(character: str, step: str, text: str) -> None:
                 """bubble.update を publish する。失敗は warning log のみ。
@@ -1524,16 +1973,19 @@ def run_loop(
                         # caller の最終応答経路では _bg_cleanup_pipeline が READY 反映する
                         # 経路と二重になるが、status_manager の冪等性で害なし。
                         "status_manager": status_manager,
+                        "voices_heard": _voices_heard,
                     },
                     daemon=True,
                 )
                 _playback_thread.start()
+                voice_paths.begin_voices()
 
-                # オクタメイドの送り出しが直っていたら、「戻りました」をこのターンの最初に鳴らす
-                _recovery = _SenderRecovery.start_if_reserved(
-                    _playback_queue, output_dir=_get_tts_mode()[4],
-                    status_manager=status_manager, speaker_hint=speaker_hint,
-                )
+                # 呼ばれたのがオクタメイドで、送り出しが直っていたら、「戻りました」をこのターンの最初に鳴らす。
+                # WHY ほかの人のターンでは最後: 呼ばれていない人が、答えの前に割り込む形になるため。
+                if speaker_hint == voice_notices.OCTAMAID:
+                    _recovery = _Recovery.start_if_reserved(
+                        _playback_queue, path=voice_paths.SENDER, output_dir=_get_tts_mode()[4], before_answer=True,
+                    )
 
                 # フィラー再生開始
                 if speaker_hint and _is_filler_enabled():
@@ -1543,6 +1995,21 @@ def run_loop(
                         daemon=True,
                     )
                     _filler_thread.start()
+
+                # 答えを待つ間に、スタジオのマイクの不調が分かったら知らせる。
+                # WHY フィラーの後: 知らせは、始まっているフィラーを止めてから鳴る。
+                if _get_tts_mode()[0]:
+                    _waiting = _WaitingNotice.start_if_studio(
+                        _playback_queue, speaker_hint=speaker_hint, hush=_hush_filler,
+                        output_dir=_get_tts_mode()[4], status_manager=status_manager,
+                    )
+            # graph が、話し手の声が届かなかったときに、この知らせを片づけてから次に言うことを決める
+            voice_notices.waiting_notice.set(_waiting)
+            # ask_character が、オクタメイドの「戻りました」を言うかどうかを、導入セリフが鳴り終わってから決める
+            voice_notices.wait_until_played.set(
+                functools.partial(_wait_until_played, _playback_queue, _playback_thread)
+                if _playback_thread is not None else None
+            )
 
             # OBS 立ち絵 pose の予約 (キャラ別 dict)。パイプラインが on_pose_ready で
             # キャラごとに pose を予約し、対応するキャラの最初の TTS チャンクが
@@ -1563,10 +2030,12 @@ def run_loop(
                     _pending_poses[slug] = pose
 
             def _on_tts_chunk(url: str, chunk_text: str, is_last: bool, character: str) -> None:
+                made_at = voice_paths.made_now()  # 下で待つ前に取る。待つ間の失敗より、この声のほうが先にできている
+                if _waiting is not None:
+                    _waiting.give_way()  # 本編の声が先に決まったら、答えを待つ間の知らせはもう言わない
                 # フィラーを停止してから本編を再生
                 if _filler_thread is not None and _filler_thread.is_alive():
-                    _filler_stop.set()
-                    _filler_thread.join(timeout=30)
+                    _hush_filler()
                     time.sleep(0.5)
                 if _recovery is not None:
                     _recovery.wait_queued()  # 復旧の声が先に並ぶまで待つ
@@ -1595,7 +2064,15 @@ def run_loop(
                         "is_last": is_last,
                         "character": character,
                         "pose": chunk_pose,  # None or pose value
+                        "made_at": made_at,
                     }
+                    from .filler import ready_made_kind
+                    ready_made = ready_made_kind.get()
+                    if ready_made:
+                        task["ready_made"] = ready_made  # 鳴らす直前に、鳴らしてよいかを見る
+                    quiet_sec = voice_notices.quiet_before.get()
+                    if quiet_sec is not None:
+                        task["quiet_sec"] = quiet_sec  # 不調の知らせ。鳴らす直前に、前の音からの間を空ける
                     # Phase 3: done_event があれば task に付与 (ask_character 導入セリフ同期用)
                     try:
                         from .mcp_servers.ask_character import _chunk_done_event_var
@@ -1605,7 +2082,11 @@ def run_loop(
                             _chunk_done_event_var.set(None)
                     except ImportError:
                         pass
-                    _playback_queue.put(task)
+                    if _waiting is None:
+                        _playback_queue.put(task)
+                    else:
+                        with _waiting.before_voice(character, made_at, ready_made=bool(ready_made)):
+                            _playback_queue.put(task)
 
             # Phase 0.5-B-β-1 commit 3: 最新ターンの closure を mutable list ref に
             # 書き込み、bg_runner._body から ref[0] 経由で参照可能にする。
@@ -1650,12 +2131,15 @@ def run_loop(
                     _filler_thread.join(timeout=0.5)
                 # 復旧の声が片づく前に終わりの印を入れると、鳴らないまま「鳴らした」になる
                 recovered = _recovery is not None and _recovery.wait_queued()
+                # 答えを待つ間の知らせも同じ。まだ列に入っていなければ言わない
+                told = _waiting is not None and _waiting.close()
                 if _playback_queue is not None:
                     _playback_queue.put(None)
                 if _playback_thread is not None:
-                    # 定型句か復旧の声を渡したときは、鳴り終わって done の吹き出しを出すまで待つ (次のターンの音と重ねない)。
+                    # 定型句、復旧の声、知らせのどれかを渡したときは、鳴り終わって done の吹き出しを出すまで待つ (次のターンの音と重ねない)。
                     # 上限を置くのは、再生の装置が詰まってもループを止めないため。
-                    _playback_thread.join(timeout=30 if spoken or recovered else 5)
+                    _playback_thread.join(timeout=30 if spoken or recovered or told else 5)
+                voice_paths.end_voices()
                 # Pipeline 例外時の bubble 閉じは V2 の 30 秒安全弁に委ねる
                 # (speaker_hint が不確定なケースもあり、補填 done は見送り。定型句を鳴らしたときは再生の後始末が done を出す)
                 # bg-continuous: routing_paused を解除して dispatcher を IDLE に戻す。
@@ -1686,17 +2170,29 @@ def run_loop(
 
             if _recovery is not None:
                 _recovery.wait_queued()  # 終わりの印を先に入れると、復旧の声が鳴らないまま「鳴らした」になる
+            told = _waiting is not None and _waiting.close()
+            if _playback_thread is not None:
+                _wait_until_played(_playback_queue, _playback_thread)
+            # 不調について話した声も、ここまでに鳴り終わった。残していた帯は、直っていれば消える (「戻りました」より前)。
+            voice_paths.end_voices()
+            # WHY 一切れも無ければ持ち越す: 一切れずつ渡さない TTS の本編は、終わりの印の後に鳴る。その前に並んでしまう。
+            if _playback_thread is not None and (_chunk_count[0] > 0 or told):
+                _play_recoveries_after_turn(
+                    _playback_queue, _playback_thread, _voices_heard, sender=speaker_hint != voice_notices.OCTAMAID,
+                    output_dir=_get_tts_mode()[4], status_manager=status_manager,
+                )
             if _playback_queue is not None:
                 _playback_queue.put(None)
             if _playback_thread is not None:
                 _playback_thread.join()
 
             # ストリーミング未使用時のフォールバック再生（voicevox / edge_tts 等）
-            if _chunk_count[0] == 0 and not skip_playback:
+            # WHY told を見る: 答えを待つ間の知らせは _chunk_count に数えない。その知らせだけで終わったターンの tts.done は
+            # 知らせの声を指すので、見ないと同じ知らせが 2 回鳴る。
+            if _chunk_count[0] == 0 and not skip_playback and not told:
                 # フィラースレッドの完了を待つ（sounddevice 競合防止）
                 if _filler_thread is not None and _filler_thread.is_alive():
-                    _filler_stop.set()
-                    _filler_thread.join(timeout=30)
+                    _hush_filler()
                     time.sleep(0.5)
 
                 tts_ev = next((ev for ev in result.events if ev["type"] == "tts.done"), None)
@@ -1708,6 +2204,7 @@ def run_loop(
                         # → 再生 → 5 秒後に done publish
                         _publish_bubble_safe(result.speaker, "speaking", fallback_text)
                         play_audio_file(audio_url)
+                        voice_notices.note_sound_ended()
                         time.sleep(5.0)
                         _publish_bubble_safe(result.speaker, "done", "")
             elif skip_playback:
@@ -1726,6 +2223,9 @@ def run_loop(
     except KeyboardInterrupt:
         print("\n終了します。")
     finally:
+        # ターンごとに入れ直しているが、最後のターンの分は残る。止まった再生の列につながった物を、後で使わせない。
+        voice_notices.waiting_notice.set(None)
+        voice_notices.wait_until_played.set(None)
         voice_paths.stop_watch()
         if listener is not None:
             listener.cleanup()

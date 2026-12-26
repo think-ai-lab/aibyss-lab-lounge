@@ -264,6 +264,7 @@ _DEFAULT_TRUE_FLAGS = (
     "L2_STT_HALLUCINATION_FILTER",
     "L2_LOG_TO_FILE",
     "L2_BUS_FAIL_OPEN",
+    "L2_VOICE_STUDIO_REPEAT_NOTICE",
 )
 
 # python-dotenv がダブルクォートの中の \a \b \f \n \r \t \v から作る文字。
