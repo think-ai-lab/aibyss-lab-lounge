@@ -35,8 +35,7 @@
         }
       ],
       "model": "claude-haiku-4-5",
-      "system": "<str>",
-      "temperature": 0
+      "system": "<str>"
     }
   }
 ]

@@ -748,8 +748,11 @@ def _call_filler_llm(
     None を返すときは degradation の filler_none に数える（2 回続くと V2 の帯に出る）。呼び出し元は
     キャッシュの continue へ落とすので、声は止まらない。
 
-    Anthropic のモデルごとの設定（考える量、考えない設定、temperature を送るか）は llm.get_model_settings の
-    表に従う。出力の上限は 150 で、考えるのを切れないモデルだけ、考える分（extra_output_tokens）を足す。
+    Anthropic のモデルごとの設定（考える量、考えない設定）は llm.get_model_settings の表に従う。出力の上限は 150 で、
+    考えるのを切れないモデルだけ、考える分（extra_output_tokens）を足す。
+
+    temperature は、どの提供元にも送らない（理由は router._call_router_llm の説明と同じ）。各社の既定に任せても、
+    独り言の言い回しは毎回変わる。
 
     Returns:
         前後の空白を除いた本文。失敗（例外、本文なし）は None
@@ -765,15 +768,12 @@ def _call_filler_llm(
             import anthropic
             client = anthropic.Anthropic(timeout=_timeout, max_retries=_max_retries)
             settings = get_model_settings(model)
-            options = settings.request_options()
-            if settings.send_temperature:
-                options["temperature"] = 0.9
             resp = client.messages.create(
                 model=model,
                 max_tokens=150 + settings.extra_output_tokens,
                 system=system_prompt,
                 messages=[{"role": "user", "content": user_text}],
-                **options,
+                **settings.request_options(),
             )
 
         elif provider == "google":
@@ -796,7 +796,6 @@ def _call_filler_llm(
                 config=_GOOGLE_GENAI_TYPES.GenerateContentConfig(
                     system_instruction=system_prompt,
                     max_output_tokens=150,
-                    temperature=0.9,
                 ),
             )
 
@@ -810,7 +809,6 @@ def _call_filler_llm(
                     {"role": "user", "content": user_text},
                 ],
                 max_completion_tokens=150,
-                temperature=0.9,
             )
 
         text, reason = read_sdk_reply(provider, resp)

@@ -28,8 +28,7 @@
         }
       ],
       "generationConfig": {
-        "maxOutputTokens": 20,
-        "temperature": 0.0
+        "maxOutputTokens": 20
       },
       "systemInstruction": {
         "parts": [

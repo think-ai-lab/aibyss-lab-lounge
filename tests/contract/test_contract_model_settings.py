@@ -1,8 +1,8 @@
 """
 モデルごとの設定の表（llm.get_model_settings）の契約テスト
 
-Anthropic の新しい世代のモデルは、考えない設定の形、temperature、道具の強制（tool_choice の any）を受け付けるかが
-モデルごとに違い、合わない形は 400 で拒まれる。L2 は表で送る中身を決めるので、characters.py のモデル名を
+Anthropic の新しい世代のモデルは、考えない設定の形と、道具の強制（tool_choice の any）を受け付けるかがモデルごとに
+違い、合わない形は 400 で拒まれる。L2 は表で送る中身を決めるので、characters.py のモデル名を
 書き換えるだけで替えられる。ここでは本物の SDK と LangChain を、実 API と同じ規則で拒む偽の LLM サーバへ向けて、
 次を確かめる。
 
@@ -59,7 +59,7 @@ def _run_collab(env, model: str) -> str:
 
 
 def _assert_settings(body: dict, model: str) -> None:
-    """要求の本文の、考える量、考えない設定、temperature が表のとおりであることを確かめる。"""
+    """要求の本文の、考える量と考えない設定が表のとおりで、temperature が無いことを確かめる。"""
     thinking, _ = _EXPECTED[model]
     assert body["output_config"]["effort"] == "low"
     assert body.get("thinking") == thinking
@@ -163,7 +163,7 @@ def test_models_outside_the_table_get_no_settings():
         settings = get_model_settings(model)
         assert settings == ModelSettings(), model
         assert settings.request_options() == {}, model
-        assert settings.send_temperature and not settings.native_structured_output, model
+        assert not settings.native_structured_output, model
         assert settings.extra_output_tokens == 0, model
 
 

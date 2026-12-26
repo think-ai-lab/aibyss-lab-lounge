@@ -123,7 +123,6 @@ class ModelSettings:
     Attributes:
         effort:                   考える量（output_config.effort）。None なら送らない
         thinking_type:            考えない設定（thinking の type）。None なら thinking を送らない
-        send_temperature:         temperature を送ってよいか。False のモデルは、送ると 400 になる
         native_structured_output: Agent の応答の型を、API の構造化出力（langchain の ProviderStrategy）で渡すか。
                                   False なら create_agent に任せる（Anthropic では、型を道具として渡し、
                                   道具を必ず使わせる形になる）
@@ -133,7 +132,6 @@ class ModelSettings:
 
     effort: str | None = None
     thinking_type: str | None = None
-    send_temperature: bool = True
     native_structured_output: bool = False
     extra_output_tokens: int = 0
 
@@ -162,7 +160,8 @@ class ModelSettings:
 #       - Sonnet 5.5: between_tools だけを受け付ける（disabled は 400）。道具の強制は 400
 #       - Haiku 5.5:  disabled だけを受け付ける（between_tools は 400）。道具の強制は通る
 #       - Sonnet 5.6: 考えるのを切れない（どちらも 400）。道具の強制は 400
-#     temperature は 3 つとも、既定以外の値を 400 で拒む。
+#     temperature は 3 つとも、既定以外の値を 400 で拒む。L2 は、Anthropic のどのモデルにも temperature を
+#     送らないので、この表には欄を持たない。
 # WHY effort は low: キャラの会話は設定文と Skills が答えを導くので、深く考えさせるより早く返すほうがよい。
 # WHY Haiku 5.5 は考えない: 導入セリフが 0.9〜1.1 秒で返る（考えるままだと 2.7〜2.9 秒）。
 # WHY Haiku 5.5 だけ型の渡し方が違う: 道具の強制を受け付けるので、変える必要がない。API の構造化出力に替えると、
@@ -172,11 +171,11 @@ class ModelSettings:
 #     1,024 は公式の目安。上限を広げるだけなので、短く済んだ回の時間と費用は変わらない。
 _MODEL_SETTINGS: dict[str, ModelSettings] = {
     "claude-sonnet-5-5": ModelSettings(
-        effort="low", thinking_type="between_tools", send_temperature=False, native_structured_output=True,
+        effort="low", thinking_type="between_tools", native_structured_output=True,
     ),
-    "claude-haiku-5-5": ModelSettings(effort="low", thinking_type="disabled", send_temperature=False),
+    "claude-haiku-5-5": ModelSettings(effort="low", thinking_type="disabled"),
     "claude-sonnet-5-6": ModelSettings(
-        effort="low", send_temperature=False, native_structured_output=True, extra_output_tokens=1024,
+        effort="low", native_structured_output=True, extra_output_tokens=1024,
     ),
 }
 

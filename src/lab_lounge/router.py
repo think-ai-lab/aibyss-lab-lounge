@@ -199,9 +199,16 @@ def _call_router_llm(
 
     None を返すときは degradation の router_none に数える（2 回続くと V2 の帯に出る）。成功で回復する。
 
-    Anthropic のモデルごとの設定（考える量、考えない設定、temperature を送るか）は llm.get_model_settings の
-    表に従う。ただし Sonnet 5.6（claude-sonnet-5-6）は、ルーターに使わない。考えるのを切れないモデルなので、
-    上限の 20 tokens を考える分が使い切り、答えの本文が出ないおそれがある（実 API では確かめていない）。
+    Anthropic のモデルごとの設定（考える量、考えない設定）は llm.get_model_settings の表に従う。ただし
+    Sonnet 5.6（claude-sonnet-5-6）は、ルーターに使わない。考えるのを切れないモデルなので、上限の 20 tokens を
+    考える分が使い切り、答えの本文が出ないおそれがある（実 API では確かめていない）。
+
+    temperature は、どの提供元にも送らない（各社の既定に任せる）。
+    WHY: 新しい世代のモデルは、temperature を 400 で断るか、無視する。Anthropic の新しい API の版と SDK は、
+         どのモデルでも受け付けない。ここでは失敗がすべて None になるので、送ったままモデルや SDK を新しくすると、
+         呼びかけ、挙手、承認の判定が黙って弱くなる。
+    嬉しくない点: どちらとも取れる発話では、同じ入力でも答えが変わることがある。判定のモデルや指示を変えるときは、
+         同じ日に前と後を何回か流して比べる（replay.py）。
 
     Returns:
         小文字にして前後の空白を除いた応答。失敗（例外、本文なし）は None
@@ -221,16 +228,12 @@ def _call_router_llm(
         if provider == "anthropic":
             import anthropic
             client = anthropic.Anthropic(timeout=_timeout, max_retries=_max_retries)
-            settings = get_model_settings(model)
-            options = settings.request_options()
-            if settings.send_temperature:
-                options["temperature"] = 0
             resp = client.messages.create(
                 model=model,
                 max_tokens=20,
                 system=system_prompt,
                 messages=[{"role": "user", "content": user_text}],
-                **options,
+                **get_model_settings(model).request_options(),
             )
 
         elif provider == "google":
@@ -252,7 +255,6 @@ def _call_router_llm(
                 config=_GOOGLE_GENAI_TYPES.GenerateContentConfig(
                     system_instruction=system_prompt,
                     max_output_tokens=20,
-                    temperature=0,
                 ),
             )
 
@@ -263,7 +265,6 @@ def _call_router_llm(
                 model=model,
                 messages=messages,
                 max_completion_tokens=20,
-                temperature=0,
             )
 
         text, reason = read_sdk_reply(provider, resp)
