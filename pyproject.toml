@@ -30,7 +30,7 @@ llm = [
     "langchain-core>=1.9",
     "langchain-openai>=1.8",
     # 判定とつなぎの言葉は、LangChain を通さずに OpenAI の SDK を直接呼ぶ。
-    "openai>=2.51",
+    "openai>=3.74",
     "pydantic>=2.14",
     "python-dotenv>=1.2",
 ]
@@ -54,7 +54,7 @@ tts = [
     "python-dotenv>=1.2",
 ]
 stt = [
-    "openai>=2.51",
+    "openai>=3.74",
     "python-dotenv>=1.2",
 ]
 obs = [
@@ -70,7 +70,7 @@ mic = [
     "python-dotenv>=1.2",
 ]
 rag = [
-    "openai>=2.51",
+    "openai>=3.74",
     "numpy>=2.5",
     # C2 の検索 API を呼ぶ。
     "httpx>=0.29",
@@ -120,9 +120,6 @@ exclude-newer = "7 days"
 constraint-dependencies = [
     # 協働先が使う create_react_agent は、langgraph 2.0 で消える予定。協働先を create_agent へ乗り換えたら外す。
     "langgraph<2",
-    # openai 2.52 から、Retry-After に従う上限が 60 秒から 120 秒になる。429 のときに、つなぎの言葉、導入セリフ、
-    # router、書き起こしが最大 2 分黙りうる。openai 3 へは、L2 の側でこれに備えてから上げる。
-    "openai<2.52",
     # faster-whisper 1.2.1 が av.open へ渡す設定（metadata_errors）が、av 19 で無くなった。一緒に入れると、書き起こしが
     # 毎回 TypeError で止まる。直した faster-whisper が出たら外す。
     "av<19",
