@@ -28,7 +28,7 @@ from .characters import (
     get_default_character,
 )
 from . import decision_log, degradation
-from .llm import get_llm_timeout_config, get_model_settings, read_sdk_reply
+from .llm import get_llm_timeout_config, get_model_settings, open_anthropic, read_sdk_reply
 
 # Phase 0.5-J: filler.py と同じく google.genai を module top で eager import する。
 # router.py の _call_router_llm でも google branch があり、filler との並列実行で
@@ -226,15 +226,14 @@ def _call_router_llm(
 
     try:
         if provider == "anthropic":
-            import anthropic
-            client = anthropic.Anthropic(timeout=_timeout, max_retries=_max_retries)
-            resp = client.messages.create(
-                model=model,
-                max_tokens=20,
-                system=system_prompt,
-                messages=[{"role": "user", "content": user_text}],
-                **get_model_settings(model).request_options(),
-            )
+            with open_anthropic(timeout=_timeout, max_retries=_max_retries) as client:
+                resp = client.messages.create(
+                    model=model,
+                    max_tokens=20,
+                    system=system_prompt,
+                    messages=[{"role": "user", "content": user_text}],
+                    **get_model_settings(model).request_options(),
+                )
 
         elif provider == "google":
             # Phase 0.5-J: module top の eager import を参照 (= 旧 lazy import を削除)。

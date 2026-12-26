@@ -57,7 +57,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from . import degradation, voice_notices, voice_paths
-from .llm import get_llm_timeout_config, get_model_settings, read_sdk_reply
+from .llm import get_llm_timeout_config, get_model_settings, open_anthropic, read_sdk_reply
 
 # Phase 0.5-J: google.genai を module top で eager import することで、複数スレッド間の
 # 並列 import (= filler スレッド + 本命 LLM スレッド経由の langchain-google-genai が
@@ -765,16 +765,15 @@ def _call_filler_llm(
 
     try:
         if provider == "anthropic":
-            import anthropic
-            client = anthropic.Anthropic(timeout=_timeout, max_retries=_max_retries)
             settings = get_model_settings(model)
-            resp = client.messages.create(
-                model=model,
-                max_tokens=150 + settings.extra_output_tokens,
-                system=system_prompt,
-                messages=[{"role": "user", "content": user_text}],
-                **settings.request_options(),
-            )
+            with open_anthropic(timeout=_timeout, max_retries=_max_retries) as client:
+                resp = client.messages.create(
+                    model=model,
+                    max_tokens=150 + settings.extra_output_tokens,
+                    system=system_prompt,
+                    messages=[{"role": "user", "content": user_text}],
+                    **settings.request_options(),
+                )
 
         elif provider == "google":
             # Phase 0.5-J: module top の eager import を参照 (= 旧 lazy import を削除)。

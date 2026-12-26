@@ -95,10 +95,11 @@ class RecordedRequest:
 
 @dataclass
 class Reply:
-    """サーバが返す 1 回の応答。"""
+    """サーバが返す 1 回の応答。headers は、本文の種類と長さのほかに付ける見出し（Retry-After など）。"""
 
     status: int
     body: dict[str, Any]
+    headers: dict[str, str] = field(default_factory=dict)
 
 
 # ─── 応答の場面 ───────────────────────────────────────────────────
@@ -288,10 +289,12 @@ def _google_safety(req: RecordedRequest) -> Reply:
 
 
 def _http_error(provider: str) -> Callable[..., Reply]:
-    """HTTP のエラーを返す場面を作る。既定は 400。"""
+    """HTTP のエラーを返す場面を作る。既定は 400。headers で、応答の見出し（Retry-After など）を足せる。"""
 
-    def scene(req: RecordedRequest, *, status: int = 400, message: str = "fake error") -> Reply:
-        return Reply(status, _error_body(provider, status, message))
+    def scene(
+        req: RecordedRequest, *, status: int = 400, message: str = "fake error", headers: dict[str, str] | None = None,
+    ) -> Reply:
+        return Reply(status, _error_body(provider, status, message), dict(headers or {}))
 
     return scene
 
@@ -745,6 +748,8 @@ class FakeLLMServer:
             handler.send_response(reply.status)
             handler.send_header("Content-Type", "application/json")
             handler.send_header("Content-Length", str(len(payload)))
+            for name, value in reply.headers.items():
+                handler.send_header(name, value)
             handler.end_headers()
             handler.wfile.write(payload)
         except OSError:

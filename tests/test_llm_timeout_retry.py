@@ -12,9 +12,11 @@ test_llm_timeout_retry.py — LLM 呼び出しの timeout + retry + ログ強化
 """
 
 import contextvars
+import importlib
 import logging
 import time
-from unittest.mock import MagicMock, patch
+from types import SimpleNamespace
+from unittest.mock import ANY, MagicMock, patch
 
 import pytest
 
@@ -29,6 +31,7 @@ from lab_lounge.llm import (
     get_llm_max_output_tokens,
     get_llm_reasoning_effort,
     get_llm_timeout_config,
+    shared_anthropic_http_client,
 )
 from lab_lounge.log_setup import _configure_llm_retry_loggers
 
@@ -162,6 +165,7 @@ class TestGetLLMForAgentKwargs:
         # anthropic には reasoning_effort を渡さない (OpenAI 専用パラメータ)
         MockChat.assert_called_once_with(
             model="claude-x", timeout=60.0, max_retries=2, max_tokens=4096,
+            http_client=shared_anthropic_http_client(),  # 長い Retry-After に従わないクライアント (使い回し)
         )
         assert "reasoning_effort" not in MockChat.call_args.kwargs
 
@@ -436,3 +440,24 @@ class TestRouterFillerRawSDKTimeout:
         with patch("openai.OpenAI", return_value=mock_client) as MockOpenAI:
             filler._call_filler_llm("gpt-5.4-nano", "sys", "user")
         MockOpenAI.assert_called_once_with(timeout=20.0, max_retries=2)
+
+    @pytest.mark.parametrize("module, function", [("router", "_call_router_llm"), ("filler", "_call_filler_llm")])
+    def test_anthropic_client_gets_timeout_and_retries(self, monkeypatch, module, function):
+        """Anthropic のクライアントにも、router scope の timeout と再試行の回数が渡る。使い終わったら閉じる。
+
+        WHY 組み立ての引数で見る: 渡し忘れても、SDK の既定 (時間切れ 10 分、再試行 2 回) で普段は動いてしまう。
+        """
+        monkeypatch.setenv("L2_ROUTER_LLM_TIMEOUT_SEC", "20")
+        monkeypatch.setenv("L2_LLM_MAX_RETRIES", "3")
+        call = getattr(importlib.import_module(f"lab_lounge.{module}"), function)
+
+        with patch("anthropic.Anthropic") as MockAnthropic:
+            opened = MockAnthropic.return_value
+            opened.__enter__.return_value.messages.create.return_value = SimpleNamespace(
+                content=[SimpleNamespace(type="text", text="mimi")], stop_reason="end_turn",
+            )
+            answer = call("claude-haiku-4-5", "sys", "user")
+
+        assert answer == "mimi"
+        MockAnthropic.assert_called_once_with(timeout=20.0, max_retries=3, http_client=ANY)
+        opened.__exit__.assert_called_once()

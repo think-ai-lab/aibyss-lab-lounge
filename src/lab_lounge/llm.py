@@ -9,6 +9,8 @@ llm.py — LLM アダプタ
     ask_character（導入セリフ）から呼ばれる。直接呼ぶことも想定する
   - 応答の読み方（extract_text、reason_text）をまとめて持つ
   - Anthropic のモデルごとの送信の設定の表（get_model_settings）を持つ。Agent、つなぎ、ルーターも同じ表を読む
+  - Anthropic へ送る HTTP クライアントを作る（open_anthropic、shared_anthropic_http_client）。混雑のときに
+    提供元が求める長い待ち時間に、従わないため
 
 【応答の読み方】
   - 本文: extract_text で、content の text のブロックだけをつなぐ（thinking などは読まない。None は空文字）
@@ -25,7 +27,9 @@ llm.py — LLM アダプタ
   API キーは OPENAI_API_KEY / GOOGLE_API_KEY / ANTHROPIC_API_KEY。
 """
 
+import email.utils
 import enum
+import functools
 import logging
 import os
 import time
@@ -110,6 +114,89 @@ def get_llm_max_output_tokens() -> int | None:
     except ValueError:
         return None
     return value if value > 0 else None
+
+
+# ─── Anthropic の HTTP クライアント（長い待ち時間に従わない）──────
+
+# 混雑や上限（429 / 529 など）のとき、提供元が Retry-After で求める待ち時間のうち、従う上限（秒）。
+# WHY 要る: anthropic の SDK は、再試行の前に、言われた秒数だけ眠る。0.x は 60 秒までしか従わなかったが、2.x には
+#      上限が無い。利用の上限に当たって「1 時間後に」と言われると、判定もつなぎも応答も、そのまま黙りうる
+#      （要求の時間切れ L2_LLM_TIMEOUT_SEC などは、この眠りには効かない）。
+# WHY 60: 0.x と同じ。短い待ちには従う方が、次の 1 回が通りやすい。
+_RETRY_AFTER_LIMIT_SEC = 60.0
+
+
+def _requested_wait_sec(headers: Any) -> float | None:
+    """応答の見出しから、提供元が求めた待ち時間（秒）を読む。無いとき、読めないときは None。
+
+    SDK と同じ順に見る: retry-after-ms（ミリ秒）→ retry-after（秒）→ retry-after（HTTP の日時）。
+    """
+    try:
+        return float(headers["retry-after-ms"]) / 1000
+    except (KeyError, ValueError):
+        pass
+    value = headers.get("retry-after", "")
+    try:
+        return float(value)
+    except ValueError:
+        pass
+    parsed = email.utils.parsedate_tz(value)
+    return None if parsed is None else email.utils.mktime_tz(parsed) - time.time()
+
+
+def _drop_long_retry_after(response: Any) -> None:
+    """長すぎる待ち時間の見出しを、SDK が読む前に応答から消す（HTTP クライアントの、応答のフック）。
+
+    消すと、SDK は自分の短い間隔（0.5 秒から、最長 8 秒）で試し直す。60 秒以内の指示は残すので、そのまま従う。
+
+    WHY SDK の待ち時間の計算を差し替えない: 計算は非公開の関数で、版で名前や形が変わる。応答のフックは、
+         SDK が受け取る HTTP クライアントの公開の機能で、LangChain を通す経路にも同じものを渡せる。
+    """
+    wait = _requested_wait_sec(response.headers)
+    # not <= で比べる: 「inf」や「nan」と書かれていても、長すぎる側に入る。
+    if wait is not None and not wait <= _RETRY_AFTER_LIMIT_SEC:
+        for name in ("retry-after-ms", "retry-after"):
+            response.headers.pop(name, None)
+        logger.warning(
+            "Anthropic が %.0f 秒待つよう求めました (HTTP %s)。長すぎるので従いません (従う上限 %.0f 秒)",
+            wait, response.status_code, _RETRY_AFTER_LIMIT_SEC,
+        )
+
+
+def _new_anthropic_http_client() -> Any:
+    """SDK の既定の HTTP クライアントに、_drop_long_retry_after だけを足したものを作る。"""
+    import anthropic
+
+    return anthropic.DefaultHttpxClient(event_hooks={"response": [_drop_long_retry_after]})
+
+
+def open_anthropic(*, timeout: float, max_retries: int) -> Any:
+    """SDK を直接呼ぶ所（ルーター、つなぎ）のための Anthropic のクライアントを作る。
+
+    呼び出しごとに作り、``with`` で囲んで閉じる。
+    WHY 使い回さない: 挙手の判定は何本も同時に走る。SDK の 2.x では、1 つのクライアントを分け合うと、接続を始める所
+         （TLS の握手）が 1 本ずつの順番待ちになる。
+
+    Args:
+        timeout:     1 回の要求の時間切れ（秒）
+        max_retries: 再試行の回数
+
+    Raises:
+        ImportError: anthropic のパッケージが入っていない
+    """
+    import anthropic
+
+    return anthropic.Anthropic(timeout=timeout, max_retries=max_retries, http_client=_new_anthropic_http_client())
+
+
+@functools.lru_cache(maxsize=1)
+def shared_anthropic_http_client() -> Any:
+    """ChatAnthropic に渡す、プロセスに 1 つの HTTP クライアント。閉じずに使い続ける。
+
+    WHY 使い回す: ChatAnthropic はターンごとに作り直すが、渡さないときも LangChain が 1 つを使い回している。同じにして
+         おくと、道具を挟んで何度も呼ぶ応答で、接続をやり直さずに済む。
+    """
+    return _new_anthropic_http_client()
 
 
 # ─── モデルごとの送信の設定 ───────────────────────────────────────
@@ -560,7 +647,7 @@ def _call_anthropic(
     # モデルごとの設定。表にないモデルでは何も足さない。
     for name, value in get_model_settings(model).request_options().items():
         kwargs.setdefault(name, value)
-    llm = ChatAnthropic(model=model, **kwargs)
+    llm = ChatAnthropic(model=model, http_client=shared_anthropic_http_client(), **kwargs)
 
     parts: list[str] = []
     if system_prompt:

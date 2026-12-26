@@ -40,6 +40,7 @@ from .llm import (
     get_llm_timeout_config,
     get_model_settings,
     reason_text,
+    shared_anthropic_http_client,
 )
 
 logger = logging.getLogger(__name__)
@@ -147,7 +148,8 @@ def _get_llm_for_agent(provider: str, model: str):
             kwargs["max_tokens"] = max_out
         # モデルごとの設定。表にないモデルでは何も足さない。
         kwargs.update(get_model_settings(model).request_options())
-        return ChatAnthropic(**kwargs)
+        # http_client: 混雑のときに提供元が求める長い待ち時間に、従わないため (llm._drop_long_retry_after)。
+        return ChatAnthropic(http_client=shared_anthropic_http_client(), **kwargs)
     else:
         from langchain_openai import ChatOpenAI
         # WHY 再試行 0 (OpenAI の Agent の経路だけ): gpt-5.5 は道具の結果を受けた次の step で考え続け、出力の上限
