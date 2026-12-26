@@ -188,6 +188,12 @@ LINE_STUDIO_REMARK = """\
 SAY: 発言は、ディスプレイに残しています。ルカ、対応をお願いします。
 LOG: 状態=マイク不調 / 確度=確定、原因は不明 (相談)"""
 
+# 不調が続いている間の、2 回目からの要点。1 回目の文から、ルカへのお願いだけを外す（お願いは、もう伝わっている）。
+OCTAMAID_STUDIO_REMARK_STILL = OCTAMAID_STUDIO_REMARK.replace(
+    "2. ルカに対応を求める一言。\n", "ルカに対応を求めることは、もう伝えてあるので、言わないでください。\n",
+)
+LINE_STUDIO_REMARK_STILL = LINE_STUDIO_REMARK.replace("ルカ、対応をお願いします。", "")
+
 LINE_VOICE_MISSED = """\
 SAY: スタジオのマイクが、{話した人}の声を拾えませんでした。発言は、ディスプレイに残しています。ルカ、確認をお願いします。
 LOG: 状態={話した人}の声を拾えず / 確度=確定、原因は不明 (相談)"""
@@ -496,17 +502,21 @@ def say_studio_down(speaker: str, outlet: VoiceOutlet) -> NoticeResult:
     return _say(LINE_STUDIO_DOWN, {"話した人": speaker}, outlet)
 
 
-def tell_studio_remark(speaker: str, remark: str, outlet: VoiceOutlet) -> NoticeResult:
-    """say_studio_down に続けて、オクタメイドが発言の要点を伝え、ルカに対応を求める。起きたことは、もう言わない。
+def tell_studio_remark(speaker: str, remark: str, outlet: VoiceOutlet, *, still: bool = False) -> NoticeResult:
+    """say_studio_down か say_studio_still_down に続けて、オクタメイドが発言の要点を伝え、ルカに対応を求める。
+
+    起きたことは、もう言わない。
 
     Args:
         speaker: 声が届かなかった話し手の slug
         remark:  その人の発言
         outlet:  声の出し先
+        still:   「まだ届いていません」に続けて言うなら True。要点だけにして、ルカに対応を求めない
     """
     return _tell(
-        OCTAMAID, OCTAMAID_STUDIO_REMARK, {"話した人": speaker}, remark, outlet,
-        content_name="発言の中身", fallback=LINE_STUDIO_REMARK, quiet=QUIET_BEFORE_REMARK_SEC,
+        OCTAMAID, OCTAMAID_STUDIO_REMARK_STILL if still else OCTAMAID_STUDIO_REMARK, {"話した人": speaker}, remark, outlet,
+        content_name="発言の中身", fallback=LINE_STUDIO_REMARK_STILL if still else LINE_STUDIO_REMARK,
+        quiet=QUIET_BEFORE_REMARK_SEC,
     )
 
 

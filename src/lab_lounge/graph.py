@@ -2367,7 +2367,7 @@ def _noting_queued(on_chunk: Any, queued: list[str]) -> Any:
 
 
 def _repeats_studio_notice() -> bool:
-    """スタジオのマイクの不調を知らせた後も、話し手の声が届かないたびに一言を言うか (既定は言う)。"""
+    """スタジオのマイクの不調を知らせた後も、話し手の声が届かないたびに知らせるか (既定は知らせる)。"""
     return os.environ.get("L2_VOICE_STUDIO_REPEAT_NOTICE", "true").lower() in ("true", "1", "yes")
 
 
@@ -2432,7 +2432,8 @@ def _tell_lost_voice(
     - スタジオのマイクの不調:       1 回目はオクタメイドが、決まった一言で知らせてから、発言の要点を伝える。
                                     一言を、答えを待つ間にもう言っていれば (voice_notices.waiting_notice)、要点だけ。
                                     そのあと「戻りました」とも言っていれば、また壊れたことから。
-                                    2 回目からは、決まった一言だけ (L2_VOICE_STUDIO_REPEAT_NOTICE が偽なら言わない)
+                                    2 回目からも、一言と要点 (L2_VOICE_STUDIO_REPEAT_NOTICE が偽なら、どちらも言わない)。
+                                    ルカへのお願いは、不調が続いている間は繰り返さない
     WHY 一言を先に決める: 答えを待つ間の知らせは別のスレッドにいる。片づけてから、このターンで言ったかを読む。
 
     知らせる人の声も出せなければ、だれも話さない (帯とカードだけ)。「知らせた」も付けないので、次も 1 回目の文になる。
@@ -2456,10 +2457,10 @@ def _tell_lost_voice(
         # 起きたことは言い直さず、要点へ進む。
         result = voice_notices.tell_studio_remark(speaker, remark, outlet)
     elif failure.scope == "path" and failure.path == studio:
+        still = failure.told and not voice_paths.said_recovered(studio)  # 一言を言うと変わるので、先に読む
         result = _say_studio_trouble(speaker, outlet, told=failure.told)
-        first = not failure.told or voice_paths.is_told_in(studio, failure.turn)
-        if first and result is not None and result.spoken:
-            result = result.followed_by(voice_notices.tell_studio_remark(speaker, remark, outlet))
+        if result is not None and result.spoken:
+            result = result.followed_by(voice_notices.tell_studio_remark(speaker, remark, outlet, still=still))
     else:
         if failure.path == studio:
             scene, tell = "tell_voice_missed", voice_notices.tell_voice_missed

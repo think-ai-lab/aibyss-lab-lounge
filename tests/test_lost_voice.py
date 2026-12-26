@@ -202,13 +202,18 @@ class TestStudioDown:
         # 知らせる人のカードには、知らせの文が出る
         assert turn.manager.get_metadata("octamaid")["text"] == _OCTAMAID_SAYS
 
-    def test_second_time_a_short_line_by_default(self, turn, phrases):
+    def test_from_the_second_time_the_line_and_the_remark(self, turn, phrases):
+        """毎回、発言の要点も伝える。ルカへのお願いは、繰り返さない。"""
         turn.fail["mimi"] = _NO_SERVER
         turn.run()
+        assert "2. ルカに対応を求める一言。" in turn.prompts[0]
         for _ in range(2):
             done = turn.run()
-            assert (turn.chunks(), turn.llm_calls()) == ([("octamaid", _STILL)], [])
-            assert (done["character"], done["text"]) == ("octamaid", _STILL)
+            assert turn.chunks()[0] == ("octamaid", _STILL) and set(turn.voices()) == {"octamaid"}
+            assert "".join(text for _, text in turn.chunks()) == _STILL + _OCTAMAID_SAYS == done["text"]
+            assert done["character"] == "octamaid"
+            assert "2. ルカに対応を求める一言。" not in turn.prompts[-1]
+            assert turn.prompts[-1].endswith(f"ミミ様の発言: {_REMARK}")
             assert turn.manager.get_metadata("mimi") == {"text": _REMARK, "voice": _NOT_HEARD}
 
     def test_again_after_saying_it_was_back(self, turn, tmp_path):
@@ -221,9 +226,22 @@ class TestStudioDown:
         assert _ledger("studio")["played"]
         turn.fail["mimi"] = _NO_SERVER
         turn.run()
-        assert turn.chunks() == [("octamaid", "ミミ様の声が、また地上に届いていません。")]
+        assert "".join(text for _, text in turn.chunks()) == "ミミ様の声が、また地上に届いていません。" + _OCTAMAID_SAYS
+        assert "2. ルカに対応を求める一言。" in turn.prompts[-1]  # 新しい知らせなので、もう一度お願いする
         turn.run()
-        assert turn.chunks() == [("octamaid", _STILL)]
+        assert "".join(text for _, text in turn.chunks()) == _STILL + _OCTAMAID_SAYS
+        assert "2. ルカに対応を求める一言。" not in turn.prompts[-1]
+
+    @pytest.mark.parametrize("told", [True, False])
+    def test_no_remark_when_the_line_was_not_said(self, turn, monkeypatch, told):
+        """一言が作れなかったら、要点だけを話し始めない（だれの、何の話かが分からない）。"""
+        turn.fail["mimi"] = _NO_SERVER
+        if told:
+            turn.run()
+        turn.fail["octamaid"] = _NO_SERVER
+        monkeypatch.setattr(voice_notices, "tell_studio_remark", lambda *a, **k: pytest.fail("要点へ進んだ"))
+        assert _is_silent(turn.run(), "mimi")
+        assert turn.kinds == [("mimi", "main"), ("octamaid", "notice")]
 
     def test_silent_the_second_time_when_switched_off(self, turn, phrases, monkeypatch):
         monkeypatch.setenv("L2_VOICE_STUDIO_REPEAT_NOTICE", "false")
@@ -245,10 +263,10 @@ class TestStudioDown:
         turn.fail = {"mimi": _NO_SERVER, "chisame": _NO_SERVER}
         turn.run()
         done = turn.run("chisame")
-        line = "ちさめさんの声は、まだ地上に届いていません。"
-        assert turn.chunks() == ([("octamaid", line)] if repeats else [])
-        assert turn.llm_calls() == []
-        assert (done["character"], done["text"]) == (("octamaid", line) if repeats else ("chisame", ""))
+        said = "ちさめさんの声は、まだ地上に届いていません。" + _OCTAMAID_SAYS if repeats else ""
+        assert "".join(text for _, text in turn.chunks()) == done["text"] == said
+        assert turn.llm_calls() == (["octamaid"] if repeats else [])
+        assert done["character"] == ("octamaid" if repeats else "chisame")
         assert _scenes(caplog) == [("studio", "say_studio_down")]  # 付くのは 1 回目だけ
 
     def test_the_recovery_voice_is_left_to_the_loop(self, turn):

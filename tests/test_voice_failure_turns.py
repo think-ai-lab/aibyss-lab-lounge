@@ -557,9 +557,18 @@ class TestQuietBeforeANotice:
 
 
 class TestFromTheSecondTime:
-    def test_one_line_each_turn(self, show):
+    def test_the_remark_each_turn(self, show, monkeypatch):
+        monkeypatch.setattr(voice_notices, "QUIET_BEFORE_REMARK_SEC", 30.0)
         show.fail["mimi"] = _NO_SERVER
-        assert show.run("mimi", "mimi", "mimi") == [*_DOWN, *_REMARK, *_STILL, *_STILL]
+        assert show.run("mimi", "mimi", "mimi") == [*_DOWN, *_REMARK, *_STILL, *_REMARK, *_STILL, *_REMARK]
+        assert show.pauses[_REMARK[0]] > 15  # 一言が鳴り終わってからの間
+
+    def test_the_band_stays_until_the_remark_is_over(self, show):
+        _broken_before("mimi", told=True)
+        show.fail["mimi"] = _NO_SERVER
+        show.at_notice = lambda: _heals("mimi")
+        assert show.run("mimi") == [*_STILL, *_REMARK]
+        assert show.screens[_REMARK[0]] == {"voice_studio_down": "irodori_vd"} and show.bands() == {}
 
     def test_silent_when_switched_off(self, show, monkeypatch):
         monkeypatch.setenv("L2_VOICE_STUDIO_REPEAT_NOTICE", "false")

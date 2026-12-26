@@ -300,6 +300,9 @@ class TestOctamaidNotice:
         (lambda o: vn.tell_studio_remark("sakura", "はい。", o),
          "マイクが不調なことと、声が届いていないことは、もう言わないでください。",
          "発言は、ディスプレイに残しています。ルカ、対応をお願いします。"),
+        (lambda o: vn.tell_studio_remark("sakura", "はい。", o, still=True),
+         "ルカに対応を求めることは、もう伝えてあるので、言わないでください。",
+         "発言は、ディスプレイに残しています。"),
         (lambda o: vn.tell_voice_missed("sakura", "はい。", o),
          "1. スタジオのマイクが、さくらさんの声を拾えなかったこと。",
          "スタジオのマイクが、さくらさんの声を拾えませんでした。発言は、ディスプレイに残しています。ルカ、確認をお願いします。"),
@@ -313,6 +316,14 @@ class TestOctamaidNotice:
         assert instruction in model.calls[0][0]
         assert (result.text, result.source, result.reason, result.discarded) == (line, "fixed", None, "llm_error")
         assert "".join(text for text, _, _ in stage.chunks) == line
+
+    def test_the_plea_is_the_only_difference(self, model, providers, stage):
+        """不調が続いている間の要点は、1 回目の指示から、ルカへのお願いだけを外した文。"""
+        for still in (False, True):
+            vn.tell_studio_remark("mimi", "はい。", stage.outlet, still=still)
+        first, second = (set(call[0].splitlines()) for call in model.calls)
+        assert first - second == {"2. ルカに対応を求める一言。"}
+        assert second - first == {"ルカに対応を求めることは、もう伝えてあるので、言わないでください。"}
 
     @pytest.mark.parametrize("reply", [
         "ミミ様の声を拾えませんでした。",                       # 目印が無い
