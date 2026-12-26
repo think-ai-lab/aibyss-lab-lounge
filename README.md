@@ -93,7 +93,7 @@ uv sync --extra dev    # 開発用ツール（pytest 等）を含める
 | `tts` | edge-tts, mutagen | real TTS（Edge TTS） |
 | `stt` | openai | real STT（OpenAI Whisper API） |
 | `stt-local` | faster-whisper | ローカル STT（faster-whisper, GPU 推奨） |
-| `stt-sherpa` | sherpa-onnx | ローカル STT（sherpa-onnx） |
+| `stt-sherpa` | sherpa-onnx | ローカルの連続認識（`--wake-backend sherpa`） |
 | `mic` | sounddevice, soundfile, numpy | マイク録音・スピーカー再生 |
 | `rag` | openai, numpy, httpx | RAG（埋め込み生成 + ローカル検索 + C2 の検索） |
 | `wake` | pvporcupine | Porcupine ウェイクワード検知 |
@@ -152,7 +152,7 @@ cp .env.example .env   # 既定値のまま動作する。秘匿値（API キー
 | `L2_PREFLIGHT_SYNTH_TIMEOUT_SEC` | `180` | `preflight --static` が、1 人の声を作るのを待つ上限（秒）。点検の間だけ、irodori と VOICEVOX の時間切れをこの値にする（起動直後の最初の合成は長くかかりうるため） |
 | `L2_IRODORI_VOICES_JSON` / `L2_IRODORI_READINGS_JSON` | `reference_voices/voices.json` / `…/readings.json` | irodori 設定の正典 / 読み辞書（読みが欠損でも動作） |
 | `L2_USE_REAL_STT` | `false` | `true` で real STT を呼ぶ |
-| `L2_STT_PROVIDER` | `faster-whisper` | STT プロバイダ（`openai` / `faster-whisper` / `sherpa-onnx`） |
+| `L2_STT_PROVIDER` | `faster-whisper` | STT プロバイダ（`openai` / `faster-whisper`） |
 | `L2_DEFAULT_SPEAKER` | `octamaid` | 既定キャラ slug（wake hint / 文字列一致なし時） |
 | `L2_USE_LLM_ROUTER` / `L2_LLM_ROUTER_MODEL` | `true` / `claude-haiku-4-5` | LLM によるキャラ・ルーティング（`claude-sonnet-5-6` は使わない。考えるのを切れず、出力の上限 20 tokens に答えが入らないおそれがある） |
 | `L2_USE_INTENT_GATE` / `L2_INTENT_GATE_MODEL` | `true` / `claude-haiku-4-5` | 挙手・承認の意図判定（軽量分類 LLM） |

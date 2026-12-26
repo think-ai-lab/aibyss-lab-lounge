@@ -122,6 +122,9 @@ constraint-dependencies = [
     # openai 2.52 から、Retry-After に従う上限が 60 秒から 120 秒になる。429 のときに、つなぎの言葉、導入セリフ、
     # router、書き起こしが最大 2 分黙りうる。openai 3 へは、L2 の側でこれに備えてから上げる。
     "openai<2.52",
+    # faster-whisper 1.2.1 が av.open へ渡す設定（metadata_errors）が、av 19 で無くなった。一緒に入れると、書き起こしが
+    # 毎回 TypeError で止まる。直した faster-whisper が出たら外す。
+    "av<19",
 ]
 
 [tool.pytest.ini_options]
