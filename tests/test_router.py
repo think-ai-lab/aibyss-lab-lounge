@@ -256,6 +256,26 @@ class TestLLMRouter:
         assert "呼びかけが存在しない" in system_msg["content"]
 
 
+    @pytest.mark.parametrize(("answer", "expected"), [
+        ("chisame\n\n**理由**: ミミ様は話題に出ただけで", "chisame"),
+        ("**mimi**", "mimi"),
+        ("mimi。", "mimi"),
+        ("none\n\n**理由**: chisame は引用されているだけで", "none"),
+    ])
+    def test_answer_followed_by_a_reason_is_read(self, answer, expected):
+        """理由を続けた答えも、先頭の 1 語で読む。理由の文に出る別の名前は拾わない。"""
+        candidates = [c for c in get_all_characters() if c.slug in ("mimi", "chisame")]
+        with patch("lab_lounge.router._call_router_llm", return_value=answer):
+            result = _route_by_llm("ミミ様の話、ちさめさんはどう思う？", candidates)
+        assert (result if isinstance(result, str) else result.slug) == expected
+
+    def test_answer_starting_with_an_explanation_is_not_read(self):
+        """先頭が答えでなければ、後ろに名前があっても読まない（None。名前の一致で決める道へ落ちる）。"""
+        candidates = [c for c in get_all_characters() if c.slug in ("mimi", "chisame")]
+        with patch("lab_lounge.router._call_router_llm", return_value="この発話は mimi への呼びかけ"):
+            assert _route_by_llm("テスト", candidates) is None
+
+
 class TestHybridRouting:
     """ハイブリッドルーティング統合テスト。"""
 
@@ -411,6 +431,28 @@ class TestCheckIntent:
             result = check_intent("テスト", "mimi")
         assert result.intent == "unknown"
         assert result.target_slug == "mimi"
+
+    @pytest.mark.parametrize(("answer", "expected"), [
+        ("mention\n\n**理由**: 第三者に説明しているだけで、callout ではない", "mention"),
+        ("callout\n\n**理由**: 直接質問している", "callout"),
+        ("**mention**", "mention"),
+        ("mention。", "mention"),
+        ("「callout」", "callout"),
+        ("この発話は mention", "unknown"),
+        ("calloutではなくmention", "unknown"),
+    ])
+    def test_reads_the_first_word_of_the_answer(self, answer, expected):
+        """理由を続けた答えも、先頭の 1 語で読む。先頭が答えでなければ、これまでどおり unknown。
+
+        WHY 効くか: unknown は呼びかけとして通るので、「mention」に理由が付いただけで読めなくなると、名前が出ただけの
+             キャラが答え始めてしまう。
+        """
+        from lab_lounge.router import check_intent
+        with patch("lab_lounge.router._call_router_llm", return_value=answer):
+            result = check_intent("ミミ様の仕組みは、すごいですね", "mimi")
+        assert result.intent == expected
+        assert result.target_slug == "mimi"
+        assert result.confidence == (0.0 if expected == "unknown" else 1.0)
 
     def test_uses_env_model(self, monkeypatch):
         """L2_INTENT_GATE_MODEL が _call_router_llm に渡される。"""
@@ -807,6 +849,23 @@ class TestCheckApproval:
         with patch("lab_lounge.router._call_router_llm", return_value="maybe"):
             result = check_approval("テスト", ["mimi"])
         assert result is None
+
+    @pytest.mark.parametrize(("answer", "expected"), [
+        ("granted:mimi\n\n**理由**: 発話を促している", (True, "mimi")),
+        ("denied:mimi\n\n**理由**: granted:chisame ではない", (False, "mimi")),
+        ("**granted:mimi**", (True, "mimi")),
+        ("granted: mimi", (True, "mimi")),
+        ("granted : mimi\n理由: 促している", (True, "mimi")),
+        ("none\n\n**理由**: granted:mimi とは言えない", None),
+        ("none: 別の話題", None),
+        ("この発話は granted:mimi", None),
+        ("granted", None),
+    ])
+    def test_reads_the_first_word_of_the_answer(self, answer, expected):
+        """理由を続けた答えも、先頭の 1 語で読む。理由の文の中の granted / denied は拾わない。"""
+        with patch("lab_lounge.router._call_router_llm", return_value=answer):
+            result = check_approval("ミミ、どうぞ", ["mimi", "chisame"])
+        assert (result and (result.granted, result.target_slug)) == expected
 
     def test_returns_none_when_candidates_empty(self):
         """candidate_slugs が空なら LLM 呼ばずに None。"""

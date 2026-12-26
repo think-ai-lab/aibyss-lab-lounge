@@ -195,7 +195,7 @@ def _call_router_llm(
     応答は llm.read_sdk_reply で読む（先頭の thinking は飛ばし、本文だけをつなぐ）。本文の無い応答
     （thinking だけで max_tokens、拒否、Gemini の MAX_TOKENS や SAFETY）は None を返し、WARNING に
     ``stop_reason=<値>`` / ``finish_reason=<値>`` を出す。本文があれば、max_tokens で切れていても成功とする
-    （max_tokens=20 で答えの先頭の語を読むのが正常の経路。後段は先頭の語で判定する）。
+    （max_tokens=20 で答えの先頭の語を読むのが正常の経路。後段は _first_word で先頭の 1 語だけを読む）。
 
     None を返すときは degradation の router_none に数える（2 回続くと V2 の帯に出る）。成功で回復する。
 
@@ -291,6 +291,28 @@ def _call_router_llm(
     return text.lower()
 
 
+# 判定の答えの 1 語から外す飾り。「1 語だけで答える」と指示しても、句読点、引用符、かっこ、Markdown の太字を
+# 付けて返すことがある。
+_WORD_HEAD_DECORATION = "`'\"*（(【「"
+_WORD_TAIL_DECORATION = "。.,、!?:;-`'\"*）)】」"
+
+
+def _first_word(answer: str) -> str:
+    """判定の LLM の答えから、先頭の 1 語を、前後の飾りを外して返す。答えが空なら空文字を返す。
+
+    呼びかけか言及か、挙手の候補、承認、複数の名前の振り分けの 4 つとも、この 1 語で決める。
+
+    WHY 先頭の 1 語で読むか: 「1 語だけ」と指示しても、「mention」の後に改行して「**理由**: …」と続けることがある
+         （temperature を送らないと、少し増える）。答えの全体で照合すると、正しく答えているのに「読めない」になる。
+         呼びかけの判定では、読めない答えを呼びかけとして通すので、名前が出ただけのキャラが答え始めてしまう。
+    WHY 2 語目から先を見ないか: 理由の文に出てくる別の答えを、間違って拾わないため。
+    """
+    words = answer.split()
+    if not words:
+        return ""
+    return words[0].rstrip(_WORD_TAIL_DECORATION).lstrip(_WORD_HEAD_DECORATION)
+
+
 def _route_by_llm(
     text: str,
     candidates: list[CharacterConfig],
@@ -344,12 +366,13 @@ def _route_by_llm(
         answer, model, _text_preview(text),
     )
 
-    if answer == "none":
+    choice = _first_word(answer)
+    if choice == "none":
         _log("none")
         return "none"
 
     for c in candidates:
-        if answer == c.slug:
+        if choice == c.slug:
             _log(c.slug)
             return c
 
@@ -599,9 +622,10 @@ def _check_intent_for_character(
         answer, model, character_slug, _text_preview(text),
     )
 
-    if answer == "callout":
+    choice = _first_word(answer)
+    if choice == "callout":
         return _finish(IntentResult(intent="callout", target_slug=character_slug, confidence=1.0))
-    if answer == "mention":
+    if choice == "mention":
         return _finish(IntentResult(intent="mention", target_slug=character_slug, confidence=1.0))
 
     logger.warning("意図ゲート: 予期しない応答 %r → unknown (fail-open)", answer)
@@ -736,15 +760,7 @@ def _check_intent_interjection_candidate(text: str) -> IntentResult:
         answer, model, candidate_slugs, _text_preview(text),
     )
 
-    # Phase 0.5-A フェーズ 8 実走対応: LLM が指示を完全には守らず理由付きで返すケース
-    # (例: "none\n\n**理由**: ...") に備えて、最初のトークンで候補を判定する。
-    # 空白 / 改行で split → 句読点 / 装飾文字を rstrip → 候補と照合。
-    stripped = answer.strip()
-    first_token = ""
-    if stripped:
-        first_token = stripped.split()[0].rstrip(
-            "。.,、!?:;-`'\"*）)】」"
-        ).lstrip("`'\"*（(【「")
+    first_token = _first_word(answer)
     logger.debug("interjection_candidate: first_token=%r", first_token)
 
     if first_token == "none":
@@ -849,13 +865,14 @@ def check_approval(
         answer, model, candidate_slugs, _text_preview(text),
     )
 
-    if answer == "none":
+    # 「granted: mimi」のように、コロンの前後に空白が入る答えもある。空白を詰めてから、先頭の 1 語を読む。
+    choice = _first_word(re.sub(r"\s*:\s*", ":", answer))
+
+    if choice == "none":
         return _finish(None)
 
-    if ":" in answer:
-        verdict, _, slug = answer.partition(":")
-        slug = slug.strip()
-        verdict = verdict.strip()
+    if ":" in choice:
+        verdict, _, slug = choice.partition(":")
         if slug not in candidate_slugs:
             logger.warning("check_approval: 候補外 slug %r → None", slug)
             return _finish(None)
