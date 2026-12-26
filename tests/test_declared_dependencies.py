@@ -61,12 +61,14 @@ def _undeclared(imports: dict[str, list[str]], declared: set[str]) -> dict[str, 
     """宣言のどれにも当たらない import だけを残す。
 
     google のように、1 つの名前を複数の部品で分け合うものは、そのうちの 1 つが書いてあればよい。
+    import の名前そのものが書いてあるときも、よいとする。中身を別の部品に分けて置く部品があるため
+    （fastmcp 4 は、fastmcp-slim に置いている）。
     """
     owners = packages_distributions()
     return {
         module: places
         for module, places in imports.items()
-        if not {_canonical(name) for name in owners.get(module, [])} & declared
+        if not {_canonical(name) for name in (module, *owners.get(module, []))} & declared
     }
 
 
