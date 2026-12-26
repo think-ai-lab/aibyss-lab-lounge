@@ -37,6 +37,8 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+from .llm import open_openai
+
 logger = logging.getLogger(__name__)
 
 
@@ -215,7 +217,7 @@ def _call_openai_whisper(
         model: Whisper モデル名 (デフォルト: "whisper-1")
     """
     try:
-        import openai
+        import openai  # noqa: F401  (入っているかを先に確かめる。クライアントは open_openai が作る)
     except ImportError as exc:
         raise ImportError(
             "openai パッケージが必要です。"
@@ -226,8 +228,6 @@ def _call_openai_whisper(
     if not audio_path.is_file():
         raise FileNotFoundError(f"音声ファイルが見つかりません: {path}")
 
-    client = openai.OpenAI()  # OPENAI_API_KEY を環境変数から自動取得
-
     create_kwargs: dict = dict(
         model=model,
         language=lang,
@@ -236,7 +236,8 @@ def _call_openai_whisper(
     if prompt:
         create_kwargs["prompt"] = prompt
 
-    with audio_path.open("rb") as audio_file:
+    # OPENAI_API_KEY は SDK が環境変数から読む。
+    with open_openai() as client, audio_path.open("rb") as audio_file:
         create_kwargs["file"] = audio_file
         transcript = client.audio.transcriptions.create(**create_kwargs)
 

@@ -173,7 +173,7 @@ class TestLLMRouter:
 
         mock_openai = MagicMock()
         mock_client = MagicMock()
-        mock_openai.OpenAI.return_value = mock_client
+        mock_openai.OpenAI.return_value.__enter__.return_value = mock_client
         mock_client.chat.completions.create.return_value = self._mock_completion("chisame")
 
         with patch.dict("sys.modules", {"openai": mock_openai}):
@@ -193,7 +193,7 @@ class TestLLMRouter:
 
         mock_openai = MagicMock()
         mock_client = MagicMock()
-        mock_openai.OpenAI.return_value = mock_client
+        mock_openai.OpenAI.return_value.__enter__.return_value = mock_client
         mock_client.chat.completions.create.return_value = self._mock_completion("unknown")
 
         with patch.dict("sys.modules", {"openai": mock_openai}):
@@ -209,7 +209,7 @@ class TestLLMRouter:
 
         mock_openai = MagicMock()
         mock_client = MagicMock()
-        mock_openai.OpenAI.return_value = mock_client
+        mock_openai.OpenAI.return_value.__enter__.return_value = mock_client
         mock_client.chat.completions.create.side_effect = RuntimeError("API error")
 
         with patch.dict("sys.modules", {"openai": mock_openai}):
@@ -226,7 +226,7 @@ class TestLLMRouter:
 
         mock_openai = MagicMock()
         mock_client = MagicMock()
-        mock_openai.OpenAI.return_value = mock_client
+        mock_openai.OpenAI.return_value.__enter__.return_value = mock_client
         mock_client.chat.completions.create.return_value = self._mock_completion("none")
 
         with patch.dict("sys.modules", {"openai": mock_openai}):
@@ -243,7 +243,7 @@ class TestLLMRouter:
 
         mock_openai = MagicMock()
         mock_client = MagicMock()
-        mock_openai.OpenAI.return_value = mock_client
+        mock_openai.OpenAI.return_value.__enter__.return_value = mock_client
         mock_client.chat.completions.create.return_value = self._mock_completion("none")
 
         with patch.dict("sys.modules", {"openai": mock_openai}):

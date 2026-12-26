@@ -41,6 +41,7 @@ from .llm import (
     get_model_settings,
     reason_text,
     shared_anthropic_http_client,
+    shared_openai_http_client,
 )
 
 logger = logging.getLogger(__name__)
@@ -168,7 +169,8 @@ def _get_llm_for_agent(provider: str, model: str):
         # なる。reasoning_effort はツールを使わない経路 (llm._call_openai = フォールバック /
         # 導入セリフ) でのみ適用する。Agent 経路で推論を抑えたい場合は Responses API
         # (use_responses_api=True) への移行が必要 (別途検討)。
-        return ChatOpenAI(**kwargs)
+        # http_client: Anthropic と同じ理由。今は再試行しないので待つことは無いが、回数を戻したときに抜けないように渡す。
+        return ChatOpenAI(http_client=shared_openai_http_client(), **kwargs)
 
 
 def _is_rag_enabled() -> bool:

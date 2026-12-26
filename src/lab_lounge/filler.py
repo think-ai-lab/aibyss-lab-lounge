@@ -57,7 +57,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from . import degradation, voice_notices, voice_paths
-from .llm import get_llm_timeout_config, get_model_settings, open_anthropic, read_sdk_reply
+from .llm import get_llm_timeout_config, get_model_settings, open_anthropic, open_openai, read_sdk_reply
 
 # Phase 0.5-J: google.genai を module top で eager import することで、複数スレッド間の
 # 並列 import (= filler スレッド + 本命 LLM スレッド経由の langchain-google-genai が
@@ -799,16 +799,15 @@ def _call_filler_llm(
             )
 
         else:
-            import openai
-            client = openai.OpenAI(timeout=_timeout, max_retries=_max_retries)
-            resp = client.chat.completions.create(
-                model=model,
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_text},
-                ],
-                max_completion_tokens=150,
-            )
+            with open_openai(timeout=_timeout, max_retries=_max_retries) as client:
+                resp = client.chat.completions.create(
+                    model=model,
+                    messages=[
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_text},
+                    ],
+                    max_completion_tokens=150,
+                )
 
         text, reason = read_sdk_reply(provider, resp)
 

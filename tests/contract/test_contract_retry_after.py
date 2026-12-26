@@ -2,11 +2,12 @@
 混雑のときの待ち時間（Retry-After）の契約テスト
 
 提供元は、混雑や利用の上限（429 / 529 など）の応答に「この秒数だけ待って」という見出し（Retry-After）を付けることがある。
-Anthropic の SDK は、そのとおりに眠ってから試し直す。0.x は 60 秒までしか従わなかったが、2.x には上限が無い。
-配信では、眠っている間ずっと黙ることになるので、L2 は 60 秒を超える指示に従わない（llm._drop_long_retry_after）。
+Anthropic と OpenAI の SDK は、そのとおりに眠ってから試し直す。前はどちらも 60 秒までしか従わなかったが、Anthropic の
+2.x には上限が無く、OpenAI は 2.52 から 120 秒まで従う（それより長いと、試し直さずに諦める）。配信では、眠っている間
+ずっと黙ることになるので、L2 は 60 秒を超える指示に従わない（llm._drop_long_retry_after）。
 
-ここでは、Anthropic を呼ぶ 4 つの経路のそれぞれで、本物の SDK が何秒眠ろうとするかを見る。眠る関数を記録だけのものに
-差し替えるので、テストは待たない。
+ここでは、2 社を呼ぶ経路のそれぞれで、本物の SDK が何秒眠ろうとするかを見る。眠る関数を記録だけのものに差し替えるので、
+テストは待たない。
 """
 
 from __future__ import annotations
@@ -16,25 +17,72 @@ import email.utils
 import logging
 import re
 import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
+import openai
 import pytest
 
 import lab_lounge
 from lab_lounge.filler import _call_filler_llm
 from lab_lounge.graph import _get_llm_for_agent
 from lab_lounge.llm import _drop_long_retry_after, call_llm
+from lab_lounge.retriever import _embed
 from lab_lounge.router import _call_router_llm
+from lab_lounge.stt import _call_openai_whisper
 
-_MODEL = "claude-haiku-4-5"
+_MODELS = {"anthropic": "claude-haiku-4-5", "openai": "gpt-5.4-mini"}
+_NAMES = {"anthropic": "Anthropic", "openai": "OpenAI"}  # ログに出る名前
 
-# Anthropic を呼ぶ経路（どれも、応答の本文を返す）。
+
+@dataclass(frozen=True)
+class _Caller:
+    """混雑のときに試し直す経路 1 つ。
+
+    Attributes:
+        provider: "anthropic" | "openai"
+        call:     その経路を 1 回呼び、答えを返す
+        model:    要求に載るモデル名。応答の台本を当てる鍵になる
+        scene:    2 回目に返す、普通の応答の場面（偽サーバの場面の名前と引数）
+        answer:   call が返すはずの答え
+    """
+
+    provider: str
+    call: Callable[[], Any]
+    model: str
+    scene: tuple[str, dict[str, Any]] = field(default=("ok", {"text": "mimi"}))
+    answer: Any = "mimi"
+
+
+def _text_callers(provider: str) -> dict[str, _Caller]:
+    """判定、つなぎの言葉、フォールバック（call_llm）の 3 つ。どちらの提供元でも、同じ関数を通る。"""
+    model = _MODELS[provider]
+    calls = {
+        "router": lambda: _call_router_llm(model, "宛先を判定してください。", "こんにちは"),
+        "filler": lambda: _call_filler_llm(model, "独り言を 1 文で。", "こんにちは"),
+        "call_llm": lambda: call_llm("こんにちは", model=model, provider=provider).text,
+    }
+    return {f"{provider}-{name}": _Caller(provider, call, model) for name, call in calls.items()}
+
+
+# 音の中身は偽サーバが見ないので、このファイル自身を送る。
 _CALLERS = {
-    "router": lambda: _call_router_llm(_MODEL, "宛先を判定してください。", "こんにちは"),
-    "filler": lambda: _call_filler_llm(_MODEL, "独り言を 1 文で。", "こんにちは"),
-    "call_llm": lambda: call_llm("こんにちは", model=_MODEL, provider="anthropic").text,
-    "agent": lambda: _get_llm_for_agent("anthropic", _MODEL).invoke("こんにちは").content,
+    **_text_callers("anthropic"),
+    "anthropic-agent": _Caller(
+        "anthropic",
+        lambda: _get_llm_for_agent("anthropic", _MODELS["anthropic"]).invoke("こんにちは").content,
+        _MODELS["anthropic"],
+    ),
+    **_text_callers("openai"),
+    "openai-embed": _Caller(
+        "openai", lambda: _embed("こんにちは"), "text-embedding-3-small", ("embedding", {"vector": (0.5, 1.0)}), [0.5, 1.0],
+    ),
+    "openai-whisper": _Caller(
+        "openai", lambda: _call_openai_whisper(__file__, lang="ja").text, "whisper-1", ("transcription", {"text": "mimi"}),
+    ),
 }
 
 # SDK が自分で決める間隔の上限（秒）。見出しが無いときは、0.5 秒から倍にしていき、ここで止まる。
@@ -50,37 +98,53 @@ def slept(monkeypatch: pytest.MonkeyPatch) -> list[float]:
     return seconds
 
 
-def _busy_once(fake_llm, headers: dict[str, str]) -> None:
+def _busy_once(fake_llm, caller: _Caller, headers: dict[str, str]) -> None:
     """1 回目は 429 と見出し、2 回目は普通の応答を返すようにする。"""
-    fake_llm.scene("anthropic", "ok", text="mimi")
-    fake_llm.script(_MODEL, [("http_error", {"status": 429, "headers": headers})])
+    name, params = caller.scene
+    fake_llm.scene(caller.provider, name, **params)
+    fake_llm.script(caller.model, [("http_error", {"status": 429, "headers": headers})])
 
 
-@pytest.mark.parametrize("caller", list(_CALLERS))
-def test_long_wait_is_not_obeyed(fake_llm, slept, caplog, caller):
-    """「1 時間待って」と言われても従わず、短い間隔で試し直して答えを得る。求められた秒数はログに残る。"""
-    _busy_once(fake_llm, {"Retry-After": "3600"})
+@pytest.mark.parametrize("wait", ["90", "3600"])
+@pytest.mark.parametrize("name", list(_CALLERS))
+def test_long_wait_is_not_obeyed(fake_llm, slept, caplog, name, wait):
+    """「90 秒」「1 時間」待ってと言われても従わず、短い間隔で試し直して答えを得る。求められた秒数はログに残る。"""
+    caller = _CALLERS[name]
+    _busy_once(fake_llm, caller, {"Retry-After": wait})
 
     with caplog.at_level(logging.WARNING, logger="lab_lounge.llm"):
-        answer = _CALLERS[caller]()
+        answer = caller.call()
 
-    assert answer == "mimi"
-    assert len(fake_llm.requests_for("anthropic")) == 2
+    assert answer == caller.answer
+    assert len(fake_llm.requests_for(caller.provider)) == 2
     assert len(slept) == 1 and 0 < slept[0] <= _SDK_OWN_DELAY_MAX_SEC, f"眠ろうとした秒数: {slept}"
-    assert "3600 秒待つよう求めました (HTTP 429)" in caplog.text
+    assert f"{_NAMES[caller.provider]} が {wait} 秒待つよう求めました (HTTP 429)" in caplog.text
 
 
-@pytest.mark.parametrize("caller", list(_CALLERS))
-def test_short_wait_is_obeyed(fake_llm, slept, caplog, caller):
+@pytest.mark.parametrize("name", list(_CALLERS))
+def test_short_wait_is_obeyed(fake_llm, slept, caplog, name):
     """60 秒以内の指示には、そのまま従う（その方が、次の 1 回が通りやすい）。"""
-    _busy_once(fake_llm, {"Retry-After": "20"})
+    caller = _CALLERS[name]
+    _busy_once(fake_llm, caller, {"Retry-After": "20"})
 
     with caplog.at_level(logging.WARNING, logger="lab_lounge.llm"):
-        answer = _CALLERS[caller]()
+        answer = caller.call()
 
-    assert answer == "mimi"
+    assert answer == caller.answer
     assert slept == [20.0]
     assert "待つよう求めました" not in caplog.text
+
+
+def test_openai_agent_gives_up_at_once(fake_llm, slept):
+    """OpenAI の Agent だけは試し直さない。すぐに例外になり、graph.run_agent がフォールバックへ移る。"""
+    model = _MODELS["openai"]
+    _busy_once(fake_llm, _Caller("openai", lambda: None, model), {"Retry-After": "3600"})
+
+    with pytest.raises(openai.RateLimitError):
+        _get_llm_for_agent("openai", model).invoke("こんにちは")
+
+    assert slept == []
+    assert len(fake_llm.requests_for("openai")) == 1
 
 
 def _http_date(seconds_from_now: float) -> str:
@@ -110,13 +174,13 @@ def test_which_waits_are_dropped(headers, kept):
     """消すのは、60 秒を超える指示だけ。消すときは、2 つの見出しを両方とも消し、ほかの見出しは残す。"""
     response = SimpleNamespace(status_code=429, headers={**headers, "content-type": "application/json"})
 
-    _drop_long_retry_after(response)
+    _drop_long_retry_after("Anthropic", response)
 
     assert response.headers == {**(headers if kept else {}), "content-type": "application/json"}
 
 
-def test_every_anthropic_client_in_src_gets_the_limited_http_client():
-    """src の中で Anthropic のクライアントを作る所は、どれも http_client を渡している。
+def test_every_client_in_src_gets_the_limited_http_client():
+    """src の中で Anthropic と OpenAI のクライアントを作る所は、どれも http_client を渡している。
 
     WHY 書き方を見張る: 新しい呼び出しを足すときに忘れると、普段は何も起きず、利用の上限に当たった日にだけ長く黙る。
     """
@@ -126,8 +190,10 @@ def test_every_anthropic_client_in_src_gets_the_limited_http_client():
         for path in sorted(src.rglob("*.py"))
         for call in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
         if isinstance(call, ast.Call)
-        and re.search(r"(^|\.)(Async|Chat)?Anthropic$|^anthropic\.(Async)?Client$", ast.unparse(call.func))
+        and re.search(
+            r"(^|\.)(Async|Chat)?(Anthropic|OpenAI)$|^(anthropic|openai)\.(Async)?Client$", ast.unparse(call.func),
+        )
     ]
 
-    assert len(made) >= 3, f"見つけた所が少なすぎる。探し方を直してください: {made}"
+    assert len(made) >= 6, f"見つけた所が少なすぎる。探し方を直してください: {made}"
     assert [place for place in made if "http_client" not in place[2]] == []

@@ -28,7 +28,7 @@ from .characters import (
     get_default_character,
 )
 from . import decision_log, degradation
-from .llm import get_llm_timeout_config, get_model_settings, open_anthropic, read_sdk_reply
+from .llm import get_llm_timeout_config, get_model_settings, open_anthropic, open_openai, read_sdk_reply
 
 # Phase 0.5-J: filler.py と同じく google.genai を module top で eager import する。
 # router.py の _call_router_llm でも google branch があり、filler との並列実行で
@@ -258,13 +258,12 @@ def _call_router_llm(
             )
 
         else:
-            import openai
-            client = openai.OpenAI(timeout=_timeout, max_retries=_max_retries)
-            resp = client.chat.completions.create(
-                model=model,
-                messages=messages,
-                max_completion_tokens=20,
-            )
+            with open_openai(timeout=_timeout, max_retries=_max_retries) as client:
+                resp = client.chat.completions.create(
+                    model=model,
+                    messages=messages,
+                    max_completion_tokens=20,
+                )
 
         text, reason = read_sdk_reply(provider, resp)
 

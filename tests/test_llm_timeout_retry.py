@@ -32,6 +32,7 @@ from lab_lounge.llm import (
     get_llm_reasoning_effort,
     get_llm_timeout_config,
     shared_anthropic_http_client,
+    shared_openai_http_client,
 )
 from lab_lounge.log_setup import _configure_llm_retry_loggers
 
@@ -141,6 +142,7 @@ class TestGetLLMForAgentKwargs:
             _get_llm_for_agent("openai", "gpt-x")
         MockChat.assert_called_once_with(
             model="gpt-x", timeout=60.0, max_retries=0, max_tokens=4096,
+            http_client=shared_openai_http_client(),  # 長い Retry-After に従わないクライアント (使い回し)
         )
 
     def test_openai_agent_omits_reasoning_effort(self, monkeypatch):
@@ -413,37 +415,10 @@ class TestRetryLoggerConfiguration:
 
 
 class TestRouterFillerRawSDKTimeout:
-    def test_router_openai_client_gets_timeout(self, monkeypatch):
-        """_call_router_llm の openai クライアントが router scope の timeout で生成される。"""
-        monkeypatch.setenv("L2_ROUTER_LLM_TIMEOUT_SEC", "20")
-        monkeypatch.setenv("L2_LLM_MAX_RETRIES", "2")
-        from lab_lounge import router
-
-        mock_client = MagicMock()
-        mock_client.chat.completions.create.return_value = MagicMock(
-            choices=[MagicMock(message=MagicMock(content="mimi"))]
-        )
-        with patch("openai.OpenAI", return_value=mock_client) as MockOpenAI:
-            router._call_router_llm("gpt-5.4-mini", "sys", "user")
-        MockOpenAI.assert_called_once_with(timeout=20.0, max_retries=2)
-
-    def test_filler_openai_client_gets_timeout(self, monkeypatch):
-        """_call_filler_llm の openai クライアントが router scope の timeout で生成される。"""
-        monkeypatch.setenv("L2_ROUTER_LLM_TIMEOUT_SEC", "20")
-        monkeypatch.setenv("L2_LLM_MAX_RETRIES", "2")
-        from lab_lounge import filler
-
-        mock_client = MagicMock()
-        mock_client.chat.completions.create.return_value = MagicMock(
-            choices=[MagicMock(message=MagicMock(content="ふむ…"))]
-        )
-        with patch("openai.OpenAI", return_value=mock_client) as MockOpenAI:
-            filler._call_filler_llm("gpt-5.4-nano", "sys", "user")
-        MockOpenAI.assert_called_once_with(timeout=20.0, max_retries=2)
-
     @pytest.mark.parametrize("module, function", [("router", "_call_router_llm"), ("filler", "_call_filler_llm")])
-    def test_anthropic_client_gets_timeout_and_retries(self, monkeypatch, module, function):
-        """Anthropic のクライアントにも、router scope の timeout と再試行の回数が渡る。使い終わったら閉じる。
+    @pytest.mark.parametrize("sdk, model", [("openai.OpenAI", "gpt-5.4-mini"), ("anthropic.Anthropic", "claude-haiku-4-5")])
+    def test_client_gets_timeout_and_retries(self, monkeypatch, sdk, model, module, function):
+        """クライアントに、router scope の timeout と再試行の回数が渡る。使い終わったら閉じる。
 
         WHY 組み立ての引数で見る: 渡し忘れても、SDK の既定 (時間切れ 10 分、再試行 2 回) で普段は動いてしまう。
         """
@@ -451,13 +426,17 @@ class TestRouterFillerRawSDKTimeout:
         monkeypatch.setenv("L2_LLM_MAX_RETRIES", "3")
         call = getattr(importlib.import_module(f"lab_lounge.{module}"), function)
 
-        with patch("anthropic.Anthropic") as MockAnthropic:
-            opened = MockAnthropic.return_value
-            opened.__enter__.return_value.messages.create.return_value = SimpleNamespace(
+        with patch(sdk) as MockClient:
+            opened = MockClient.return_value
+            client = opened.__enter__.return_value
+            client.messages.create.return_value = SimpleNamespace(
                 content=[SimpleNamespace(type="text", text="mimi")], stop_reason="end_turn",
             )
-            answer = call("claude-haiku-4-5", "sys", "user")
+            client.chat.completions.create.return_value = SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="mimi", refusal=None), finish_reason="stop")],
+            )
+            answer = call(model, "sys", "user")
 
         assert answer == "mimi"
-        MockAnthropic.assert_called_once_with(timeout=20.0, max_retries=3, http_client=ANY)
+        MockClient.assert_called_once_with(timeout=20.0, max_retries=3, http_client=ANY)
         opened.__exit__.assert_called_once()

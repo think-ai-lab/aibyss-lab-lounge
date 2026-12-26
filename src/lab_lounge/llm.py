@@ -9,8 +9,8 @@ llm.py — LLM アダプタ
     ask_character（導入セリフ）から呼ばれる。直接呼ぶことも想定する
   - 応答の読み方（extract_text、reason_text）をまとめて持つ
   - Anthropic のモデルごとの送信の設定の表（get_model_settings）を持つ。Agent、つなぎ、ルーターも同じ表を読む
-  - Anthropic へ送る HTTP クライアントを作る（open_anthropic、shared_anthropic_http_client）。混雑のときに
-    提供元が求める長い待ち時間に、従わないため
+  - Anthropic と OpenAI へ送る HTTP クライアントを作る（open_anthropic、open_openai と、LangChain に渡す
+    shared_anthropic_http_client、shared_openai_http_client）。混雑のときに提供元が求める長い待ち時間に、従わないため
 
 【応答の読み方】
   - 本文: extract_text で、content の text のブロックだけをつなぐ（thinking などは読まない。None は空文字）
@@ -116,13 +116,13 @@ def get_llm_max_output_tokens() -> int | None:
     return value if value > 0 else None
 
 
-# ─── Anthropic の HTTP クライアント（長い待ち時間に従わない）──────
+# ─── Anthropic と OpenAI の HTTP クライアント（長い待ち時間に従わない）──────
 
 # 混雑や上限（429 / 529 など）のとき、提供元が Retry-After で求める待ち時間のうち、従う上限（秒）。
-# WHY 要る: anthropic の SDK は、再試行の前に、言われた秒数だけ眠る。0.x は 60 秒までしか従わなかったが、2.x には
-#      上限が無い。利用の上限に当たって「1 時間後に」と言われると、判定もつなぎも応答も、そのまま黙りうる
-#      （要求の時間切れ L2_LLM_TIMEOUT_SEC などは、この眠りには効かない）。
-# WHY 60: 0.x と同じ。短い待ちには従う方が、次の 1 回が通りやすい。
+# WHY 要る: SDK は、再試行の前に、言われた秒数だけ眠る。anthropic の 2.x には上限が無く、openai は 2.52 から 120 秒まで
+#      従う（どちらも、その前は 60 秒まで）。利用の上限に当たって長く待つよう言われると、判定もつなぎも応答も、そのまま
+#      黙りうる（要求の時間切れ L2_LLM_TIMEOUT_SEC などは、この眠りには効かない）。
+# WHY 60: どちらの SDK も、前はそうだった。短い待ちには従う方が、次の 1 回が通りやすい。
 _RETRY_AFTER_LIMIT_SEC = 60.0
 
 
@@ -144,10 +144,14 @@ def _requested_wait_sec(headers: Any) -> float | None:
     return None if parsed is None else email.utils.mktime_tz(parsed) - time.time()
 
 
-def _drop_long_retry_after(response: Any) -> None:
+def _drop_long_retry_after(provider: str, response: Any) -> None:
     """長すぎる待ち時間の見出しを、SDK が読む前に応答から消す（HTTP クライアントの、応答のフック）。
 
     消すと、SDK は自分の短い間隔（0.5 秒から、最長 8 秒）で試し直す。60 秒以内の指示は残すので、そのまま従う。
+
+    Args:
+        provider: ログに出す提供元の名前
+        response: HTTP クライアントが受け取った応答。長すぎる指示があれば、見出しを書き換える
 
     WHY SDK の待ち時間の計算を差し替えない: 計算は非公開の関数で、版で名前や形が変わる。応答のフックは、
          SDK が受け取る HTTP クライアントの公開の機能で、LangChain を通す経路にも同じものを渡せる。
@@ -158,16 +162,23 @@ def _drop_long_retry_after(response: Any) -> None:
         for name in ("retry-after-ms", "retry-after"):
             response.headers.pop(name, None)
         logger.warning(
-            "Anthropic が %.0f 秒待つよう求めました (HTTP %s)。長すぎるので従いません (従う上限 %.0f 秒)",
-            wait, response.status_code, _RETRY_AFTER_LIMIT_SEC,
+            "%s が %.0f 秒待つよう求めました (HTTP %s)。長すぎるので従いません (従う上限 %.0f 秒)",
+            provider, wait, response.status_code, _RETRY_AFTER_LIMIT_SEC,
         )
 
 
-def _new_anthropic_http_client() -> Any:
-    """SDK の既定の HTTP クライアントに、_drop_long_retry_after だけを足したものを作る。"""
-    import anthropic
+def _new_http_client(sdk: Any, provider: str) -> Any:
+    """SDK の既定の HTTP クライアントに、_drop_long_retry_after だけを足したものを作る。
 
-    return anthropic.DefaultHttpxClient(event_hooks={"response": [_drop_long_retry_after]})
+    Args:
+        sdk:      anthropic か openai のモジュール。どちらも、同じ名前（DefaultHttpxClient）で既定のクライアントを
+                  公開している（中で使う通信の部品は、SDK の版で httpx だったり httpx2 だったりする）
+        provider: ログに出す提供元の名前
+
+    NOTE: プロキシは HTTPS_PROXY で指定する。LangChain だけが読む OPENAI_PROXY と ANTHROPIC_PROXY は、HTTP クライアントを
+          渡すと一緒に使えない（ChatOpenAI と ChatAnthropic が ValueError で知らせる）。
+    """
+    return sdk.DefaultHttpxClient(event_hooks={"response": [functools.partial(_drop_long_retry_after, provider)]})
 
 
 def open_anthropic(*, timeout: float, max_retries: int) -> Any:
@@ -186,7 +197,25 @@ def open_anthropic(*, timeout: float, max_retries: int) -> Any:
     """
     import anthropic
 
-    return anthropic.Anthropic(timeout=timeout, max_retries=max_retries, http_client=_new_anthropic_http_client())
+    return anthropic.Anthropic(
+        timeout=timeout, max_retries=max_retries, http_client=_new_http_client(anthropic, "Anthropic"),
+    )
+
+
+def open_openai(**options: Any) -> Any:
+    """SDK を直接呼ぶ所（ルーター、つなぎ、書き起こし、記憶の検索の埋め込み）のための OpenAI のクライアントを作る。
+
+    呼び出しごとに作り、``with`` で囲んで閉じる（使い回さない理由は open_anthropic と同じ）。
+
+    Args:
+        **options: openai.OpenAI に渡す設定（timeout、max_retries）。渡さない項目は SDK の既定（600 秒、2 回）になる
+
+    Raises:
+        ImportError: openai のパッケージが入っていない
+    """
+    import openai
+
+    return openai.OpenAI(http_client=_new_http_client(openai, "OpenAI"), **options)
 
 
 @functools.lru_cache(maxsize=1)
@@ -196,7 +225,21 @@ def shared_anthropic_http_client() -> Any:
     WHY 使い回す: ChatAnthropic はターンごとに作り直すが、渡さないときも LangChain が 1 つを使い回している。同じにして
          おくと、道具を挟んで何度も呼ぶ応答で、接続をやり直さずに済む。
     """
-    return _new_anthropic_http_client()
+    import anthropic
+
+    return _new_http_client(anthropic, "Anthropic")
+
+
+@functools.lru_cache(maxsize=1)
+def shared_openai_http_client() -> Any:
+    """ChatOpenAI に渡す、プロセスに 1 つの HTTP クライアント。閉じずに使い続ける（理由は Anthropic と同じ）。
+
+    WHY LangChain の既定を使わない: 応答のフックを足す口が無い。既定のクライアントにだけある、途切れた接続に気づく設定
+         （TCP keepalive。60 秒の沈黙から動く）は無くなるが、L2 の要求はその前に時間切れになる（既定は 40 秒の沈黙）。
+    """
+    import openai
+
+    return _new_http_client(openai, "OpenAI")
 
 
 # ─── モデルごとの送信の設定 ───────────────────────────────────────
@@ -506,7 +549,7 @@ def _call_openai(
     _effort = get_llm_reasoning_effort()
     if _effort is not None:
         kwargs.setdefault("reasoning_effort", _effort)
-    llm = ChatOpenAI(model=model, **kwargs)
+    llm = ChatOpenAI(model=model, http_client=shared_openai_http_client(), **kwargs)
 
     # SystemMessage の組み立て: system_prompt + RAG context を結合
     parts: list[str] = []

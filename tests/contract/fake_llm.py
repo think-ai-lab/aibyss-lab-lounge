@@ -34,7 +34,8 @@ WHY 偽の HTTP サーバか（ほかの手では SDK の中身を通らない�
 
 受ける道:
     - Anthropic: POST /v1/messages
-    - OpenAI:    POST /v1/chat/completions, POST /v1/responses
+    - OpenAI:    POST /v1/chat/completions, POST /v1/responses、POST /v1/embeddings（埋め込み）、
+      POST /v1/audio/transcriptions（書き起こし）。後の 2 つは、場面の "embedding" と "transcription" で答える
     - Gemini:    POST /v1*/models/{model}:generateContent
     それ以外の道は 404 を返し、provider="unknown" として記録する（SDK が道を変えたことに気づけるように）。
 
@@ -44,9 +45,12 @@ OS にポートを選ばせるので、網の内側で動く。
 
 from __future__ import annotations
 
+import base64
+import email
 import itertools
 import json
 import re
+import struct
 import threading
 import traceback
 from collections import defaultdict, deque
@@ -79,7 +83,8 @@ class RecordedRequest:
         path:         送られたパス（クエリを含む、そのままの形）
         route:        クエリを除いたパス
         model:        要求のモデル名（Gemini はパスから、ほかは本文から読む）。読めなければ None
-        body:         本文の JSON。JSON でなければ {"_raw": 文字列}
+        body:         本文の JSON。ファイルを送る形（multipart）なら、欄の名前と値（ファイルは名前と長さだけ）。
+                      どちらでもなければ {"_raw": 文字列}
         header_names: 送られたヘッダの名前（小文字、並べ替え済み）。値は残さない
         headers:      RECORDED_HEADER_VALUES にあるヘッダだけの、名前と値
     """
@@ -428,6 +433,25 @@ def _scene_tool_call(provider: str) -> Callable[..., Reply]:
     return scene
 
 
+def _openai_embedding(req: RecordedRequest, *, vector: tuple[float, ...] = (1.0, 0.0)) -> Reply:
+    """OpenAI の埋め込みの応答。base64 を求められたら（SDK の既定）、float32 を詰めた base64 で返す。"""
+    packed = base64.b64encode(struct.pack(f"<{len(vector)}f", *vector)).decode("ascii")
+    return Reply(200, {
+        "object": "list",
+        "model": req.model,
+        "data": [{
+            "object": "embedding", "index": 0,
+            "embedding": packed if req.body.get("encoding_format") == "base64" else list(vector),
+        }],
+        "usage": {"prompt_tokens": _USAGE_IN, "total_tokens": _USAGE_IN},
+    })
+
+
+def _openai_transcription(req: RecordedRequest, *, text: str = "ok") -> Reply:
+    """OpenAI の書き起こしの応答（verbose_json）。言語は、実 API と同じく名前（japanese）で返す。"""
+    return Reply(200, {"task": "transcribe", "language": "japanese", "duration": 1.5, "text": text, "segments": []})
+
+
 def _scene_ok(provider: str) -> Callable[..., Reply]:
     """既定の正常な応答の場面を作る。構造化の要求には構造化で、ほかは本文で答える。"""
     text_reply = {"anthropic": _anthropic_text, "openai": _openai_text, "google": _google_text}[provider]
@@ -502,6 +526,8 @@ SCENES: dict[str, dict[str, Callable[..., Reply]]] = {
         "tool_call": _scene_tool_call("openai"),
         "empty_length": _openai_empty_length,
         "refusal": _openai_refusal,
+        "embedding": _openai_embedding,
+        "transcription": _openai_transcription,
         "http_error": _http_error("openai"),
     },
     "google": {
@@ -607,7 +633,7 @@ def _classify(route: str, body: dict[str, Any]) -> tuple[str, str | None]:
     """パスからプロバイダを、パスか本文からモデル名を読む。"""
     if route == "/v1/messages":
         return "anthropic", body.get("model")
-    if route in ("/v1/chat/completions", "/v1/responses"):
+    if route in ("/v1/chat/completions", "/v1/responses", "/v1/embeddings", "/v1/audio/transcriptions"):
         return "openai", body.get("model")
     match = _GEMINI_PATH.match(route)
     if match and match["method"] == "generateContent":
@@ -716,8 +742,12 @@ class FakeLLMServer:
     def _serve(self, handler: BaseHTTPRequestHandler) -> Reply:
         """要求を読んで記録し、返す応答を決める。"""
         raw = _read_body(handler)
+        content_type = handler.headers.get("Content-Type") or ""
         try:
-            body = json.loads(raw) if raw else {}
+            if content_type.startswith("multipart/form-data"):
+                body = _parse_multipart(content_type, raw)
+            else:
+                body = json.loads(raw) if raw else {}
         except ValueError:
             body = {"_raw": raw.decode("utf-8", "replace")}
         if not isinstance(body, dict):
@@ -768,6 +798,17 @@ class FakeLLMServer:
             return item
         name, params = (item, {}) if isinstance(item, str) else item
         return SCENES[req.provider][name](req, **params)
+
+
+def _parse_multipart(content_type: str, raw: bytes) -> dict[str, Any]:
+    """ファイルを送る形（multipart/form-data）の本文を、欄の名前 → 値 にする。ファイルは、名前と長さだけにする。"""
+    message = email.message_from_bytes(f"Content-Type: {content_type}\r\n\r\n".encode("ascii") + raw)
+    fields: dict[str, Any] = {}
+    for part in message.get_payload():
+        value, filename = part.get_payload(decode=True), part.get_filename()
+        name = part.get_param("name", header="content-disposition")
+        fields[name] = value.decode("utf-8") if filename is None else {"filename": filename, "bytes": len(value)}
+    return fields
 
 
 def _read_body(handler: BaseHTTPRequestHandler) -> bytes:
