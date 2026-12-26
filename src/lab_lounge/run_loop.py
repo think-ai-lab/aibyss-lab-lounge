@@ -1449,6 +1449,28 @@ def _run_playback_worker(
             done_event.set()
 
 
+def _preload_anthropic() -> None:
+    """Anthropic の SDK を、マイクを開く前に読み込んでおく。
+
+    WHY: SDK の読み込みは、開発機で 2 秒あまりかかる (2.x は型の定義だけで 3,000 を超えるファイルがある)。読み込みは
+         最初に使う所で起きるので、そのままだと、起動して最初の発話の判定 (呼びかけかどうか、誰が答えるか) が、
+         その分だけ遅れる。
+    WHY 別のスレッドで読まない: 読み込みの途中で、判定のスレッドが同じ SDK を読み始めると、読みかけの部品に触れて
+         落ちることがある (google.genai で起きた。router.py の先頭のコメントを参照)。
+
+    鍵 (ANTHROPIC_API_KEY) が無い環境では呼ばれないので、何もしない。パッケージが無くても起動は続ける。
+    """
+    if not os.environ.get("ANTHROPIC_API_KEY"):
+        return
+    t0 = time.monotonic()
+    try:
+        import anthropic  # noqa: F401 - 読み込むことだけが目的
+    except ImportError as exc:
+        logger.warning("Anthropic の SDK を読み込めません (Anthropic のモデルを使う判定と応答が動きません): %s", exc)
+        return
+    logger.info("Anthropic の SDK を読み込みました (%.1f 秒)", time.monotonic() - t0)
+
+
 def run_loop(
     *,
     max_turns: int | None = None,
@@ -1472,6 +1494,7 @@ def run_loop(
         tmp_dir:        録音一時ファイルの保存先
         wake_backend:   "porcupine" | "speech" | "keyboard" | None (自動選択)
     """
+    _preload_anthropic()
     listener, effective_backend = _init_listener(
         backend=wake_backend,
         audio_device=audio_device,

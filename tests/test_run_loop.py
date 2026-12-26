@@ -5,7 +5,9 @@ Sprint Axis D Block 1: OBS セリフテロップ表示
 worker が speaking / done の bubble.update を正しいタイミングで publish することを検証。
 """
 
+import logging
 import queue
+import sys
 import threading
 import time
 from unittest.mock import MagicMock
@@ -1443,6 +1445,49 @@ class TestDegradedPublisher:
         publisher = run_loop_mod._make_degraded_publisher("stream-1", "session-1")
         with pytest.raises(ValueError):
             publisher("bubble.update", {})
+
+
+class TestPreloadAnthropic:
+    """起動のときに、Anthropic の SDK を先に読み込む (最初の発話の判定を、読み込みの分だけ遅らせない)。"""
+
+    def test_the_sdk_is_loaded_before_the_microphone_opens(self, monkeypatch):
+        from lab_lounge import run_loop as run_loop_mod
+
+        order: list[str] = []
+
+        def open_microphone(**_kwargs):
+            order.append("マイク")
+            raise RuntimeError("順番を見れば足りるので、ここで止める")
+
+        monkeypatch.setattr(run_loop_mod, "_preload_anthropic", lambda: order.append("SDK"))
+        monkeypatch.setattr(run_loop_mod, "_init_listener", open_microphone)
+        with pytest.raises(RuntimeError, match="順番を見れば足りる"):
+            run_loop_mod.run_loop(max_turns=0)
+
+        assert order == ["SDK", "マイク"]
+
+    @pytest.mark.parametrize(
+        "key, installed, expected",
+        [
+            ("dummy-not-a-real-key", True, "読み込みました"),
+            ("dummy-not-a-real-key", False, "読み込めません"),
+            ("", False, ""),
+            (None, False, ""),
+        ],
+    )
+    def test_it_needs_a_key_and_never_stops_the_start(self, monkeypatch, caplog, key, installed, expected):
+        """鍵が無ければ読まない (WARNING も出さない)。鍵があってパッケージが無ければ、WARNING だけで続ける。"""
+        from lab_lounge import run_loop as run_loop_mod
+
+        if key is not None:
+            monkeypatch.setenv("ANTHROPIC_API_KEY", key)
+        if not installed:
+            monkeypatch.setitem(sys.modules, "anthropic", None)  # import すると ImportError になる
+        with caplog.at_level(logging.INFO, logger="lab_lounge.run_loop"):
+            run_loop_mod._preload_anthropic()
+
+        lines = [r.getMessage() for r in caplog.records]
+        assert len(lines) == (1 if expected else 0) and all(expected in line for line in lines), lines
 
 
 class TestLeftoverBandsAtStart:

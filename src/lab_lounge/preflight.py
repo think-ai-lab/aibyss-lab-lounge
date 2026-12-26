@@ -954,8 +954,8 @@ def _check_imports(report: Report, providers: set[str], capture: _LogCapture | N
     """本番が遅延 import する SDK を実際に import する。
 
     WHY: 失敗しても本番は握りつぶすので、ここで見ないと気づけない。
-         - anthropic 0.125 以降は名前の長いファイルを含み、LongPathsEnabled=0 の Windows で venv の
-           パスが約 126 文字を超えると import が失敗する。版は一致するので _check_versions では
+         - anthropic は名前の長いファイルを含み、LongPathsEnabled=0 の Windows で venv の
+           パスが約 117 文字を超えると import が失敗する。版は一致するので _check_versions では
            見えない。router と filler は「パッケージなし」の WARNING で None を返すだけになる
          - create_react_agent が消えると、協働先がログなしでツールなしの呼び出しへ落ちる
     """
