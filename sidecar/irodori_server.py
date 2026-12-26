@@ -13,7 +13,7 @@ irodori_server.py — Irodori-TTS サイドカー HTTP サーバ
 
 【なぜ HTTP サイドカーか】
   irodori は torch 2.10 + CUDA + git 依存 (dacvae / silentcipher) の重いスタックで
-  独自の uv venv を持つ。軽量な L2 (Python 3.11 / stdlib 中心) にこれを混ぜると uv
+  独自の uv venv を持つ。軽量な L2 (Python 3.12 / stdlib 中心) にこれを混ぜると uv
   解決が脆くなり GPU メモリも常時占有する。VOICEVOX が Docker コンテナ + HTTP で
   分離されているのと同じ発想で、irodori も別プロセス + HTTP で疎結合にする。
 

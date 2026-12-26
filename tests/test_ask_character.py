@@ -2464,6 +2464,7 @@ class TestMCPServer:
 
     def test_get_server_returns_fastmcp(self):
         """get_server() が FastMCP インスタンスを返すこと。"""
+        pytest.importorskip("fastmcp")  # mcp-debug の extra に入っている部品
         from lab_lounge.mcp_servers.ask_character import get_server
         server = get_server()
         assert server is not None

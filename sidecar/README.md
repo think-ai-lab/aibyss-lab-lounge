@@ -6,7 +6,7 @@ L2 (lab-lounge) から **irodori-tts**（Flow Matching ニューラル TTS／Voi
 ## なぜサイドカーなのか
 
 irodori は `torch` + CUDA + git 依存（`dacvae` / `silentcipher`）の重いスタックで、独自の uv venv を
-持ちます。これを軽量な L2（Python 3.11／stdlib 中心）に取り込むと依存解決が脆くなり、GPU メモリも
+持ちます。これを軽量な L2（Python 3.12／stdlib 中心）に取り込むと依存解決が脆くなり、GPU メモリも
 常時占有してしまいます。そこで **VOICEVOX が Docker＋HTTP で分離されているのと同じ発想**で、irodori も
 別プロセス＋HTTP で疎結合にします。
 

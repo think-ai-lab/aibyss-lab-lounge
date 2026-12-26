@@ -6,13 +6,18 @@ build-backend = "hatchling.build"
 name = "lab-lounge"
 version = "0.1.0"
 description = "A.I.byss Lab Lounge — 会話ランタイム（Walking Skeleton Step 4）"
-requires-python = ">=3.11"
+# 3.12 以上: 開発、CI、配信のどれも 3.12 で動かしている（.python-version）。それより古い版では確かめていない。
+# 3.15 未満: onnxruntime と webrtcvad-wheels に、3.15 用の wheel がまだ無い。出たら上限を上げる。
+requires-python = ">=3.12,<3.15"
 dependencies = [
     "jsonschema>=4.23",
     "redis[hiredis]>=5.0",
     "python-dotenv>=1.0",
 ]
 
+# コードが直接 import する部品は、ほかの部品が連れてくるものも省かずに、使う extra へ書く。
+# WHY: 連れてくる側が手放したり、extra を選んで入れたりすると、動かしている途中で初めて import に失敗する。
+#      書き忘れは tests/test_declared_dependencies.py が見つける。
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0",
@@ -20,17 +25,26 @@ dev = [
 ]
 llm = [
     "langgraph>=0.2",
+    "langchain>=1.0",
+    "langchain-core>=1.0",
     "langchain-openai>=0.2",
+    # 判定とつなぎの言葉は、LangChain を通さずに OpenAI の SDK を直接呼ぶ。
+    "openai>=1.0",
+    "pydantic>=2.0",
     "python-dotenv>=1.0",
 ]
 llm-google = [
     # 4.6 は、空の GOOGLE_API_KEY を飛ばして GEMINI_API_KEY を読む（4.2 は読まずに止まる）。
     # preflight の key/google の判定が、この読み方を前提にしている。
     "langchain-google-genai>=4.6",
+    # 判定とつなぎの言葉が、SDK を直接呼ぶ。
+    "google-genai>=3.0",
     "python-dotenv>=1.0",
 ]
 llm-anthropic = [
     "langchain-anthropic>=0.3",
+    # 判定とつなぎの言葉が、SDK を直接呼ぶ。
+    "anthropic>=2.0",
     "python-dotenv>=1.0",
 ]
 tts = [
@@ -44,6 +58,8 @@ stt = [
 ]
 obs = [
     "langsmith>=0.1",
+    # aibyss-workspace の scripts/observe.py が、この extra の環境を借りて C2 の記録も読む。
+    "httpx>=0.27",
     "python-dotenv>=1.0",
 ]
 mic = [
@@ -55,6 +71,8 @@ mic = [
 rag = [
     "openai>=1.0",
     "numpy>=1.26",
+    # C2 の検索 API を呼ぶ。
+    "httpx>=0.27",
     "python-dotenv>=1.0",
 ]
 wake = [
@@ -74,10 +92,13 @@ stt-sherpa = [
     "python-dotenv>=1.0",
 ]
 tools = [
-    "fastmcp>=2.0",
-    "langchain-mcp-adapters>=0.2",
     "langchain-tavily>=0.1",
     "python-dotenv>=1.0",
+]
+# ツールを MCP サーバーとして単独で起動して試すときだけ要る（python -m lab_lounge.mcp_servers.web_search など）。
+# 会話の中では graph.py がツールの関数を直接呼ぶので、使わない。
+mcp-debug = [
+    "fastmcp>=2.0",
 ]
 obsws = [
     "obsws-python>=1.7",

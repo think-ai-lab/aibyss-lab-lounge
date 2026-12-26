@@ -274,6 +274,7 @@ class TestMCPServer:
     """MCP サーバーインスタンスのテスト。"""
 
     def test_get_server_returns_fastmcp(self):
+        pytest.importorskip("fastmcp")  # mcp-debug の extra に入っている部品
         from lab_lounge.mcp_servers.web_search import get_server
         server = get_server()
         assert server is not None

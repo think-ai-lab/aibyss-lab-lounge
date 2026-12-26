@@ -18,8 +18,8 @@ Sprint Axis D Block 3: RAG を Agent ツールに統合
   # LangGraph Agent から使用（通常はこちら）
   graph.py の _load_mcp_tools() が自動的にツール登録する。
 
-  # スタンドアロン起動（デバッグ用）
-  uv run python -m lab_lounge.mcp_servers.retrieve_memory
+  # スタンドアロン起動（デバッグ用。MCP サーバーの部品は mcp-debug の extra に入っている）
+  uv run --extra rag --extra mcp-debug python -m lab_lounge.mcp_servers.retrieve_memory
 """
 
 import contextvars

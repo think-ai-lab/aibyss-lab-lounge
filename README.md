@@ -59,7 +59,7 @@ flowchart TD
 
 ### 前提
 
-- Python 3.11 以上
+- Python 3.12 以上、3.15 未満（ふだんのテストは 3.12。入っていなくても、下の uv が `.python-version` の版を用意する）
 - [uv](https://github.com/astral-sh/uv) がインストール済み
 - `aibyss-workspace` が兄弟ディレクトリに clone 済み（Event Envelope スキーマの自動探索に使用）
 - `aibyss-workspace` で Redis が起動済み（`docker compose up -d`、本番実行時）
@@ -87,20 +87,21 @@ uv sync --extra dev    # 開発用ツール（pytest 等）を含める
 | extra | 含まれるパッケージ | 機能 |
 |-------|-------------------|------|
 | `dev` | pytest, pytest-asyncio | テスト実行 |
-| `llm` | langgraph, langchain-openai | real LLM（OpenAI）+ LangGraph |
-| `llm-google` | langchain-google-genai | real LLM（Google Gemini） |
-| `llm-anthropic` | langchain-anthropic | real LLM（Anthropic Claude） |
+| `llm` | langgraph, langchain, langchain-core, langchain-openai, openai, pydantic | real LLM（OpenAI）+ LangGraph |
+| `llm-google` | langchain-google-genai, google-genai | real LLM（Google Gemini） |
+| `llm-anthropic` | langchain-anthropic, anthropic | real LLM（Anthropic Claude） |
 | `tts` | edge-tts, mutagen | real TTS（Edge TTS） |
 | `stt` | openai | real STT（OpenAI Whisper API） |
 | `stt-local` | faster-whisper | ローカル STT（faster-whisper, GPU 推奨） |
 | `stt-sherpa` | sherpa-onnx | ローカル STT（sherpa-onnx） |
 | `mic` | sounddevice, soundfile, numpy | マイク録音・スピーカー再生 |
-| `rag` | openai, numpy | RAG（埋め込み生成 + ローカル検索） |
+| `rag` | openai, numpy, httpx | RAG（埋め込み生成 + ローカル検索 + C2 の検索） |
 | `wake` | pvporcupine | Porcupine ウェイクワード検知 |
 | `vad-webrtc` | webrtcvad-wheels | WebRTC VAD（発話検知） |
-| `tools` | fastmcp, langchain-mcp-adapters, langchain-tavily | MCP ツール（Agent モード / Web 検索） |
+| `tools` | langchain-tavily | Agent モードのツール（Web 検索） |
+| `mcp-debug` | fastmcp | ツールを MCP サーバーとして単独で起動して試す（会話では使わない） |
 | `obsws` | obsws-python | OBS WebSocket（立ち絵 pose/emotion 切替） |
-| `obs` | langsmith | LangSmith トレーシング |
+| `obs` | langsmith, httpx | LangSmith トレーシング。`aibyss-workspace` の振り返りの道具（`observe`）もこの環境を借りる |
 
 ```powershell
 # 配信フル構成（マルチキャラ + 挙手 + OBS + ツール）の一例
@@ -737,6 +738,8 @@ OBS (`test_obs`)・フィラー (`test_filler`)・配信文脈 (`test_stream_con
 **GitHub で流れるテスト**: `develop` と `ci/` で始まる枝への push、pull request で、`.github/workflows/ci.yml` が Windows で `uv lock --check` と pytest を流す（`aibyss-workspace` は既定の枝を隣に置く）。`main` への push では流れない。API キーは使わない。
 
 **依存を足すときは 7 日待つ**: `pyproject.toml` の `[tool.uv]` の `exclude-newer` で、公開から 7 日たっていない版は lock に入れない（乗っ取られた版は、多くが数日のうちに取り下げられるため）。急ぎで要るときは、同じ欄に `exclude-newer-package = { <名前> = false }` を理由のコメントつきで足し、7 日たったら外す。
+
+**直接 import する部品は、使う extra に必ず書く**: ほかの部品が連れてくるものも省かない。書き忘れると、extra を選んで入れた環境で、動かしている途中に初めて止まる（`test_declared_dependencies` が、import の行と `pyproject.toml` を突き合わせて見つける）。
 
 ---
 

@@ -12,8 +12,8 @@ graph.py — LangGraph state graph（Agent 対応）
   MCP サーバー（mcp_servers/web_search.py 等）のツールを LLM が自律的に呼び出す。
 
 【前提パッケージ】
-  基本:       uv sync --extra llm    → langgraph, langchain-openai
-  ツール:     uv sync --extra tools  → fastmcp, langchain-mcp-adapters, langchain-tavily
+  基本:       uv sync --extra llm    → langgraph, langchain, langchain-openai, openai
+  ツール:     uv sync --extra tools  → langchain-tavily
   Google:     uv sync --extra llm-google
   Anthropic:  uv sync --extra llm-anthropic
 """

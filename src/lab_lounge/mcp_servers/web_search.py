@@ -9,8 +9,8 @@ Tavily Search API を使ったインターネット検索ツールを MCP サー
   uv sync --extra tools でインストール。
 
 【使い方】
-  # スタンドアロン起動（デバッグ用）
-  uv run python -m lab_lounge.mcp_servers.web_search
+  # スタンドアロン起動（デバッグ用。MCP サーバーの部品は mcp-debug の extra に入っている）
+  uv run --extra tools --extra mcp-debug python -m lab_lounge.mcp_servers.web_search
 
   # LangGraph Agent から使用（通常はこちら）
   graph.py の _build_agent_graph() が自動的に接続する。
