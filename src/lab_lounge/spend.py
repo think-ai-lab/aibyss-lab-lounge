@@ -152,7 +152,8 @@ class Rate:
         input:          キャッシュに当たらない入力
         output:         出力（reasoning / thinking も出力として数える）
         cache_read:     キャッシュから読んだ入力
-        cache_write_5m: キャッシュへ書いた入力（5 分）。None なら書き込みの課金がない（入力の単価で数える）
+        cache_write_5m: キャッシュへ書いた入力（Anthropic の 5 分、OpenAI の 30 分）。None なら書き込みの課金がない
+                        （入力の単価で数える）
         cache_write_1h: キャッシュへ書いた入力（1 時間）。None なら cache_write_5m と同じに数える
     """
 
@@ -198,6 +199,10 @@ class Price:
 _ANTHROPIC_SOURCE = "https://platform.claude.com/docs/en/about-claude/pricing"
 _OPENAI_SOURCE = "https://developers.openai.com/api/docs/pricing"
 _GOOGLE_SOURCE = "https://ai.google.dev/gemini-api/docs/pricing"
+_GEMINI_CACHE_WRITE_NOTE = (
+    "2027-01-12 から、キャッシュへ書いた分に入力の 1.25 倍がかかる（https://aistudio.google.com/docs/caching）。"
+    "ここではまだ数えていないので、その日からは少なめに出る"
+)
 
 # 公式の価格表で確かめた単価（標準の層、グローバルの経路）。確かめられない値は入れない。
 # 表にないモデルは流さない（UnpricedModel）。一時的な上書きは --price で渡し、支出の記録に残す。
@@ -227,6 +232,23 @@ PRICES: dict[str, Price] = {
         "openai", Rate(5.00, 30.00, 0.50), _OPENAI_SOURCE, "2026-11-16",
         long_rate=Rate(10.00, 45.00, 1.00), long_over_tokens=272_000,
     ),
+    # GPT-6 の世代は、覚えさせた分（30 分）に入力の 1.25 倍がかかる。覚えさせる印は送らなくても、自動で書かれる。
+    "gpt-6.3-astra": Price(
+        "openai", Rate(8.00, 40.00, 0.40, 10.00), _OPENAI_SOURCE, "2026-12-27",
+        long_rate=Rate(16.00, 60.00, 0.80, 20.00), long_over_tokens=272_000,
+    ),
+    "gpt-6.2-sol": Price(
+        "openai", Rate(2.00, 10.00, 0.10, 2.50), _OPENAI_SOURCE, "2026-12-27",
+        long_rate=Rate(4.00, 15.00, 0.20, 5.00), long_over_tokens=272_000,
+    ),
+    "gpt-6.1-terra": Price(
+        "openai", Rate(1.00, 5.00, 0.05, 1.25), _OPENAI_SOURCE, "2026-12-27",
+        long_rate=Rate(2.00, 7.50, 0.10, 2.50), long_over_tokens=272_000,
+    ),
+    "gpt-6-luna": Price(
+        "openai", Rate(0.10, 0.50, 0.01, 0.125), _OPENAI_SOURCE, "2026-12-27",
+        long_rate=Rate(0.20, 0.75, 0.02, 0.25), long_over_tokens=272_000,
+    ),
     "gpt-5.4-mini": Price("openai", Rate(0.75, 4.50, 0.075), _OPENAI_SOURCE, "2026-11-16"),
     "gpt-5.4-nano": Price(
         "openai", Rate(0.20, 1.25, 0.02), _OPENAI_SOURCE, "2026-11-16",
@@ -243,6 +265,16 @@ PRICES: dict[str, Price] = {
         note="テキストの単価。音声の入力は別（L2 は送らない）。後継の案内は gemini-3.5-flash-lite"
              "（https://aistudio.google.com/docs/deprecations）",
         retires_on="2027-05-07",
+    ),
+    "gemini-4-neon": Price(
+        "google", Rate(3.00, 15.00, 0.15), _GOOGLE_SOURCE, "2026-12-27", note=_GEMINI_CACHE_WRITE_NOTE,
+    ),
+    "gemini-helium": Price(
+        "google", Rate(1.50, 7.50, 0.075), _GOOGLE_SOURCE, "2026-12-27", note=_GEMINI_CACHE_WRITE_NOTE,
+    ),
+    "gemini-3.5-flash-lite": Price(
+        "google", Rate(0.30, 2.50, 0.03), _GOOGLE_SOURCE, "2026-12-27",
+        note="キャッシュの保管料（時間あたり）は含まない。明示のキャッシュは使っていない",
     ),
 }
 
@@ -297,7 +329,7 @@ class Usage:
         output:         出力（reasoning を含む）
         reasoning:      出力のうちの reasoning / thinking（記録だけ。金額は output で数える）
         cache_read:     キャッシュから読んだ入力
-        cache_write_5m: キャッシュへ書いた入力（5 分）
+        cache_write_5m: キャッシュへ書いた入力（Anthropic の 5 分、OpenAI の 30 分）
         cache_write_1h: キャッシュへ書いた入力（1 時間）
     """
 
@@ -330,7 +362,8 @@ def normalize_usage(provider: str, raw: dict[str, Any]) -> Usage | None:
 
     3 社で「入力」の意味が違うので、ここでそろえる:
         - Anthropic: input_tokens はキャッシュの読み書きを含まない
-        - OpenAI:    prompt_tokens / input_tokens はキャッシュの読みを含む（cached_tokens を引く）。
+        - OpenAI:    prompt_tokens / input_tokens はキャッシュの読み書きを含む（cached_tokens と、GPT-6 の世代から
+                     付いた cache_write_tokens を引く。公式の見本の計算と同じ）。
                      completion_tokens / output_tokens は reasoning を含む
         - Gemini:    promptTokenCount はキャッシュの読みを含む。candidatesTokenCount は thoughts を含まないので足す。
                      道具の結果の入力（toolUsePromptTokenCount）は入力に足す
@@ -347,16 +380,18 @@ def normalize_usage(provider: str, raw: dict[str, Any]) -> Usage | None:
     if provider == "openai":
         if "prompt_tokens" in raw or "completion_tokens" in raw:  # Chat Completions
             prompt, out = _int(raw.get("prompt_tokens")), _int(raw.get("completion_tokens"))
-            cached = _int(_sub(raw, "prompt_tokens_details").get("cached_tokens"))
+            details = _sub(raw, "prompt_tokens_details")
             reasoning = _int(_sub(raw, "completion_tokens_details").get("reasoning_tokens"))
         elif "input_tokens" in raw or "output_tokens" in raw:  # Responses
             prompt, out = _int(raw.get("input_tokens")), _int(raw.get("output_tokens"))
-            cached = _int(_sub(raw, "input_tokens_details").get("cached_tokens"))
+            details = _sub(raw, "input_tokens_details")
             reasoning = _int(_sub(raw, "output_tokens_details").get("reasoning_tokens"))
         else:
             return None
-        cached = min(cached, prompt)
-        return Usage(input=prompt - cached, output=out, reasoning=reasoning, cache_read=cached)
+        cached = min(_int(details.get("cached_tokens")), prompt)
+        written = min(_int(details.get("cache_write_tokens")), prompt - cached)
+        return Usage(input=prompt - cached - written, output=out, reasoning=reasoning,
+                     cache_read=cached, cache_write_5m=written)
     if provider == "google":
         if "promptTokenCount" not in raw and "candidatesTokenCount" not in raw:
             return None
