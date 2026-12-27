@@ -140,7 +140,7 @@ cp .env.example .env   # 既定値のまま動作する。秘匿値（API キー
 | `L2_BUS_FAIL_OPEN` | `true` | `utterance.final` / `llm.final` / `tts.done` の publish が Redis の障害で失敗しても、ERROR ログを残して声を続ける。諦めた event は再送しないので、C2 の正史と V2 の HUD に穴が開く。`false` でそのターンを止める |
 | `AIBYSS_SCHEMA_PATH` | *(自動探索)* | スキーマ絶対パス（省略で兄弟 workspace を探索） |
 | `L2_USE_REAL_LLM` | `false` | `true` で real LLM を呼ぶ（ダミー応答を無効化） |
-| `L2_LLM_PROVIDER` / `L2_LLM_MODEL` | `openai` / `gpt-5.4` | 既定プロバイダ・モデル（**フォールバック**。キャラ別の指定が `characters.py` にあればそちらが優先） |
+| `L2_LLM_PROVIDER` / `L2_LLM_MODEL` | `openai` / `gpt-5.4-mini` | 既定プロバイダ・モデル（**フォールバック**。キャラ別の指定が `characters.py` にあればそちらが優先） |
 | `OPENAI_API_KEY` / `GOOGLE_API_KEY` / `ANTHROPIC_API_KEY` | *(real mode 時)* | 各 LLM プロバイダの API キー |
 | `L2_USE_REAL_TTS` | `false` | `true` で real TTS を呼ぶ |
 | `L2_TTS_PROVIDER` | `voicevox` | 既定 TTS プロバイダ（`edge_tts` / `voicevox` / `voicepeak` / `irodori_vd`）。キャラ単位は `characters.py` で定義 |
@@ -341,6 +341,8 @@ uv run --frozen --all-extras --no-sync python -m lab_lounge.run_loop --wake-back
 
 L2 は配信を止めないために LLM の失敗を握りつぶして別の経路へ落とすので、SDK やモデルが壊れても声は出続け、挙手や協働だけが無音で消える。`preflight` は本番と同じ関数をフォールバックの内側で直接呼び、`None` や例外をそのまま FAIL にする。
 
+使うモデルの終了日が 90 日以内に迫っていれば `model/retiring/<モデル名>`、価格表（`spend.py`）にないモデル名（打ち間違いなど）は `model/unknown/<モデル名>` を WARN で知らせる。知らせるだけで、終了コードは変えない。
+
 ```powershell
 # 課金なし。実効モデル、キーの有無、uv.lock との版の一致、SDK の import、配信文脈の鮮度、OBS などを確かめる。
 # 本物の TTS なら、手元のエンジンで 1 人 1 回ずつ声も作る（数秒から十数秒の見込み。音は鳴らさない）
@@ -444,6 +446,8 @@ PASS 36 / FAIL 1 / WARN 2 / SKIP 1 / 本応答の tokens in=52310 out=840
 - `pipeline` が FAIL で「音声の長さが 0 です」: TTS エンジンが空の音声を返している。本番の合成は例外にならないので、声が出ないまま 1 ターンが終わる
 - `tavily`、`embeddings`、`memory`、`pipeline` の `TimeoutError: <秒>s を超過`: 相手が応答を止めている。timeout のない経路なので、点検の壁時計で打ち切る（Tavily は本番の `web_search` と同じ 8 秒、埋め込みは 30 秒、1 ターンは 420 秒）
 - `model/collab-override` が WARN: `L2_ASK_CHARACTER_MODEL_OVERRIDE` があると、キャラの設定によらず協働先は全員 `L2_LLM_PROVIDER` のこのモデルを使う。意図した設定でなければ消す
+- `model/retiring/<モデル名>` が WARN: 提供元が発表した終了日まで 90 日以内か、もう過ぎている。終わったモデルは呼べず、つなぎや挙手は無音で消える。行の「使う所」のモデルを替える（本応答とつなぎは `characters.py`。空のキャラは `L2_LLM_MODEL` と `L2_LLM_FILLER_MODEL`。router と意図判定は `L2_LLM_ROUTER_MODEL` と `L2_INTENT_GATE_MODEL`）。提供元が案内している後継は、`spend.py` の価格表の `note` にある
+- `model/unknown/<モデル名>` が WARN: 価格表（`spend.py` の `PRICES`）にない名前。打ち間違いなら直し、新しいモデルなら表に足す
 - `uv run` の `--no-sync` を外すと、実行前の同期で壊れた環境が黙って直り、版の検査が意味を失う
 - `import/anthropic` が FAIL で版は一致している: Windows のパス長の上限。anthropic は名前の長いファイルを含むので、`LongPathsEnabled` が無効なら venv のパスは約 110 文字以内に収める（今の lock の anthropic 2.23.0 で確かめた上限は 117 文字。版が上がると短くなることがある）
 - 終了コード 3 で `C2`: C2 の `/health` が 200 を返していない。起動していないか、Redis を読めていないか（consumer が止まると listen したまま 503 を返す）、DB に書けていない（`reason=append_failing`）。C2 の README の `/health` の節で理由を読める

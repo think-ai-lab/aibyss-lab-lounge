@@ -21,6 +21,7 @@ import threading
 import time
 import tomllib
 import warnings
+from datetime import date, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -28,7 +29,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from dotenv import dotenv_values
 
-from lab_lounge import preflight
+from lab_lounge import preflight, spend
 from lab_lounge.characters import get_all_characters, get_character
 
 # 秘匿値のセンチネル。どの出力にも現れてはいけない。
@@ -4440,6 +4441,131 @@ class TestImportsAndModelsScope:
         assert all(word in detail for word in ("openai", "gpt-main", "claude-filler"))
 
 
+def _model_rows(report: preflight.Report) -> list[preflight.Check]:
+    """終了日と未登録の名前の知らせの行だけを取り出す。"""
+    return [c for c in report.checks if c.name.startswith(("model/unknown/", "model/retiring/"))]
+
+
+class TestModelLifetimeRows:
+    """モデルの終了と名前の打ち間違いは、呼ぶまで気づけず、つなぎは失敗しても無音になるだけ。前もって知らせる。
+
+    日付は today で固定し、テストを流す日に左右されないようにする。
+    """
+
+    # 終了日が 2027-04-01 のモデル
+    _RETIRING = "gpt-5.4-nano"
+
+    def _rows(self, today: date, *, filler: str = _RETIRING, main: str = "gpt-5.5") -> list[preflight.Check]:
+        """キャラ 1 人（slug は x）を点検して、知らせの行を返す。"""
+        character = SimpleNamespace(slug="x", filler_model=filler)
+        report = preflight.Report()
+        with patch("lab_lounge.pipeline._get_llm_mode", return_value=(True, "openai", main)):
+            preflight._check_models(report, [character], today=today)
+        return _model_rows(report)
+
+    @pytest.fixture(autouse=True)
+    def _only_character_routes(self, isolated):
+        """router と意図判定を切り、キャラの経路だけを見る。"""
+        os.environ.update(_RAW_LLM_OFF, L2_FILLER_ENABLED="true")
+
+    def test_silent_at_91_days(self):
+        """早すぎる知らせは、ふだんの起動で読み飛ばす癖をつける。"""
+        assert self._rows(date(2027, 4, 1) - timedelta(days=91)) == []
+
+    @pytest.mark.parametrize("today,words", [
+        (date(2027, 4, 1) - timedelta(days=90), "2027-04-01 に終わります（あと 90 日）"),
+        (date(2027, 3, 31), "2027-04-01 に終わります（あと 1 日）"),
+        (date(2027, 4, 1), "今日で終わります"),
+        (date(2027, 4, 2), "2027-04-01 に終わっています"),
+    ], ids=["90-days", "1-day", "the-day", "past"])
+    def test_warns_with_date_and_place(self, today, words):
+        """いつ終わり、どこで使っているかが 1 行で分かる。"""
+        [row] = self._rows(today)
+        assert (row.name, row.status) == (f"model/retiring/{self._RETIRING}", "WARN")
+        assert words in row.detail
+        assert "使う所: x のつなぎ" in row.detail
+
+    def test_unknown_name_is_warned(self):
+        """打ち間違いは、何を見直すかが分かる形で知らせる。"""
+        [row] = self._rows(date(2026, 1, 1), filler="gpt-5.4-nanoo")
+        assert (row.name, row.status) == ("model/unknown/gpt-5.4-nanoo", "WARN")
+        assert "打ち間違い" in row.detail
+        assert "使う所: x のつなぎ" in row.detail
+
+    def test_same_model_in_two_places_is_one_row(self):
+        """同じ知らせが何行も並ぶと、直すモデルがいくつあるのか読みにくい。"""
+        [row] = self._rows(date(2027, 4, 1), main=self._RETIRING)
+        assert "使う所: x の本応答, x のつなぎ" in row.detail
+
+    def test_router_and_intent_share_a_row(self):
+        os.environ.update(L2_USE_LLM_ROUTER="true", L2_USE_INTENT_GATE="true",
+                          L2_LLM_ROUTER_MODEL="no-such-model", L2_INTENT_GATE_MODEL="no-such-model")
+        report = preflight.Report()
+        preflight._check_models(report, [], today=date(2026, 1, 1))
+        [row] = _model_rows(report)
+        assert "使う所: router, intent" in row.detail
+
+    @pytest.mark.parametrize("env,listed", [({"L2_ENABLE_TOOLS": "true"}, True), ({}, False)], ids=["tools-on", "tools-off"])
+    def test_collab_override_is_checked_only_when_read(self, env, listed):
+        """ツールが無効なら本番は上書きを読まないので、知らせない。"""
+        os.environ.update(env, L2_ASK_CHARACTER_MODEL_OVERRIDE="no-such-model")
+        report = preflight.Report()
+        preflight._check_models(report, [], today=date(2026, 1, 1))
+        assert [r.detail.endswith("使う所: 協働先の上書き") for r in _model_rows(report)] == ([True] if listed else [])
+
+    def test_disabled_routes_are_not_warned(self):
+        """呼ばれないモデルの知らせは、直す必要のないものを直させる。"""
+        os.environ.update(L2_FILLER_ENABLED="false", L2_LLM_ROUTER_MODEL="no-such-router",
+                          L2_INTENT_GATE_MODEL="no-such-intent")
+        assert self._rows(date(2028, 1, 1), filler="no-such-filler") == []
+
+    def test_notices_do_not_stop_the_start(self):
+        """知らせるだけで、起動は止めない。"""
+        report = preflight.Report()
+        character = SimpleNamespace(slug="x", filler_model=self._RETIRING)
+        with patch("lab_lounge.pipeline._get_llm_mode", return_value=(True, "openai", "no-such-model")):
+            preflight._check_models(report, [character], today=date(2028, 1, 1))
+        assert len(_model_rows(report)) == 2
+        assert report.exit_code() == preflight.EXIT_OK
+
+    def test_today_is_the_default_day(self):
+        """起動の点検は日付を渡さない。渡さなければ、今日から数える。"""
+        class FixedDate(date):
+            @classmethod
+            def today(cls):
+                return cls(2027, 4, 1)
+
+        with patch.object(preflight, "date", FixedDate):
+            [row] = self._rows(None)
+        assert "今日で終わります" in row.detail
+
+    def test_registered_characters_are_all_priced(self):
+        """ふだんの起動で黄色が出続けると読まれなくなる。モデルを替えたら価格表にも足す。"""
+        os.environ.update(L2_FILLER_ENABLED="true")
+        report = preflight.Report()
+        preflight._check_models(report, get_all_characters(), today=date(2026, 1, 1))
+        assert _model_rows(report) == []
+
+    def test_router_and_intent_defaults_are_priced(self, isolated):
+        """router と意図判定の既定のモデルも、価格表から引ける。
+
+        WHY 別のプロセス: 既定のモデル名は router の import 時に決まる。このプロセスでは、環境変数を
+        差し替えた先のテストが最初に import すると、その値が残る。
+        """
+        code = "from lab_lounge import router; print(router._LLM_ROUTER_MODEL); print(router._INTENT_GATE_MODEL)"
+        done = subprocess.run([sys.executable, "-c", code], cwd=isolated, capture_output=True, text=True, timeout=60)
+        assert done.returncode == 0, done.stderr
+        models = done.stdout.split()
+        assert len(models) == 2
+        for model in models:
+            spend.lookup_price(model, spend.PRICES)
+
+    def test_env_example_model_is_priced(self):
+        """.env.example を写しただけで、価格表にない名前にならない。"""
+        model = dotenv_values(_REPO_ROOT / ".env.example")["L2_LLM_MODEL"]
+        spend.lookup_price(model, spend.PRICES)
+
+
 class TestKeyRows:
     """キーの行は set / unset で読ませる（README の約束）。行と判定が食い違うと、直す先を誤る。"""
 
@@ -8801,6 +8927,8 @@ class TestFirstRun:
         assert self._rows(out, "[FAIL") == []
         # テンプレートの値だけで出てよい WARN を固定する。増えると、毎回の警告に慣れて本物を見逃す。
         allowed = ("[WARN ] key/", "[WARN ] obs:", "[WARN ] deps/uv.lock:", "[WARN ] persona/", "[WARN ] flag/L2_ENABLE_RAG:")
+        # 終了の知らせは日付が進むと出る。出ること自体が狙いなので、流す日でこのテストを落とさない。
+        allowed += ("[WARN ] model/retiring/",)
         assert [line for line in self._rows(out, "[WARN") if not line.startswith(allowed)] == []
 
     def test_prod_copy_of_the_templates_stops_only_for_the_dummy_modes(self, isolated, capsys):

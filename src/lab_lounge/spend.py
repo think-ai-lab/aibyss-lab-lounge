@@ -175,6 +175,8 @@ class Price:
         long_rate:       長い入力の価格帯。無ければ None
         long_over_tokens: 入力（キャッシュを含む）がこれを超えると long_rate
         note:            条件の補足（音声の入力は別の単価、など）
+        retires_on:      提供元が発表した終了日（YYYY-MM-DD）。発表がなければ空。
+                         「この日より前には終わらない」という日は終了日ではないので、note に書く
     """
 
     provider: str
@@ -184,6 +186,7 @@ class Price:
     long_rate: Rate | None = None
     long_over_tokens: int | None = None
     note: str = ""
+    retires_on: str = ""
 
     def rate_for(self, prompt_tokens: int) -> Rate:
         """入力の tokens（キャッシュを含む）に応じた価格帯を返す。"""
@@ -205,7 +208,8 @@ PRICES: dict[str, Price] = {
     ),
     "claude-sonnet-4-6": Price(
         "anthropic", Rate(3.00, 15.00, 0.30, 3.75, 6.00), _ANTHROPIC_SOURCE, "2026-11-16",
-        note="1M の文脈まで同じ単価",
+        note="1M の文脈まで同じ単価。早くても 2027-02-17 まではある"
+             "（https://platform.claude.com/docs/en/about-claude/model-deprecations）",
     ),
     "claude-sonnet-5-5": Price(
         "anthropic", Rate(2.00, 10.00, 0.10, 2.50, 4.00), _ANTHROPIC_SOURCE, "2026-12-24",
@@ -224,7 +228,11 @@ PRICES: dict[str, Price] = {
         long_rate=Rate(10.00, 45.00, 1.00), long_over_tokens=272_000,
     ),
     "gpt-5.4-mini": Price("openai", Rate(0.75, 4.50, 0.075), _OPENAI_SOURCE, "2026-11-16"),
-    "gpt-5.4-nano": Price("openai", Rate(0.20, 1.25, 0.02), _OPENAI_SOURCE, "2026-11-16"),
+    "gpt-5.4-nano": Price(
+        "openai", Rate(0.20, 1.25, 0.02), _OPENAI_SOURCE, "2026-11-16",
+        note="後継の案内は gpt-6-luna（https://developers.openai.com/api/docs/deprecations）",
+        retires_on="2027-04-01",
+    ),
     "gemini-3.1-pro-preview": Price(
         "google", Rate(2.00, 12.00, 0.20), _GOOGLE_SOURCE, "2026-11-16",
         long_rate=Rate(4.00, 18.00, 0.40), long_over_tokens=200_000,
@@ -232,7 +240,9 @@ PRICES: dict[str, Price] = {
     ),
     "gemini-3.1-flash-lite": Price(
         "google", Rate(0.25, 1.50, 0.025), _GOOGLE_SOURCE, "2026-11-16",
-        note="テキストの単価。音声の入力は別（L2 は送らない）",
+        note="テキストの単価。音声の入力は別（L2 は送らない）。後継の案内は gemini-3.5-flash-lite"
+             "（https://aistudio.google.com/docs/deprecations）",
+        retires_on="2027-05-07",
     ),
 }
 

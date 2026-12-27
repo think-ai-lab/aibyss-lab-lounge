@@ -9,6 +9,7 @@ tests/contract/test_contract_spend.py にある。
 from __future__ import annotations
 
 import ast
+import datetime
 import gzip
 import json
 import subprocess
@@ -182,6 +183,21 @@ class TestPrices:
 
 
 # ─── 包み（同期、読み終えた応答） ────────────────────────────────
+
+
+class TestRetirementDates:
+    """点検が終了日を前もって知らせるので、表の日付は読める形でなければならない。"""
+
+    def test_every_date_is_blank_or_iso(self):
+        """retires_on は空か YYYY-MM-DD。読めない値があると、点検の model の行が例外で失われる。"""
+        for model, price in spend.PRICES.items():
+            if price.retires_on:
+                assert datetime.date.fromisoformat(price.retires_on).isoformat() == price.retires_on, model
+
+    def test_announced_dates_are_registered(self):
+        """提供元が発表した終了日。書き換わると知らせの時期がずれる。"""
+        dates = {model: price.retires_on for model, price in spend.PRICES.items() if price.retires_on}
+        assert dates == {"gpt-5.4-nano": "2027-04-01", "gemini-3.1-flash-lite": "2027-05-07"}
 
 
 class TestMeter:

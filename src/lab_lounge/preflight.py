@@ -69,7 +69,7 @@ import urllib.request
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from importlib import metadata
 from pathlib import Path
 from typing import Any
@@ -282,6 +282,8 @@ _DEFAULT_PORTS = {"http": 80, "https": 443, "redis": 6379, "ws": 80, "wss": 443}
 
 # 配信文脈が古いと、過去の配信の話を「今日の話」として全キャラの prompt に入れてしまう。
 _STREAM_CONTEXT_STALE_DAYS = 14
+# WHY 90 日: モデルの終了を知ってから、後継を聴き比べて選ぶのに要る余裕。
+_MODEL_RETIRE_WARN_DAYS = 90
 
 # 出力が途中で切れたことを示す finish_reason（graph.py の _TRUNCATED_FINISH と同じ集合）。
 # 本番の _run_agent は、切れた応答を失敗にしてフォールバックへ流す。点検は _run_agent を通さない経路
@@ -993,20 +995,34 @@ def _intent_route_enabled() -> bool:
     return is_intent_gate_enabled() or _handraise_enabled()
 
 
-def _check_models(report: Report, characters: list[Any]) -> set[str]:
-    """経路ごとの実効モデルを表示し、使うプロバイダの集合を返す。"""
+def _check_models(report: Report, characters: list[Any], *, today: date | None = None) -> set[str]:
+    """経路ごとの実効モデルを表示し、使うプロバイダの集合を返す。
+
+    終了日が近いモデルと、価格表にないモデル名は WARN で知らせる。
+
+    Args:
+        report:     結果の記録先
+        characters: 点検するキャラ
+        today:      終了日までの日数を数える基準の日。None なら今日（テストで日付を固定するための口）
+
+    Returns:
+        使うプロバイダの名前の集合
+    """
     from .filler import _detect_provider, is_filler_enabled
     from .pipeline import _get_llm_mode
     from .router import _INTENT_GATE_MODEL, _LLM_ROUTER_MODEL, _is_llm_router_enabled
 
     providers: set[str] = set()
+    uses: dict[str, list[str]] = {}  # 実際に使われるモデル名 → 使う所
     for character in characters:
         _, provider, model = _get_llm_mode(character)
         filler = effective_filler_model(character)
         providers.add(provider)
+        uses.setdefault(model, []).append(f"{character.slug} の本応答")
         # 無効なら呼ばれないので、使わない経路のキーがないだけで --paid を止めない。
         if is_filler_enabled():
             providers.add(_detect_provider(filler))
+            uses.setdefault(filler, []).append(f"{character.slug} のつなぎ")
         report.add(f"model/{character.slug}", "INFO", f"main={provider}:{model} filler={filler}")
 
     # ask_character.py はこれがあるとキャラの設定を無視し、全員の協働先を L2_LLM_PROVIDER のこのモデルにする。
@@ -1015,6 +1031,7 @@ def _check_models(report: Report, characters: list[Any]) -> set[str]:
     if override and _is_truthy(os.environ.get("L2_ENABLE_TOOLS")):
         override_provider = os.environ.get("L2_LLM_PROVIDER", "openai")
         providers.add(override_provider)
+        uses.setdefault(override, []).append("協働先の上書き")
         report.add("model/collab-override", "WARN", f"協働先は全員 {override_provider}:{override} を使います")
 
     router_model = os.environ.get("L2_LLM_ROUTER_MODEL", _LLM_ROUTER_MODEL)
@@ -1023,12 +1040,52 @@ def _check_models(report: Report, characters: list[Any]) -> set[str]:
     report.add("model/intent", "INFO", f"{intent_model} enabled={_intent_route_enabled()}")
     if _is_llm_router_enabled():
         providers.add(_detect_provider(router_model))
+        uses.setdefault(router_model, []).append("router")
     if _intent_route_enabled():
         providers.add(_detect_provider(intent_model))
+        uses.setdefault(intent_model, []).append("intent")
     # 埋め込みは OpenAI 固定（retriever._embed）なので、--characters で OpenAI のキャラを外しても要る。
     if _memory_tool_enabled():
         providers.add("openai")
+    _warn_model_lifetimes(report, uses, today or date.today())
     return providers
+
+
+def _warn_model_lifetimes(report: Report, uses: dict[str, list[str]], today: date) -> None:
+    """終了日が近いモデルと、価格表にないモデル名を、モデルごとに 1 行の WARN で知らせる。
+
+    WHY: つなぎなどは呼び出しに失敗しても声が出続けるので、モデルが終わると配信の当日に無音で消える。
+         前もって知らせるだけで、起動は止めない（終了コードは変えない）。
+
+    Args:
+        report: 結果の記録先
+        uses:   実際に使われるモデル名 → 使う所の一覧
+        today:  終了日までの日数を数える基準の日
+    """
+    from .spend import PRICES, UnpricedModel, lookup_price
+
+    for model, places in uses.items():
+        where = f"使う所: {', '.join(places)}"
+        try:
+            price = lookup_price(model, PRICES)
+        except UnpricedModel:
+            report.add(
+                f"model/unknown/{model}", "WARN",
+                f"価格表にない名前です。打ち間違いか、表（spend.py の PRICES）に足していない新しいモデルです。{where}",
+            )
+            continue
+        if not price.retires_on:
+            continue
+        days = (date.fromisoformat(price.retires_on) - today).days
+        if days > _MODEL_RETIRE_WARN_DAYS:
+            continue
+        if days > 0:
+            when = f"{price.retires_on} に終わります（あと {days} 日）"
+        elif days == 0:
+            when = f"今日で終わります（{price.retires_on}）"
+        else:
+            when = f"{price.retires_on} に終わっています"
+        report.add(f"model/retiring/{model}", "WARN", f"{when}。{where}")
 
 
 def _check_keys(report: Report, providers: set[str], file_names: set[str]) -> None:
