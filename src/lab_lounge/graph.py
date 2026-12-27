@@ -444,9 +444,10 @@ def _build_agent_graph(
     応答の型の渡し方は、create_agent に選ばせず、ここで決める (選ばせると、langchain の版が持つモデルの表しだいで、
     送る中身が黙って変わる)。
 
-    - ProviderStrategy (API の構造化出力): Gemini 3 以降と、道具の強制 (tool_choice の any) を受け付けないモデル
-      (llm.get_model_settings の表)。後者で、型に合わないまま終わった応答 (stop_reason=schema_enforcement_failed) は、
-      道具を動かす前に例外にして、フォールバックへ流す
+    - ProviderStrategy (API の構造化出力): Gemini 3 以降と、道具の強制 (tool_choice の any / required) を受け付けないか、
+      強制すると答えを終えられないモデル (llm.get_model_settings の表)。表のモデルでは、使えない応答を、道具を動かす前に
+      例外にする。型に合わないまま終わった応答 (Anthropic の stop_reason=schema_enforcement_failed) はフォールバックへ
+      流し、断られた応答は同じモデルへ送り直さない
     - ToolStrategy (型を道具として渡し、必ずどれかを呼ばせる): ほかのモデル。Gemini 3 より前もこちら
       (道具と API の構造化出力を、1 つの要求で一緒に使えない)
 
@@ -506,7 +507,7 @@ def _build_agent_graph(
         "middleware": middleware,
     }
     if response_schema is not None:
-        from langchain.agents.structured_output import ProviderStrategy, ToolStrategy
+        from langchain.agents.structured_output import ProviderStrategy, StructuredOutputError, ToolStrategy
 
         native = get_model_settings(model).native_structured_output
         old_gemini = model.removeprefix("models/").startswith(("gemini-1.", "gemini-2."))
@@ -516,23 +517,30 @@ def _build_agent_graph(
             from langchain.agents.middleware import wrap_model_call
 
             @wrap_model_call
-            def discard_schema_failure(request, handler):
-                """型に合わないまま終わった応答を、道具を動かす前に例外にする。
+            def discard_unusable_reply(request, handler):
+                """断られた応答と、型に合わないまま終わった応答を、道具を動かす前に例外にする。
 
-                WHY: この応答には、道具の呼び出しが残っていることがある。create_agent は呼び出しがあれば
+                WHY 型に合わない応答: 道具の呼び出しが残っていることがある。create_agent は呼び出しがあれば
                      そのまま道具を動かすが、公式の説明は「応答を捨てる。中の呼び出しも動かさない」。
                      例外は _run_agent が受け、単一ノードのフォールバックが送り直しになる。
+                WHY 断られた応答: 本文が型の JSON でないので、型の読み取り (handler の中) が先に例外になる。そのままでは
+                     拒否だと分からず、フォールバックが同じモデルへもう一度送ってしまう。
                 WHY ここで見る: コールバック (BubbleToolCallbackHandler) の例外は LangChain が握るので、止められない。
                 """
-                response = handler(request)
+                try:
+                    response = handler(request)
+                except StructuredOutputError as exc:
+                    _raise_if_refused(exc.ai_message)
+                    raise
                 for message in response.result:
+                    _raise_if_refused(message)
                     if _message_finish(message) == "schema_enforcement_failed":
                         raise _AgentNoReply(
                             "応答が型に合わないまま終わりました (finish_reason=schema_enforcement_failed)"
                         )
                 return response
 
-            middleware.append(discard_schema_failure)
+            middleware.append(discard_unusable_reply)
 
     agent = create_agent(**kwargs)
     # ログ強化 L-2: キャラ識別子を先頭に出して、ターン毎にどのキャラの Agent か判別容易に
@@ -1260,6 +1268,13 @@ def _message_refused(msg: Any) -> bool:
     return isinstance(extra, dict) and isinstance(extra.get("refusal"), str) and bool(extra.get("refusal"))
 
 
+def _raise_if_refused(msg: Any) -> None:
+    """AI メッセージが拒否なら、_AgentRefused を投げる。"""
+    if _message_refused(msg):
+        finish = _message_finish(msg)
+        raise _AgentRefused(f"モデルが応答を拒みました (finish_reason={finish or '-'})", finish)
+
+
 def _spoken_text(text: str) -> str:
     """LLM の応答の文字列から、TTS が読み上げる本文を取り出す (_tts_node と同じ解釈)。
 
@@ -1551,8 +1566,8 @@ def _run_agent(
         # WHY この順: preflight と probe は「Agent 実行完了」の行を成功として数える。読み上げられない応答を
         # 成功の行に残すと、点検が緑のまま配信で無音になる。
         finish = _message_finish(last_ai)
-        if structured is None and _message_refused(last_ai):
-            raise _AgentRefused(f"モデルが応答を拒みました (finish_reason={finish or '-'})", finish)
+        if structured is None:
+            _raise_if_refused(last_ai)
         problem = _unspeakable_reason(_spoken_text(response_text))
         if problem is not None:
             raise _AgentNoReply(f"読み上げられる本文がありません: {problem} (finish_reason={finish or '-'})")

@@ -268,8 +268,8 @@ def test_agent_counts_tools_on_the_responses_api(agent_probe_env):
     agent.llm.script("gpt-6.2-sol", [("tool_call", {"name": "web_search_tool", "args": {"query": "q"}})])
     assert _agent_run(agent_probe_env, "--characters", "mimi", "--llm", "openai:gpt-6.2-sol", "--limit", "1") == 0
     (line,) = _metrics(out_dir)
-    assert (line["error"], line["tools_fired"], line["finish"]) == (None, ["web_search_tool"], "tool_call")
-    assert [step["finish"] for step in line["steps"]] == ["tool_call"] * 2
+    assert (line["error"], line["tools_fired"], line["finish"]) == (None, ["web_search_tool"], "stop")
+    assert [step["finish"] for step in line["steps"]] == ["tool_call", "stop"]
 
 
 def test_failed_agent_calls_are_recorded_by_type_and_exit_1(agent_probe_env, capsys):

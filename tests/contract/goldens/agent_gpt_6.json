@@ -44,7 +44,40 @@
       },
       "store": false,
       "stream": false,
-      "tool_choice": "required",
+      "text": {
+        "format": {
+          "name": "MimiResponse",
+          "schema": {
+            "properties": {
+              "pose": {
+                "default": "<str>",
+                "description": "<str>",
+                "title": "Pose",
+                "type": "string"
+              },
+              "response": {
+                "description": "<str>",
+                "title": "Response",
+                "type": "string"
+              },
+              "speed": {
+                "default": 100,
+                "description": "<str>",
+                "maximum": 200,
+                "minimum": 50,
+                "title": "Speed",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "response"
+            ],
+            "type": "object"
+          },
+          "strict": false,
+          "type": "json_schema"
+        }
+      },
       "tools": [
         {
           "description": "<str>",
@@ -96,36 +129,6 @@
             "required": [
               "character_slug",
               "question"
-            ],
-            "type": "object"
-          },
-          "strict": false,
-          "type": "function"
-        },
-        {
-          "description": "<str>",
-          "name": "MimiResponse",
-          "parameters": {
-            "properties": {
-              "pose": {
-                "default": "<str>",
-                "description": "<str>",
-                "type": "string"
-              },
-              "response": {
-                "description": "<str>",
-                "type": "string"
-              },
-              "speed": {
-                "default": 100,
-                "description": "<str>",
-                "maximum": 200,
-                "minimum": 50,
-                "type": "integer"
-              }
-            },
-            "required": [
-              "response"
             ],
             "type": "object"
           },
@@ -199,7 +202,40 @@
       },
       "store": false,
       "stream": false,
-      "tool_choice": "required",
+      "text": {
+        "format": {
+          "name": "MimiResponse",
+          "schema": {
+            "properties": {
+              "pose": {
+                "default": "<str>",
+                "description": "<str>",
+                "title": "Pose",
+                "type": "string"
+              },
+              "response": {
+                "description": "<str>",
+                "title": "Response",
+                "type": "string"
+              },
+              "speed": {
+                "default": 100,
+                "description": "<str>",
+                "maximum": 200,
+                "minimum": 50,
+                "title": "Speed",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "response"
+            ],
+            "type": "object"
+          },
+          "strict": false,
+          "type": "json_schema"
+        }
+      },
       "tools": [
         {
           "description": "<str>",
@@ -251,36 +287,6 @@
             "required": [
               "character_slug",
               "question"
-            ],
-            "type": "object"
-          },
-          "strict": false,
-          "type": "function"
-        },
-        {
-          "description": "<str>",
-          "name": "MimiResponse",
-          "parameters": {
-            "properties": {
-              "pose": {
-                "default": "<str>",
-                "description": "<str>",
-                "type": "string"
-              },
-              "response": {
-                "description": "<str>",
-                "type": "string"
-              },
-              "speed": {
-                "default": 100,
-                "description": "<str>",
-                "maximum": 200,
-                "minimum": 50,
-                "type": "integer"
-              }
-            },
-            "required": [
-              "response"
             ],
             "type": "object"
           },

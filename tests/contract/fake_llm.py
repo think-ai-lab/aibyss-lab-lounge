@@ -323,7 +323,7 @@ def _http_error(provider: str) -> Callable[..., Reply]:
 # Agent（langchain の create_agent）は、応答の型（MimiResponse など）を 2 通りで強制する。
 #   - ToolStrategy: 型を「道具」として tools に足し、tool_choice で必ずどれかを呼ばせる（OpenAI、Anthropic）
 #   - ProviderStrategy: 型の JSON Schema を API の構造化出力に渡す（Gemini の responseJsonSchema、
-#     道具の強制を受け付けない Anthropic のモデルの output_config.format）
+#     道具の強制を受け付けない Anthropic のモデルの output_config.format、GPT-6 の世代の text.format）
 # 既定の "ok" は、要求にどちらかがあれば、その JSON Schema から妥当な値を作って返す。無ければ本文だけを返す。
 # WHY: テストが台本を書かなくても、Agent が 1 往復で構造化の応答に着く。
 
@@ -402,6 +402,12 @@ def google_thinking_level(req: RecordedRequest) -> str | None:
     thinking = (req.body.get("generationConfig") or {}).get("thinkingConfig") or {}
     level = thinking.get("thinkingLevel") or thinking.get("thinking_level")
     return str(level).upper() if level else None
+
+
+def openai_response_schema(req: RecordedRequest) -> dict[str, Any] | None:
+    """OpenAI の Responses の要求が構造化出力（ProviderStrategy、text.format）なら、その JSON Schema を返す。"""
+    form = (req.body.get("text") or {}).get("format") or {}
+    return form.get("schema") if form.get("type") == "json_schema" else None
 
 
 def anthropic_response_schema(req: RecordedRequest) -> dict[str, Any] | None:
@@ -519,8 +525,10 @@ def _scene_ok(provider: str) -> Callable[..., Reply]:
         name = structured_tool_name(req)
         if name is not None:
             return _tool_call(provider, req, name, example_from_schema(tool_schemas(req)[name], text=text))
-        read_schema = {"google": google_response_schema, "anthropic": anthropic_response_schema}.get(provider)
-        schema = read_schema(req) if read_schema is not None else None
+        read_schema = {
+            "google": google_response_schema, "anthropic": anthropic_response_schema, "openai": openai_response_schema,
+        }[provider]
+        schema = read_schema(req)
         if schema is not None:
             value = example_from_schema(schema, text=text, required_only=provider == "anthropic")
             return text_reply(req, text=json.dumps(value, ensure_ascii=False))

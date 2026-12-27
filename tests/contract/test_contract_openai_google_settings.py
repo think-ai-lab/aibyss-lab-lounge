@@ -73,7 +73,10 @@ def _run_with_one_search(env, provider: str, model: str, slug: str) -> list:
 
 @pytest.mark.parametrize("model", list(_OPENAI))
 def test_gpt_6_agent_uses_the_responses_api(agent_env, searches, model):
-    """道具つきの Agent は Responses API で呼び、考える量を付け、OpenAI の側に会話を残さない。"""
+    """道具つきの Agent は Responses API で呼び、考える量を付け、OpenAI の側に会話を残さない。
+
+    答えの型は API の構造化出力で渡し、道具を強制しない。WHY: 強制すると、答えを終えられないことがある（llm.py の表）。
+    """
     requests = _run_with_one_search(agent_env, "openai", model, "mimi")
 
     assert searches == ["新しいモデル"]
@@ -83,8 +86,9 @@ def test_gpt_6_agent_uses_the_responses_api(agent_env, searches, model):
         assert body["store"] is False
         assert body["reasoning"] == {"effort": _OPENAI[model]}
         assert body["max_output_tokens"] == 4096
-        assert body["tool_choice"] == "required"
-        assert set(tool_schemas(request)) == {"web_search_tool", "ask_character_tool", "MimiResponse"}
+        assert body["text"]["format"]["name"] == "MimiResponse"
+        assert set(tool_schemas(request)) == {"web_search_tool", "ask_character_tool"}
+        assert "tool_choice" not in body
         assert not {"temperature", "reasoning_effort", "previous_response_id"} & set(body)
 
 
@@ -124,11 +128,11 @@ _CUT = [
     pytest.param([{"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "fake"}], id="only-thinking"),
     pytest.param([{
         "type": "message", "id": "msg_1", "role": "assistant", "status": "incomplete",
-        "content": [{"type": "output_text", "text": "本文の途中で切れ", "annotations": []}],
+        "content": [{"type": "output_text", "text": '{"response": "本文の途中で切れ', "annotations": []}],
     }], id="half-text"),
     pytest.param([{
-        "type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "MimiResponse",
-        "arguments": '{"response": "本文の途中で切れ', "status": "incomplete",
+        "type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "web_search_tool",
+        "arguments": '{"query": "引数の途中で切れ', "status": "incomplete",
     }], id="half-tool-call"),
 ]
 

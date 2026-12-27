@@ -9,6 +9,7 @@ Anthropic の新しい世代のモデルは、考えない設定の形と、道�
 - 3 つのモデル × 表を読む所（Agent、協働先の Agent、call_llm、filler、router）で、要求が通り、表のとおりの本文を送る
 - 考えた跡（thinking のブロック）が先頭にある応答を読める。Agent の次の要求に、署名ごとそのまま送り返す
 - 型に合わないまま終わった応答（schema_enforcement_failed）を捨て、フォールバックで答える
+- 断られた応答は、型の渡し方がどちらでも、同じモデルへ送り直さない
 - 表にないモデルには何も足さない（送る中身の全体は test_contract_digests.py の golden が見る）
 
 表の中身は、実装の表を読まずにここへ書き写している。実装の表を書き換えたら、ここも赤くなる。
@@ -208,7 +209,21 @@ def test_agent_sends_thinking_back_unchanged_after_a_tool(agent_env, memory_tool
     assert [b["type"] for b in assistant["content"]] == ["thinking", "tool_use"]
 
 
-# ─── 型に合わないまま終わった応答 ─────────────────────────────────
+# ─── 断られた応答と、型に合わないまま終わった応答 ─────────────────
+
+
+@pytest.mark.parametrize("model", _MODELS)
+def test_refusal_is_not_sent_again(agent_env, model):
+    """断られた応答は拒否として扱い、同じモデルへ送り直さない。
+
+    WHY: 型を API の構造化出力で渡すモデルでは、型の読み取りの失敗が先に立つと、拒否だと分からずに送り直してしまう。
+    """
+    agent_env.llm.scene("anthropic", "refusal")
+
+    result = _run_agent_turn(agent_env, model)
+
+    assert (result.text, result.degraded) == ("", "refusal")
+    assert len(agent_env.llm.requests_for("anthropic", model)) == 1
 
 
 @pytest.mark.parametrize("params", [

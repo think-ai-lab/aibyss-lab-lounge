@@ -293,8 +293,8 @@ class ModelSettings:
         effort:                   考える量。Anthropic は output_config.effort、OpenAI は reasoning の effort、
                                   Gemini は thinking_level。None なら送らない
         thinking_type:            （Anthropic）考えない設定（thinking の type）。None なら thinking を送らない
-        native_structured_output: （Anthropic）Agent の応答の型を、API の構造化出力（langchain の ProviderStrategy）で
-                                  渡すか。False なら、型を道具として渡し、道具を必ず使わせる
+        native_structured_output: （Anthropic と OpenAI）Agent の応答の型を、API の構造化出力（langchain の
+                                  ProviderStrategy）で渡すか。False なら、型を道具として渡し、道具を必ず使わせる
         extra_output_tokens:      考える分として、出力の上限に足す量。読むのは、上限を小さく決めている
                                   つなぎの言葉（filler._call_filler_llm）だけ
         responses_api:            （OpenAI）道具つきの Agent を、Responses API で呼ぶか
@@ -369,13 +369,17 @@ class ModelSettings:
 #     長く考えた回は、途中で切れた文がそのまま声になる（つなぎは、本文があれば切れていても使う）。
 #     1,024 は公式の目安。上限を広げるだけなので、短く済んだ回の時間と費用は変わらない。
 #
-# ── OpenAI（GPT-6 の世代）と Gemini ──（公式の資料と偽のサーバで決めた形。実 API にはまだ流していない。2026-12-27）
+# ── OpenAI（GPT-6 の世代）と Gemini ──（2026-12-27 に実 API で受け付けられた形。3.5 Flash-Lite だけは、まだ流していない）
 # WHY 書く: 書かないと、GPT-6 の Terra と Luna は medium、Gemini 4 の世代は high で考え、答えが遅くなる。
 #     考えた分も出力の上限に入るので、上限の小さいつなぎの言葉は、本文が出る前に切れうる。
 # WHY low の行は出力の上限に足す: 少なくても考えるので、上の Sonnet 5.6 と同じことが起きうる。
 # WHY Luna は考えない（none）: つなぎと導入セリフの候補なので、早さをとる。Sol と Astra は none を受け付けない。
 # WHY GPT-6 の Agent は Responses API: 公式の案内が、道具の呼び出しをここに寄せている（Sol は、ほかの道では断る）。
 #     Luna は Chat Completions でも通るが、送り方と、終わり方の読み方が 2 通りにならないように、そろえる。
+# WHY GPT-6 の答えの型は構造化出力: 型を道具として渡し、道具を必ず使わせると（GPT-5.5 までの形）、答えを終えられない
+#     ことがある。Sol は、答えを本文で書いてから道具で書き直し、もう 1 問は 40 秒で時間切れ。Astra は、短い考えを
+#     101 個並べて打ち切られた（incomplete_details の reason が max_messages）。構造化出力に替えると、Sol は同じ 2 問に
+#     7.1 秒と 3.6 秒で答えた（2026-12-27）。
 # WHY Gemini 3.5 Flash-Lite にも書く: 既定と同じ値だが、提供元が既定を上げると、つなぎの上限（150）を考える分で使い切る。
 _MODEL_SETTINGS: dict[str, ModelSettings] = {
     "claude-sonnet-5-5": ModelSettings(
@@ -385,10 +389,16 @@ _MODEL_SETTINGS: dict[str, ModelSettings] = {
     "claude-sonnet-5-6": ModelSettings(
         effort="low", native_structured_output=True, extra_output_tokens=1024,
     ),
-    "gpt-6.3-astra": ModelSettings(effort="low", responses_api=True, extra_output_tokens=1024),
-    "gpt-6.2-sol": ModelSettings(effort="low", responses_api=True, extra_output_tokens=1024),
-    "gpt-6.1-terra": ModelSettings(effort="low", responses_api=True, extra_output_tokens=1024),
-    "gpt-6-luna": ModelSettings(effort="none", responses_api=True),
+    "gpt-6.3-astra": ModelSettings(
+        effort="low", responses_api=True, native_structured_output=True, extra_output_tokens=1024,
+    ),
+    "gpt-6.2-sol": ModelSettings(
+        effort="low", responses_api=True, native_structured_output=True, extra_output_tokens=1024,
+    ),
+    "gpt-6.1-terra": ModelSettings(
+        effort="low", responses_api=True, native_structured_output=True, extra_output_tokens=1024,
+    ),
+    "gpt-6-luna": ModelSettings(effort="none", responses_api=True, native_structured_output=True),
     "gemini-4-neon": ModelSettings(effort="low", fixed_sampling=True, extra_output_tokens=1024),
     "gemini-helium": ModelSettings(effort="low", fixed_sampling=True, extra_output_tokens=1024),
     "gemini-3.5-flash-lite": ModelSettings(effort="minimal", fixed_sampling=True),

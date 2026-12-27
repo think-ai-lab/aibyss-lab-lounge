@@ -7,7 +7,8 @@ Agent（graph.run_graph の道具つきの道）の契約テスト
 
 - ToolStrategy: 型を道具として tools に足し、tool_choice で必ず呼ばせる（OpenAI は "required"、Anthropic は any）
 - ProviderStrategy: 型の JSON Schema を API の構造化出力に渡す（Gemini の responseJsonSchema）。道具の強制を
-  受け付けない Anthropic のモデルもこちらで、test_contract_model_settings.py が見る
+  受け付けない Anthropic のモデル（test_contract_model_settings.py が見る）と、GPT-6 の世代
+  （test_contract_openai_google_settings.py が見る）もこちら
 
 ここでは今の戦略と道具の一覧を、記録した要求から固定する（AGENT-05）。戦略が変わったら赤くなり、そのときに
 この表を読み直す。あわせて、Agent が壊れたときにフォールバックへ流れるかを確かめる。道具が 1 つの応答に
