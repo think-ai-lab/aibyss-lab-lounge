@@ -712,7 +712,8 @@ _CANNED_BASE = ("深海には光がほとんど届かず、多くの生き物が
 
 # meta に値を残す環境変数（Agent の組み立てと時間に効くもの）。
 _AGENT_ENV_IN_META = (*_ENV_IN_META, "L2_ENABLE_TOOLS", "L2_ENABLE_RAG", "L2_AGENT_INVOKE_TIMEOUT_SEC",
-                      "L2_AGENT_RECURSION_LIMIT", "L2_LLM_REASONING_EFFORT", "L2_LLM_TIMEOUT_SEC")
+                      "L2_AGENT_RECURSION_LIMIT", "L2_LLM_REASONING_EFFORT", "L2_LLM_TIMEOUT_SEC",
+                      "L2_PROMPT_CACHE_TTL")
 
 _TOOL_NAME_OK = re.compile(r"[A-Za-z0-9_\-]{1,64}")
 

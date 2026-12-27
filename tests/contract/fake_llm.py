@@ -127,8 +127,8 @@ def _error_body(provider: str, status: int, message: str) -> dict[str, Any]:
     return {"error": {"code": status, "message": message, "status": "INVALID_ARGUMENT"}}
 
 
-def _anthropic_text(req: RecordedRequest, *, text: str = "ok") -> Reply:
-    """Anthropic Messages API の、本文 1 つの正常な応答。"""
+def _anthropic_text(req: RecordedRequest, *, text: str = "ok", usage: dict[str, Any] | None = None) -> Reply:
+    """Anthropic Messages API の、本文 1 つの正常な応答。usage には、足したい項目（キャッシュの読み書きなど）を渡す。"""
     return Reply(200, {
         "id": "msg_fake",
         "type": "message",
@@ -137,7 +137,7 @@ def _anthropic_text(req: RecordedRequest, *, text: str = "ok") -> Reply:
         "content": [{"type": "text", "text": text}],
         "stop_reason": "end_turn",
         "stop_sequence": None,
-        "usage": {"input_tokens": _USAGE_IN, "output_tokens": _USAGE_OUT},
+        "usage": {"input_tokens": _USAGE_IN, "output_tokens": _USAGE_OUT, **(usage or {})},
     })
 
 

@@ -39,6 +39,7 @@ from .llm import (
     get_llm_max_output_tokens,
     get_llm_timeout_config,
     get_model_settings,
+    get_prompt_cache_ttl,
     reason_text,
     shared_anthropic_http_client,
     shared_openai_http_client,
@@ -385,6 +386,33 @@ def _get_character_response_schema(character_slug: str):
     )
 
 
+def _mark_prompt_for_cache(prompt: str | None):
+    """Anthropic の話し手の system prompt の終わりに、「ここまでを覚える」印 (cache_control) を付ける。
+
+    話し手の要求は、道具の説明と system prompt (人格、配信文脈、日付、Skills) の 1 万〜1 万 6 千 tokens が
+    毎回同じになる。Anthropic は、印までを覚えておき、次に同じ前置きが来たら安い単価で読む。モデルが読む中身は同じなので、
+    答え方は変わらない。1 文字でも違うと覚え直しになるので、ターンごとに変わるものを system prompt に入れない。
+
+    WHY 話し手の本応答だけ (_build_agent_graph の外では付けない):
+      - 協働先: 呼ばれる間隔が空き、書くときの割り増しを取り戻せない
+      - つなぎ、ルーター、挙手の判定: 前置きが短く、覚えられる最小の長さに届かない
+      - OpenAI: 印がなくても、自動で覚える
+    WHY langchain-anthropic の AnthropicPromptCachingMiddleware を使わない: 会話の終わりにも印を付ける。そこは
+      ターンごとに変わるので、割り増しだけが増える。
+
+    Returns:
+        印を付けた SystemMessage。覚えさせない設定 (L2_PROMPT_CACHE_TTL=off) と、空の prompt では、渡されたまま
+    """
+    ttl = get_prompt_cache_ttl()
+    if not prompt or ttl is None:
+        return prompt
+    from langchain_core.messages import SystemMessage
+
+    return SystemMessage(content=[
+        {"type": "text", "text": prompt, "cache_control": {"type": "ephemeral", "ttl": ttl}},
+    ])
+
+
 def _build_agent_graph(
     provider: str,
     model: str,
@@ -464,7 +492,7 @@ def _build_agent_graph(
     kwargs: dict = {
         "model": _get_llm_for_agent(provider, model),
         "tools": tools,
-        "system_prompt": combined_prompt,
+        "system_prompt": _mark_prompt_for_cache(combined_prompt) if provider == "anthropic" else combined_prompt,
         "middleware": middleware,
     }
     if response_schema is not None:
@@ -643,7 +671,9 @@ def _extract_llm_usage(response: Any) -> dict[str, Any]:
             in_details = usage.get("input_token_details") or {}
             out_details = usage.get("output_token_details") or {}
             info["cache_read"] = in_details.get("cache_read") or 0
-            info["cache_creation"] = in_details.get("cache_creation") or 0
+            # Anthropic へ書いた量は、覚える長さごとの項目に入り、そのとき cache_creation は 0 になる。
+            by_ttl = sum(in_details.get(f"ephemeral_{ttl}_input_tokens") or 0 for ttl in ("5m", "1h"))
+            info["cache_creation"] = by_ttl or in_details.get("cache_creation") or 0
             info["reasoning"] = out_details.get("reasoning") or 0
         else:
             llm_output = getattr(response, "llm_output", None) or {}

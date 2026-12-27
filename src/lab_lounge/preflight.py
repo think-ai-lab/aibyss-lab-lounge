@@ -189,6 +189,7 @@ _OTHER_FLAGS = (
     "L2_DEFAULT_SPEAKER",
     "L2_LLM_REASONING_EFFORT",
     "L2_LLM_MAX_OUTPUT_TOKENS",
+    "L2_PROMPT_CACHE_TTL",
 )
 
 # 配信の経路が int() / float() でそのまま読む設定。壊れていると、読む経路が例外で止まる。
@@ -1077,7 +1078,7 @@ def _check_keys(report: Report, providers: set[str], file_names: set[str]) -> No
 def _check_silently_replaced_values(report: Report) -> None:
     """本番が例外にせず、黙って別の値で動く設定を知らせる。値の行は _check_flags が先に出している。"""
     from .characters import CHARACTER_REGISTRY
-    from .llm import get_llm_reasoning_effort
+    from .llm import PROMPT_CACHE_TTLS, get_llm_reasoning_effort
 
     speaker = os.environ.get("L2_DEFAULT_SPEAKER")
     # 空は既定と同じ octamaid になるので知らせない。
@@ -1093,6 +1094,9 @@ def _check_silently_replaced_values(report: Report) -> None:
     effort = get_llm_reasoning_effort()
     if effort and effort not in _REASONING_EFFORTS:
         report.add("flag/L2_LLM_REASONING_EFFORT", "WARN", "想定外の値です。API が拒否すると、ツールなしの経路と導入セリフが落ちます")
+    cache_ttl = (os.environ.get("L2_PROMPT_CACHE_TTL") or "").strip().lower()
+    if cache_ttl and cache_ttl not in PROMPT_CACHE_TTLS:
+        report.add("flag/L2_PROMPT_CACHE_TTL", "WARN", f"知らない値です。既定の {PROMPT_CACHE_TTLS[0]} で動きます")
     for name in _DEFAULT_TRUE_FLAGS:
         if os.environ.get(name) == "":
             report.add(f"flag/{name}", "WARN", "空は既定（真）へ戻らず、偽として読まれます")

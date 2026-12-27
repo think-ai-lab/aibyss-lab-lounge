@@ -59,6 +59,15 @@ ANTHROPIC = _result(
     },
     meta={"model_name": "claude-sonnet-5-5", "stop_reason": "end_turn"},
 )
+# 覚える長さごとの内訳が付くと、書いた量はそちらに入り、cache_creation は 0 になる。
+ANTHROPIC_HOUR = _result(
+    usage={
+        "input_tokens": 12, "output_tokens": 3, "total_tokens": 15,
+        "input_token_details": {"cache_read": 0, "cache_creation": 0,
+                                "ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 9},
+    },
+    meta={"model_name": "claude-sonnet-5-5", "stop_reason": "end_turn"},
+)
 # Gemini は model_version。finish_reason は大文字の列挙名。
 GEMINI = _result(
     usage={
@@ -81,10 +90,12 @@ class TestExtractLlmUsage:
                                     finish="completed", model="gpt-5.5-2026-01-01")),
             (ANTHROPIC, dict(input=12, output=3, reasoning=0, cache_read=5, cache_creation=7,
                              finish="end_turn", model="claude-sonnet-5-5")),
+            (ANTHROPIC_HOUR, dict(input=12, output=3, reasoning=0, cache_read=0, cache_creation=9,
+                                  finish="end_turn", model="claude-sonnet-5-5")),
             (GEMINI, dict(input=12, output=3, reasoning=3, cache_read=0, cache_creation=0,
                           finish="MAX_TOKENS", model="gemini-3-flash")),
         ],
-        ids=["openai-chat", "openai-responses", "anthropic", "gemini"],
+        ids=["openai-chat", "openai-responses", "anthropic", "anthropic-1h", "gemini"],
     )
     def test_four_provider_shapes(self, response, expected):
         assert _extract_llm_usage(response) == expected

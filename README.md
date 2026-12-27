@@ -161,6 +161,7 @@ cp .env.example .env   # 既定値のまま動作する。秘匿値（API キー
 | `L2_V2_URL` | `http://127.0.0.1:3200` | V2 のベース URL（`run_dev.ps1` / `run_prod.ps1` が起動前に `/health` を確かめる先。L2 本体は接続しない） |
 | `L2_USE_HANDRAISE` | `true` | 挙手制自発介入の有効化（`bg-continuous` 上で動作） |
 | `L2_ENABLE_TOOLS` | `false` | MCP ツール（Agent モード）の有効化 |
+| `L2_PROMPT_CACHE_TTL` | `1h` | Anthropic の話し手（さくら、アルカ）の前置きを、提供元に覚えさせる長さ（`1h` / `5m` / `off`）。覚えている間は、前置きの単価が入力の 1/10 以下になる（書くときは割り増し）。Agent モードの本応答だけに効く |
 | `L2_VAD_BACKEND` / `L2_VAD_AGGRESSIVENESS` | `webrtc` / `3` | VAD バックエンドと感度 |
 | `L2_OBS_WS_URL` / `L2_OBS_WS_PASSWORD` | *(任意)* | OBS WebSocket 接続情報（立ち絵切替）。host が loopback でなければ OBS は別の PC とみなし、起動前の確認で HUD への `ws_clients.lan` を見る |
 | `LANGSMITH_TRACING` | `false` | `true` で LangChain/LangGraph 実行を LangSmith に送信 |

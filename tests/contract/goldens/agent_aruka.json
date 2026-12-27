@@ -1,0 +1,136 @@
+[
+  {
+    "path": "/v1/messages",
+    "header_names": [
+      "accept",
+      "accept-encoding",
+      "anthropic-version",
+      "authorization",
+      "connection",
+      "content-length",
+      "content-type",
+      "host",
+      "user-agent",
+      "x-stainless-arch",
+      "x-stainless-async",
+      "x-stainless-lang",
+      "x-stainless-os",
+      "x-stainless-package-version",
+      "x-stainless-raw-response",
+      "x-stainless-read-timeout",
+      "x-stainless-retry-count",
+      "x-stainless-runtime",
+      "x-stainless-runtime-version",
+      "x-stainless-timeout"
+    ],
+    "headers": {
+      "anthropic-version": "2023-06-01",
+      "content-type": "application/json"
+    },
+    "body": {
+      "max_tokens": 4096,
+      "messages": [
+        {
+          "content": "<str>",
+          "role": "user"
+        }
+      ],
+      "model": "claude-sonnet-5-6",
+      "output_config": {
+        "effort": "<str>",
+        "format": {
+          "schema": {
+            "additionalProperties": false,
+            "properties": {
+              "pose": {
+                "description": "<str>",
+                "title": "Pose",
+                "type": "string"
+              },
+              "response": {
+                "description": "<str>",
+                "title": "Response",
+                "type": "string"
+              },
+              "speed": {
+                "description": "<str>",
+                "title": "Speed",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "response"
+            ],
+            "title": "ArukaResponse",
+            "type": "object"
+          },
+          "type": "json_schema"
+        }
+      },
+      "system": [
+        {
+          "cache_control": {
+            "ttl": "1h",
+            "type": "ephemeral"
+          },
+          "text": "<str>",
+          "type": "text"
+        }
+      ],
+      "tools": [
+        {
+          "description": "<str>",
+          "input_schema": {
+            "properties": {
+              "query": {
+                "type": "string"
+              },
+              "time_range": {
+                "anyOf": [
+                  {
+                    "enum": [
+                      "day",
+                      "week",
+                      "month",
+                      "year"
+                    ],
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "<str>"
+              }
+            },
+            "required": [
+              "query"
+            ],
+            "type": "object"
+          },
+          "name": "web_search_tool"
+        },
+        {
+          "description": "<str>",
+          "input_schema": {
+            "properties": {
+              "character_slug": {
+                "type": "string"
+              },
+              "question": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "character_slug",
+              "question"
+            ],
+            "type": "object"
+          },
+          "name": "ask_character_tool"
+        }
+      ]
+    }
+  }
+]

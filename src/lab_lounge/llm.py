@@ -116,6 +116,38 @@ def get_llm_max_output_tokens() -> int | None:
     return value if value > 0 else None
 
 
+# 前置きを提供元に覚えさせる長さ (L2_PROMPT_CACHE_TTL) に書ける値。先頭が既定。
+PROMPT_CACHE_TTLS = ("1h", "5m", "off")
+
+
+@functools.lru_cache(maxsize=None)
+def _warn_unknown_cache_ttl(value: str) -> None:
+    """L2_PROMPT_CACHE_TTL の知らない値を知らせる。ターンのたびに読むので、同じ値では 1 回だけ出す。"""
+    logger.warning(
+        "L2_PROMPT_CACHE_TTL=%s は知らない値です。既定の %s で動きます (書ける値: %s)",
+        value, PROMPT_CACHE_TTLS[0], " / ".join(PROMPT_CACHE_TTLS),
+    )
+
+
+def get_prompt_cache_ttl() -> str | None:
+    """話し手の前置き (道具の説明と system prompt) を、Anthropic に覚えさせる長さを env から取得する。
+
+    覚えている間は、同じ前置きを入力の 1/10 以下の単価で読める。書くときは割り増しで、5m は入力の 1.25 倍、
+    1h は 2 倍になる。読むたびに、覚えている時間は延びる。
+
+    WHY 既定が 1h: 同じ話し手の番が回ってくる間隔は、5 分を超えることが多い。実走の時刻に当てはめると、5m では
+    半分ほどが書き直しになった。1 人が 1 回だけ話して終わる短い試しでは、割り増しのぶん少し高くなる。
+
+    Returns:
+        "1h" / "5m"。覚えさせないとき (off) は None。空と知らない値は既定と同じ (知らない値は、警告を 1 回出す)
+    """
+    value = os.environ.get("L2_PROMPT_CACHE_TTL", "").strip().lower() or PROMPT_CACHE_TTLS[0]
+    if value not in PROMPT_CACHE_TTLS:
+        _warn_unknown_cache_ttl(value)
+        value = PROMPT_CACHE_TTLS[0]
+    return None if value == "off" else value
+
+
 # ─── Anthropic と OpenAI の HTTP クライアント（長い待ち時間に従わない）──────
 
 # 混雑や上限（429 / 529 など）のとき、提供元が Retry-After で求める待ち時間のうち、従う上限（秒）。

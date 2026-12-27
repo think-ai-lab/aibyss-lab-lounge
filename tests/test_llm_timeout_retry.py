@@ -31,6 +31,7 @@ from lab_lounge.llm import (
     get_llm_max_output_tokens,
     get_llm_reasoning_effort,
     get_llm_timeout_config,
+    get_prompt_cache_ttl,
     shared_anthropic_http_client,
     shared_openai_http_client,
 )
@@ -121,6 +122,32 @@ class TestGetLLMReasoningEffort:
         """空文字 = 設定しない (None、モデル既定に従う / 拒否モデルの opt-out)。"""
         monkeypatch.setenv("L2_LLM_REASONING_EFFORT", "")
         assert get_llm_reasoning_effort() is None
+
+
+# ═══════════════════════════════════════════════════════════════════
+# get_prompt_cache_ttl — Anthropic の話し手の前置きを、提供元に覚えさせる長さ
+# ═══════════════════════════════════════════════════════════════════
+
+
+class TestGetPromptCacheTtl:
+    @pytest.mark.parametrize("value, ttl", [
+        (None, "1h"), ("", "1h"), ("1h", "1h"), ("5m", "5m"), (" 5M ", "5m"), ("off", None), ("OFF", None),
+    ])
+    def test_known_values(self, monkeypatch, caplog, value, ttl):
+        """未設定と空は既定の 1h。off は None (印を付けない)。警告は出ない。"""
+        if value is None:
+            monkeypatch.delenv("L2_PROMPT_CACHE_TTL", raising=False)
+        else:
+            monkeypatch.setenv("L2_PROMPT_CACHE_TTL", value)
+        assert get_prompt_cache_ttl() == ttl
+        assert caplog.records == []
+
+    def test_unknown_value_warns_once_and_uses_the_default(self, monkeypatch, caplog):
+        """知らない値は既定で動く。ターンのたびに読むので、警告は 1 回だけ。"""
+        monkeypatch.setenv("L2_PROMPT_CACHE_TTL", "2 hours")
+        assert [get_prompt_cache_ttl() for _ in range(3)] == ["1h"] * 3
+        (record,) = caplog.records
+        assert record.levelname == "WARNING" and "L2_PROMPT_CACHE_TTL=2 hours" in record.getMessage()
 
 
 # ═══════════════════════════════════════════════════════════════════

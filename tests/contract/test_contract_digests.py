@@ -17,10 +17,10 @@ tests/contract/goldens/ の golden と比べる。SDK や LangChain を上げて
 
 WHY 文字列の中身を残さない: system prompt に今日の日付やキャラの設定が入るので、中身や長さを残すと
     golden が日ごとに変わる。ここで見たいのは SDK が送る形と引数の変化で、文面ではない。
-WHY 13 本: raw の SDK（router）、Agent（create_agent）、call_llm の 3 つの道 × 3 社と、協働先の Agent の 4 本。
+WHY 14 本: raw の SDK（router）と call_llm が 3 社ずつ、本応答の Agent と協働先の Agent が 4 人ずつ。
     同じ社でも道ごとに SDK の層が違う（raw / LangChain の adapter / Agent の束ね方）ので、道ごとに残す。
     協働先を別に残すのは、本応答の Agent と道具の束ね方が違うため（応答の型がなく、ask_character を持たない）。
-    Anthropic は、モデルごとの設定の表にあるかで送る中身が変わるので、2 本ある。
+    Agent が 4 人なのは、Anthropic が 2 人いるため。モデルごとの設定の表にあるかで、送る中身が変わる。
     協働先が 2 往復なのは、道具の呼び出しと結果を次の要求へ載せて返す形まで見るため。
 """
 
@@ -55,15 +55,16 @@ _KEPT_STRING_KEYS = frozenset({
     # 必須の引数の名前と列挙の値は、型の中身そのもの。SDK が落とすと構造化が崩れる。
     "required",
     "enum",
+    # 前置きを提供元に覚えさせる長さ。単価が変わる。
+    "ttl",
 })
 
 # golden に入ってはいけない、鍵の形の文字列（OpenAI / Anthropic の sk-、Google の AIza）。
 _KEY_SHAPES = ("sk-", "AIza")
 
 _RAW_MODELS = {"anthropic": "claude-haiku-4-5", "openai": "gpt-5.4-mini", "google": "gemini-3.1-flash-lite"}
-_AGENT_SLUGS = {"anthropic": "sakura", "openai": "mimi", "google": "chisame"}
-# 協働先の Agent を流すキャラ。3 社に加えて、設定の表にある Anthropic のモデルを使う aruka も見る。
-_COLLAB_SLUGS = ["mimi", "chisame", "sakura", "aruka"]
+# Agent（本応答と協働先）を流すキャラ。3 社に加えて、設定の表にある Anthropic のモデルを使う aruka も見る。
+_AGENT_SLUGS = ["mimi", "chisame", "sakura", "aruka"]
 
 
 def digest(value: Any, key: str | None = None) -> Any:
@@ -125,10 +126,9 @@ def test_call_llm_request_digest(fake_llm, update_goldens, provider):
     _check_golden(f"call_llm_{provider}", fake_llm.requests_for(provider), update_goldens)
 
 
-@pytest.mark.parametrize("provider", list(_AGENT_SLUGS))
-def test_agent_request_digest(agent_env, update_goldens, provider):
+@pytest.mark.parametrize("slug", _AGENT_SLUGS)
+def test_agent_request_digest(agent_env, update_goldens, slug):
     """Agent（create_agent）が送る要求の形。構造化の応答で 1 往復に終わる。"""
-    slug = _AGENT_SLUGS[provider]
     char = get_character(slug)
 
     graph.run_graph(
@@ -136,10 +136,10 @@ def test_agent_request_digest(agent_env, update_goldens, provider):
         character_slug=slug, common=agent_env.common,
     )
 
-    _check_golden(f"agent_{slug}", agent_env.llm.requests_for(provider), update_goldens)
+    _check_golden(f"agent_{slug}", agent_env.llm.requests_for(char.llm_provider), update_goldens)
 
 
-@pytest.mark.parametrize("slug", _COLLAB_SLUGS)
+@pytest.mark.parametrize("slug", _AGENT_SLUGS)
 def test_collaboration_request_digest(agent_env, update_goldens, monkeypatch, slug):
     """協働先の Agent が送る要求の形。1 往復めで検索の道具を呼び、2 往復めで答える。
 

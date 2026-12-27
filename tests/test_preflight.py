@@ -4386,7 +4386,7 @@ _BOOL_FLAG_NAMES = (
 )
 _OTHER_FLAG_NAMES = (
     "L2_STT_PROVIDER", "L2_WAKE_BACKEND", "L2_VAD_BACKEND", "L2_DEFAULT_SPEAKER",
-    "L2_LLM_REASONING_EFFORT", "L2_LLM_MAX_OUTPUT_TOKENS",
+    "L2_LLM_REASONING_EFFORT", "L2_LLM_MAX_OUTPUT_TOKENS", "L2_PROMPT_CACHE_TTL",
 )
 
 
@@ -4638,6 +4638,7 @@ class TestSilentlyReplacedValues:
         ("L2_LLM_MAX_OUTPUT_TOKENS", "4k"),
         ("L2_LLM_REASONING_EFFORT", "ultra"),
         ("L2_LLM_REASONING_EFFORT", "LOW"),  # 本番はそのまま API へ渡す
+        ("L2_PROMPT_CACHE_TTL", "30m"),  # 既定の 1h で動く
         ("L2_USE_HANDRAISE", ""),
         ("L2_FILLER_ENABLED", ""),
         ("L2_USE_C2_RECENT", ""),
@@ -4663,6 +4664,9 @@ class TestSilentlyReplacedValues:
         ("L2_LLM_REASONING_EFFORT", "low"),
         ("L2_LLM_REASONING_EFFORT", "none"),
         ("L2_LLM_REASONING_EFFORT", ""),  # 説明どおりの「設定しない」
+        ("L2_PROMPT_CACHE_TTL", "off"),
+        ("L2_PROMPT_CACHE_TTL", " 5M "),  # 本番は strip して小文字にする
+        ("L2_PROMPT_CACHE_TTL", ""),  # 既定と同じ
         ("L2_USE_HANDRAISE", "true"),
         ("L2_USE_HANDRAISE", "false"),
         ("L2_FILLER_ENABLED", "1"),
@@ -4680,10 +4684,12 @@ class TestSilentlyReplacedValues:
         from lab_lounge.characters import get_default_character
         from lab_lounge.dispatcher import _get_handraise_config
         from lab_lounge.filler import is_filler_enabled
-        from lab_lounge.llm import get_llm_max_output_tokens, get_llm_reasoning_effort
+        from lab_lounge.llm import get_llm_max_output_tokens, get_llm_reasoning_effort, get_prompt_cache_ttl
 
         os.environ["L2_LLM_MAX_OUTPUT_TOKENS"] = "4k"
         assert get_llm_max_output_tokens() is None
+        os.environ["L2_PROMPT_CACHE_TTL"] = "30m"
+        assert get_prompt_cache_ttl() == "1h"
         os.environ["L2_LLM_REASONING_EFFORT"] = "ultra"
         assert get_llm_reasoning_effort() == "ultra"
         os.environ["L2_DEFAULT_SPEAKER"] = "mimii"

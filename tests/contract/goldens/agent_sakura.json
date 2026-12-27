@@ -36,7 +36,16 @@
         }
       ],
       "model": "claude-sonnet-4-6",
-      "system": "<str>",
+      "system": [
+        {
+          "cache_control": {
+            "ttl": "1h",
+            "type": "ephemeral"
+          },
+          "text": "<str>",
+          "type": "text"
+        }
+      ],
       "tool_choice": {
         "type": "any"
       },
