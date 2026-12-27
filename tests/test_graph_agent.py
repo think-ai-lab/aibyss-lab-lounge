@@ -526,6 +526,23 @@ class TestBuildAgentGraphWithStructuredOutput:
         assert "tools" in captured_kwargs
         assert captured_kwargs["tools"] == [mock_tool]
 
+    @pytest.mark.parametrize("model,as_tool", [
+        ("gemini-2.5-flash-lite", True), ("models/gemini-2.5-flash-lite", True),
+        ("gemini-3.1-flash-lite", False), ("models/gemini-3.1-pro-preview", False), ("gemini-4-neon", False),
+    ])
+    def test_old_gemini_gets_the_schema_as_a_tool(self, monkeypatch, model, as_tool):
+        """Gemini 3 より前は、道具と API の構造化出力を一緒に使えない。送ると断られ、道具なしの答えに落ち続ける。"""
+        from langchain.agents.structured_output import ProviderStrategy, ToolStrategy
+
+        from lab_lounge import graph as graph_mod
+
+        monkeypatch.setattr(graph_mod, "_load_mcp_tools", lambda **_kw: [MagicMock()])
+        monkeypatch.setattr(graph_mod, "_get_llm_for_agent", lambda *a: MagicMock())
+        with patch("langchain.agents.create_agent") as create_agent:
+            graph_mod._build_agent_graph(provider="google", model=model, character_slug="octamaid")
+        response_format = create_agent.call_args.kwargs["response_format"]
+        assert type(response_format) is (ToolStrategy if as_tool else ProviderStrategy)
+
     def test_no_response_format_when_character_slug_none(self, monkeypatch):
         """character_slug=None なら response_format は渡されない (旧経路互換)。"""
         from lab_lounge import graph as graph_mod

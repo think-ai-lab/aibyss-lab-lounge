@@ -147,6 +147,9 @@ _TARGET_FIRST_CHUNK_WAIT_SEC = 30.0
 _MAX_ASKS_PER_TURN = 2
 _ASK_LIMIT_REPLY = "もう聞けません。ここまでの答えでまとめてください"
 
+# 導入セリフを作るモデルの既定。話し手の filler_model が空のときに使う (起動前の点検も、この値で終了日を見る)。
+DEFAULT_INTRO_MODEL = "gpt-5.4-mini"
+
 
 def _collab_response_problem(response_text: str | None) -> str | None:
     """協働先の応答が、声にできない理由を返す。声にできるなら None を返す。
@@ -1519,7 +1522,7 @@ def _generate_intro(
     from ..characters import get_call_name, load_system_prompt
 
     # フィラー用の軽量モデルを使用
-    filler_model = getattr(caller_char, "filler_model", "") or "gpt-5.4-mini"
+    filler_model = getattr(caller_char, "filler_model", "") or DEFAULT_INTRO_MODEL
     filler_provider = caller_char.llm_provider or "openai"
 
     # 呼び出し元キャラの system_prompt を使用 (口調・キャラクター性を反映)

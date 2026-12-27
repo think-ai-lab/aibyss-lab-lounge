@@ -1014,6 +1014,7 @@ def _check_models(report: Report, characters: list[Any], *, today: date | None =
 
     providers: set[str] = set()
     uses: dict[str, list[str]] = {}  # 実際に使われるモデル名 → 使う所
+    tools_on = _is_truthy(os.environ.get("L2_ENABLE_TOOLS"))
     for character in characters:
         _, provider, model = _get_llm_mode(character)
         filler = effective_filler_model(character)
@@ -1023,12 +1024,17 @@ def _check_models(report: Report, characters: list[Any], *, today: date | None =
         if is_filler_enabled():
             providers.add(_detect_provider(filler))
             uses.setdefault(filler, []).append(f"{character.slug} のつなぎ")
+        # ほかのキャラに聞く前の導入セリフは、つなぎを無効にしていても filler_model で作る。
+        if tools_on:
+            from .mcp_servers.ask_character import DEFAULT_INTRO_MODEL
+
+            uses.setdefault(character.filler_model or DEFAULT_INTRO_MODEL, []).append(f"{character.slug} の導入セリフ")
         report.add(f"model/{character.slug}", "INFO", f"main={provider}:{model} filler={filler}")
 
     # ask_character.py はこれがあるとキャラの設定を無視し、全員の協働先を L2_LLM_PROVIDER のこのモデルにする。
     # ツールが無効なら読まれないので、使わない経路のキーがないだけで止めない。
     override = os.environ.get("L2_ASK_CHARACTER_MODEL_OVERRIDE", "")
-    if override and _is_truthy(os.environ.get("L2_ENABLE_TOOLS")):
+    if override and tools_on:
         override_provider = os.environ.get("L2_LLM_PROVIDER", "openai")
         providers.add(override_provider)
         uses.setdefault(override, []).append("協働先の上書き")

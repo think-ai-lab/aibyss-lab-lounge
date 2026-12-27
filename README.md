@@ -446,7 +446,7 @@ PASS 36 / FAIL 1 / WARN 2 / SKIP 1 / 本応答の tokens in=52310 out=840
 - `pipeline` が FAIL で「音声の長さが 0 です」: TTS エンジンが空の音声を返している。本番の合成は例外にならないので、声が出ないまま 1 ターンが終わる
 - `tavily`、`embeddings`、`memory`、`pipeline` の `TimeoutError: <秒>s を超過`: 相手が応答を止めている。timeout のない経路なので、点検の壁時計で打ち切る（Tavily は本番の `web_search` と同じ 8 秒、埋め込みは 30 秒、1 ターンは 420 秒）
 - `model/collab-override` が WARN: `L2_ASK_CHARACTER_MODEL_OVERRIDE` があると、キャラの設定によらず協働先は全員 `L2_LLM_PROVIDER` のこのモデルを使う。意図した設定でなければ消す
-- `model/retiring/<モデル名>` が WARN: 提供元が発表した終了日まで 90 日以内か、もう過ぎている。終わったモデルは呼べず、つなぎや挙手は無音で消える。行の「使う所」のモデルを替える（本応答とつなぎは `characters.py`。空のキャラは `L2_LLM_MODEL` と `L2_LLM_FILLER_MODEL`。router と意図判定は `L2_LLM_ROUTER_MODEL` と `L2_INTENT_GATE_MODEL`）。提供元が案内している後継は、`spend.py` の価格表の `note` にある
+- `model/retiring/<モデル名>` が WARN: 提供元が発表した終了日まで 90 日以内か、もう過ぎている。終わったモデルは呼べず、つなぎや挙手は無音で消える。行の「使う所」のモデルを替える（本応答とつなぎは `characters.py`。空のキャラは `L2_LLM_MODEL` と `L2_LLM_FILLER_MODEL`。導入セリフは `characters.py` のつなぎのモデルで作り、空なら `gpt-5.4-mini` で固定。router と意図判定は `L2_LLM_ROUTER_MODEL` と `L2_INTENT_GATE_MODEL`）。提供元が案内している後継は、`spend.py` の価格表の `note` にある
 - `model/unknown/<モデル名>` が WARN: 価格表（`spend.py` の `PRICES`）にない名前。打ち間違いなら直し、新しいモデルなら表に足す
 - `uv run` の `--no-sync` を外すと、実行前の同期で壊れた環境が黙って直り、版の検査が意味を失う
 - `import/anthropic` が FAIL で版は一致している: Windows のパス長の上限。anthropic は名前の長いファイルを含むので、`LongPathsEnabled` が無効なら venv のパスは約 110 文字以内に収める（今の lock の anthropic 2.23.0 で確かめた上限は 117 文字。版が上がると短くなることがある）

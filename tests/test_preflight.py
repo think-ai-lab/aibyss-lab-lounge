@@ -4513,6 +4513,20 @@ class TestModelLifetimeRows:
         preflight._check_models(report, [], today=date(2026, 1, 1))
         assert [r.detail.endswith("使う所: 協働先の上書き") for r in _model_rows(report)] == ([True] if listed else [])
 
+    @pytest.mark.parametrize("filler_on", ["true", "false"])
+    def test_intro_model_is_checked_even_without_fillers(self, filler_on):
+        """導入セリフは、つなぎを無効にしても filler_model で作る。終わると、いつも固定文になる。"""
+        os.environ.update(L2_ENABLE_TOOLS="true", L2_FILLER_ENABLED=filler_on)
+        [row] = self._rows(date(2027, 4, 1))
+        assert "x の導入セリフ" in row.detail
+
+    def test_intro_default_model_is_the_one_the_tool_uses(self):
+        """filler_model が空の話し手の導入セリフは、つなぎの既定とは別のモデルで作る。"""
+        os.environ.update(L2_ENABLE_TOOLS="true", L2_FILLER_ENABLED="false")
+        with patch("lab_lounge.mcp_servers.ask_character.DEFAULT_INTRO_MODEL", self._RETIRING):
+            [row] = self._rows(date(2027, 4, 1), filler="")
+        assert row.detail.endswith("使う所: x の導入セリフ")
+
     def test_disabled_routes_are_not_warned(self):
         """呼ばれないモデルの知らせは、直す必要のないものを直させる。"""
         os.environ.update(L2_FILLER_ENABLED="false", L2_LLM_ROUTER_MODEL="no-such-router",

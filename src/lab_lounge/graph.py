@@ -444,10 +444,11 @@ def _build_agent_graph(
     応答の型の渡し方は、create_agent に選ばせず、ここで決める (選ばせると、langchain の版が持つモデルの表しだいで、
     送る中身が黙って変わる)。
 
-    - ProviderStrategy (API の構造化出力): Gemini と、道具の強制 (tool_choice の any) を受け付けないモデル
+    - ProviderStrategy (API の構造化出力): Gemini 3 以降と、道具の強制 (tool_choice の any) を受け付けないモデル
       (llm.get_model_settings の表)。後者で、型に合わないまま終わった応答 (stop_reason=schema_enforcement_failed) は、
       道具を動かす前に例外にして、フォールバックへ流す
-    - ToolStrategy (型を道具として渡し、必ずどれかを呼ばせる): ほかのモデル
+    - ToolStrategy (型を道具として渡し、必ずどれかを呼ばせる): ほかのモデル。Gemini 3 より前もこちら
+      (道具と API の構造化出力を、1 つの要求で一緒に使えない)
 
     1 つの応答に「ほかのキャラに聞く」が並んでも、声が重ならないように 1 つずつ動かす (agent_middleware)。
 
@@ -508,7 +509,8 @@ def _build_agent_graph(
         from langchain.agents.structured_output import ProviderStrategy, ToolStrategy
 
         native = get_model_settings(model).native_structured_output
-        strategy = ProviderStrategy if native or provider == "google" else ToolStrategy
+        old_gemini = model.removeprefix("models/").startswith(("gemini-1.", "gemini-2."))
+        strategy = ProviderStrategy if native or (provider == "google" and not old_gemini) else ToolStrategy
         kwargs["response_format"] = strategy(response_schema)
         if native:
             from langchain.agents.middleware import wrap_model_call
