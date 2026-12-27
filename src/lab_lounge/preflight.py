@@ -957,21 +957,20 @@ def _check_imports(report: Report, providers: set[str], capture: _LogCapture | N
          - anthropic は名前の長いファイルを含み、LongPathsEnabled=0 の Windows で venv の
            パスが約 117 文字を超えると import が失敗する。版は一致するので _check_versions では
            見えない。router と filler は「パッケージなし」の WARNING で None を返すだけになる
-         - create_react_agent が消えると、協働先がログなしでツールなしの呼び出しへ落ちる
+         - agent_middleware（話し手の道具の動かし方の決まり）が読めないと、話し手の Agent を組み立てられず、
+           道具なしのフォールバックで答え続ける。langchain の口の名前が変わると起きる
     """
     modules = {"openai": ("openai", "langchain_openai"),
                "anthropic": ("anthropic", "langchain_anthropic"),
                "google": ("google.genai", "langchain_google_genai")}
     targets = [name for provider in sorted(providers) for name in modules.get(provider, ())]
     if _is_truthy(os.environ.get("L2_ENABLE_TOOLS")):
-        targets.extend(("langchain.agents", "langchain_tavily", "langgraph.prebuilt"))
+        targets.extend(("langchain.agents", "langchain_tavily", "lab_lounge.agent_middleware"))
 
     failed = False
     for target in targets:
         try:
-            module = importlib.import_module(target)
-            if target == "langgraph.prebuilt":
-                getattr(module, "create_react_agent")
+            importlib.import_module(target)
         except Exception as exc:  # noqa: BLE001 - import の失敗の種類は問わない
             failed = True
             if capture is not None:
@@ -2718,7 +2717,7 @@ def _collab_problems(logs: list[str], target_slug: str) -> list[str]:
     elif any(re.search(r"""導入セリフ生成完了: \[\w+\] \[(?:\{|'|"|\])""", message) for message in logs):
         problems.append("導入セリフが list の repr です")
     if not any(f"Agent 実行完了 [character={target_slug}]" in message for message in logs):
-        # create_react_agent が消えると、ログなしでツールなしの call_llm へ落ちる。
+        # 道具が 1 つも読み込めないと、ログなしでツールなしの call_llm へ落ちる。
         problems.append("協働先が Agent を通っていません")
     if any("Agent 実行失敗" in message for message in logs):
         problems.append("Agent が失敗してフォールバックしました")

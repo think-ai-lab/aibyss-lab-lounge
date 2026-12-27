@@ -30,7 +30,7 @@ logger = logging.getLogger(__name__)
 
 # ─── セッションコンテキスト (contextvars) ────────────────────────────
 # _generation_node がターンごとにセットし、ツール関数が読む。
-# create_react_agent は同一スレッド同期実行のため、thread safety は問題なし。
+# Agent は道具を別のスレッドで動かすが、呼び出しごとに context が写されるので、ここでセットした値が道具から読める。
 
 _stream_id_var: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "retrieve_memory_stream_id", default=None,

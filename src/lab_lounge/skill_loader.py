@@ -131,7 +131,7 @@ def build_skills_prompt(slug: str, skills_dir: Path | None = None, *, as_partner
     共通 Skill + キャラ別 Skill を結合した文字列を返す。
 
     graph.py の _build_agent_graph から呼ばれ、system_prompt と合わせて
-    create_react_agent の prompt に渡される。協働の相手の分は、ask_character.py から
+    create_agent の system_prompt に渡される。協働の相手の分は、ask_character.py から
     as_partner=True で呼ばれる。
 
     Args:

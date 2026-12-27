@@ -401,13 +401,8 @@ def _build_agent_graph(
     Sprint Axis D Block 4: Skills 定義ファイルから行動判断基準を読み込み、
     system_prompt と結合して Agent に注入する。
 
-    Phase 0.5-A フェーズ 8: 旧 ``langgraph.prebuilt.create_react_agent`` (deprecated)
-    から ``langchain.agents.create_agent`` (新 API、LangChain v1) に移行。
-    Anthropic Claude 4.x の "assistant message prefill" 制約と衝突して
-    response_format=Pydantic 利用時に 400 エラーが出ていた問題を解消する。
-    新 API は tool-based structured output (ProviderStrategy) を使うため、
-    Markdown コードブロック / 絵文字 / 装飾文字なしの strict JSON が返る
-    (実測でレイテンシも -15% 短縮)。
+    組み立てには ``langchain.agents.create_agent`` (LangChain v1) を使う。応答の型を付けるので、
+    Markdown のコードブロックや絵文字の混ざらない JSON が返る。
 
     応答の型の渡し方は、create_agent に選ばせず、ここで決める (選ばせると、langchain の版が持つモデルの表しだいで、
     送る中身が黙って変わる)。

@@ -51,7 +51,7 @@ def _run_agent_turn(env, model: str):
 
 
 def _run_collab(env, model: str) -> str:
-    """そのモデルで、協働先の Agent（create_react_agent）を 1 回流す。"""
+    """そのモデルで、協働先の Agent を 1 回流す。"""
     return _run_collaboration_agent(
         question="どう思う？", model=model, provider="anthropic", combined_prompt=_PROMPT,
         character_slug=_SLUG, common=env.common,

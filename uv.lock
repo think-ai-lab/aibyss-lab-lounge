@@ -11,10 +11,7 @@ exclude-newer = "0001-01-01T00:00:00Z" # This has no effect and is included for 
 exclude-newer-span = "P7D"
 
 [manifest]
-constraints = [
-    { name = "av", specifier = "<19" },
-    { name = "langgraph", specifier = "<2" },
-]
+constraints = [{ name = "av", specifier = "<19" }]
 
 [[package]]
 name = "aiofile"

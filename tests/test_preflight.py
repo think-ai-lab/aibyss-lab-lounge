@@ -788,7 +788,7 @@ class TestCollabCheck:
         (["導入セリフ LLM 生成失敗: boom", _COLLAB_OK_LOGS[1]], "導入セリフの生成"),
         ([_COLLAB_OK_LOGS[1]], "固定文"),  # 生成成功のログがない
         (["導入セリフ生成完了: [sakura] [{'type': 'thinking'}]", _COLLAB_OK_LOGS[1]], "repr"),
-        ([_COLLAB_OK_LOGS[0]], "Agent を通っていません"),  # create_react_agent の消失
+        ([_COLLAB_OK_LOGS[0]], "Agent を通っていません"),  # 道具が 1 つも読み込めない
         ([*_COLLAB_OK_LOGS, "Agent 実行失敗 [character=chisame]: 400"], "フォールバック"),
         ([*_COLLAB_OK_LOGS, "導入セリフ TTS 失敗: boom"], "TTS"),
         ([*_COLLAB_OK_LOGS, "ask_character 協働応答 TTS 合成失敗 (chisame): boom"], "TTS"),
@@ -1783,19 +1783,19 @@ class TestImports:
             preflight._check_imports(report, {"openai", "anthropic", "google"})
         assert _status(report, "import").status == "PASS"
 
-    def test_tools_require_create_react_agent(self, isolated):
-        """create_react_agent が消えると、協働先がログなしでツールなしの呼び出しへ落ちる。"""
+    def test_tools_require_the_agent_middleware(self, isolated):
+        """道具の動かし方の決まりが読めないと、話し手の Agent を組み立てられず、道具なしで答え続ける。"""
         os.environ["L2_ENABLE_TOOLS"] = "true"
 
         def fake_import(name):
-            if name == "langgraph.prebuilt":
-                return SimpleNamespace()
+            if name == "lab_lounge.agent_middleware":
+                raise ImportError("cannot import name 'wrap_tool_call'")
             return MagicMock()
 
         report = preflight.Report()
         with patch("importlib.import_module", fake_import):
             preflight._check_imports(report, set())
-        assert _status(report, "import/langgraph.prebuilt").status == "FAIL"
+        assert _status(report, "import/lab_lounge.agent_middleware").status == "FAIL"
 
 
 class TestStaticFindings:
@@ -2808,7 +2808,7 @@ class TestModelsImportsKeys:
             preflight._check_imports(preflight.Report(), {"openai", "anthropic", "google"})
         assert set(seen) == {
             "openai", "langchain_openai", "anthropic", "langchain_anthropic", "google.genai", "langchain_google_genai",
-            "langchain.agents", "langchain_tavily", "langgraph.prebuilt",
+            "langchain.agents", "langchain_tavily", "lab_lounge.agent_middleware",
         }
 
     def test_failed_import_has_no_pass_row(self, isolated):
@@ -4408,7 +4408,7 @@ class TestImportsAndModelsScope:
             os.environ["L2_ENABLE_TOOLS"] = value
 
         def fake_import(name):
-            if name in ("langchain.agents", "langchain_tavily", "langgraph.prebuilt"):
+            if name in ("langchain.agents", "langchain_tavily", "lab_lounge.agent_middleware"):
                 raise ModuleNotFoundError(name)
             return MagicMock()
 
@@ -7040,7 +7040,7 @@ class TestCollabAfterMainFailure:
         assert _status(report, "collab/sakura->chisame").status == "SKIP"
 
     def test_collab_still_runs_when_only_the_target_main_failed(self, isolated, capture, monkeypatch):
-        """協働先は別の Agent（create_react_agent）を通るので、飛ばすと情報が減る。"""
+        """協働先は別の Agent（ask_character の _run_collaboration_agent）を通るので、飛ばすと情報が減る。"""
         _, collab = self._run(monkeypatch, capture, "chisame")
         collab.assert_called_once()
 

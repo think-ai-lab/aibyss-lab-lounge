@@ -118,8 +118,6 @@ exclude-newer = "7 days"
 
 # uv lock が版を選ぶときの上限。間接に入る部品にも効く。上げるときは、横の理由を片付けてから外す。
 constraint-dependencies = [
-    # 協働先が使う create_react_agent は、langgraph 2.0 で消える予定。協働先を create_agent へ乗り換えたら外す。
-    "langgraph<2",
     # faster-whisper 1.2.1 が av.open へ渡す設定（metadata_errors）が、av 19 で無くなった。一緒に入れると、書き起こしが
     # 毎回 TypeError で止まる。直した faster-whisper が出たら外す。
     "av<19",

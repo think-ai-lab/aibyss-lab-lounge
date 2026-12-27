@@ -720,7 +720,7 @@ class TestCollaborationAgentArguments:
         tool.name = "web_search_tool"
         with patch("lab_lounge.graph._load_mcp_tools", return_value=[tool]), \
                 patch("lab_lounge.graph._get_llm_for_agent", return_value=MagicMock()), \
-                patch("langgraph.prebuilt.create_react_agent", return_value=MagicMock()):
+                patch("langchain.agents.create_agent", return_value=MagicMock()):
             yield
 
     def test_provider_and_prompt_reach_run_agent(self, agent_parts):
@@ -772,7 +772,7 @@ class TestCollaborationReplyChecks:
         tool.name = "web_search_tool"
         with patch("lab_lounge.graph._load_mcp_tools", return_value=[tool]), \
                 patch("lab_lounge.graph._get_llm_for_agent", return_value=MagicMock()), \
-                patch("langgraph.prebuilt.create_react_agent", return_value=MagicMock()):
+                patch("langchain.agents.create_agent", return_value=MagicMock()):
             yield
 
     @pytest.mark.parametrize("finish", ["length", "max_tokens", "MAX_TOKENS"])
@@ -820,15 +820,6 @@ class TestCollaborationReplyChecks:
                 patch("lab_lounge.llm.call_llm", return_value=self._result("答えです", "stop")):
             assert _run_collaboration_agent(**self._KWARGS) == "答えです"
 
-    def test_truncated_reply_without_langgraph_is_an_error(self):
-        """langgraph が無い環境の単一ノードの経路も同じ。"""
-        from lab_lounge.mcp_servers.ask_character import _run_collaboration_agent
-
-        with patch.dict("sys.modules", {"langgraph.prebuilt": None}), \
-                patch("lab_lounge.llm.call_llm", return_value=self._result("途中で切れた応", "max_tokens")):
-            with pytest.raises(RuntimeError, match="出力の上限"):
-                _run_collaboration_agent(**self._KWARGS)
-
     @pytest.mark.parametrize("finish", ["length", "refusal"])
     def test_unusable_reply_ends_as_a_silent_failure(self, finish, monkeypatch, mock_bridge_filler_path):
         """上の例外が、_ask_character_impl では「応答を得られませんでした」になり、協働先は話さない。"""
@@ -845,12 +836,37 @@ class TestCollaborationReplyChecks:
                 patch("lab_lounge.mcp_servers.ask_character._generate_intro", return_value="ちさめ、聞かせて"), \
                 patch("lab_lounge.graph._load_mcp_tools", return_value=[tool]), \
                 patch("lab_lounge.graph._get_llm_for_agent", return_value=MagicMock()), \
-                patch("langgraph.prebuilt.create_react_agent", return_value=MagicMock()), \
+                patch("langchain.agents.create_agent", return_value=MagicMock()), \
                 patch("lab_lounge.graph._run_agent", return_value=self._result("途中で切れた応", finish)):
             result = _ask_character_impl("chisame", "質問")
         assert result == f"{get_call_name('mimi', 'chisame')}から応答を得られませんでした"
         assert [c.kwargs.get("speaker") for c in synthesize.call_args_list] == ["mimi"]
         assert [c for c in chunks.call_args_list if c.args[3] == "chisame"] == []
+
+    def test_build_failure_ends_as_a_silent_failure(self, monkeypatch, caplog, mock_bridge_filler_path):
+        """協働先の Agent を組み立てられないとき (ライブラリの更新で引数が変わったなど) も、協働先は話さず、ログに残る。
+
+        WHY: 以前は、組み立ての関数が無いと、何も残さずに道具なしの答えへ替わっていた。点検 (preflight) の協働の行は、
+             このログで失敗に気づく。
+        """
+        monkeypatch.setenv("L2_USE_REAL_TTS", "true")
+        chunks = MagicMock()
+        set_ask_character_context(
+            on_tts_chunk=chunks, tts_output_dir="/tmp/audio", caller_slug="mimi",
+            common={"stream_id": "s1", "session_id": "ss-build-check", "trace_id": "t1"},
+        )
+        tool = MagicMock()
+        tool.name = "web_search_tool"
+        with patch("lab_lounge.tts.synthesize"), \
+                patch("lab_lounge.pipeline._publish_bubble"), \
+                patch("lab_lounge.mcp_servers.ask_character._generate_intro", return_value="ちさめ、聞かせて"), \
+                patch("lab_lounge.graph._load_mcp_tools", return_value=[tool]), \
+                patch("lab_lounge.graph._get_llm_for_agent", return_value=MagicMock()), \
+                patch("langchain.agents.create_agent", side_effect=TypeError("unexpected keyword argument")):
+            result = _ask_character_impl("chisame", "質問")
+        assert result == f"{get_call_name('mimi', 'chisame')}から応答を得られませんでした"
+        assert [c for c in chunks.call_args_list if c.args[3] == "chisame"] == []
+        assert any("ask_character 協働先 Agent 失敗" in r.getMessage() for r in caplog.records)
 
 
 # ─── Phase 0.5-B-β-1 commit 4: target キャラのステータス反映 ────────────

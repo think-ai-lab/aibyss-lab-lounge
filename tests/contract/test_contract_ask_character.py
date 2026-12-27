@@ -4,7 +4,7 @@ ask_character（キャラ間の協働）の往復の契約テスト
 caller（ここではミミ）の Agent が ask_character_tool を呼ぶと、次の順に進む。
 
 1. 道具の中で、caller の filler_model で導入セリフを作る（call_llm。同期）
-2. 協働先（ここではさくら）の Agent を別のスレッドで走らせる（create_react_agent と _run_agent）
+2. 協働先（ここではさくら）の Agent を別のスレッドで走らせる（_run_collaboration_agent）
 3. 協働先の答えを整えて、道具の結果として caller へ返す
 4. caller の Agent が、それを受けて最後の応答を作る
 
