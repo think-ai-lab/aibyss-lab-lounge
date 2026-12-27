@@ -7,7 +7,7 @@ llm.py — LLM アダプタ
   - call_llm() は LLMResult を返す
   - graph.py（ツール無効時の単一ノードと、Agent が失敗した後のフォールバック）と、
     ask_character（導入セリフ）から呼ばれる。直接呼ぶことも想定する
-  - 応答の読み方（extract_text、reason_text）をまとめて持つ
+  - 応答の読み方（extract_text、reason_text、finish_from_metadata）をまとめて持つ
   - モデルごとの送信の設定の表（get_model_settings）を持つ。Agent、つなぎ、ルーターも同じ表を読む
   - Anthropic と OpenAI へ送る HTTP クライアントを作る（open_anthropic、open_openai と、LangChain に渡す
     shared_anthropic_http_client、shared_openai_http_client）。混雑のときに提供元が求める長い待ち時間に、従わないため
@@ -16,7 +16,8 @@ llm.py — LLM アダプタ
   - 本文: extract_text で、content の text のブロックだけをつなぐ（thinking などは読まない。None は空文字）
   - 終わった理由（finish_reason）: response_metadata の finish_reason、無ければ stop_reason（Anthropic）、
     どちらも無ければ "stop"。値は各社の綴りのまま（OpenAI: stop / length、Anthropic: end_turn / max_tokens /
-    refusal、Gemini: STOP / MAX_TOKENS / SAFETY）。OpenAI の拒否（message.refusal）だけは "refusal" に読み替える
+    refusal、Gemini: STOP / MAX_TOKENS / SAFETY）。OpenAI の拒否（message.refusal）だけは "refusal" に読み替える。
+    OpenAI の Responses API は状態の名前しか入れないので、LangChain がそろえた綴りで読む（finish_from_metadata）
 
 【拡張方法】
   provider を追加する場合は _PROVIDERS ディクショナリに関数を登録する。
@@ -514,11 +515,36 @@ def reason_text(value: Any) -> str | None:
     return text or None
 
 
-def _finish_reason(response: Any) -> str:
-    """LangChain の AIMessage から、応答が終わった理由を読む。
+# OpenAI の Responses API が、終わった理由の代わりに返す、応答の状態の名前。
+_RESPONSES_STATUSES = frozenset({"completed", "incomplete", "failed", "cancelled", "in_progress", "queued"})
 
-    OpenAI と Gemini は finish_reason、Anthropic（langchain-anthropic）は stop_reason にだけ入れる。
-    以前は finish_reason だけを読んでいたので、Anthropic は max_tokens で切れても常に "stop" になっていた。
+
+def finish_from_metadata(metadata: Any) -> str | None:
+    """LangChain の応答の response_metadata から、終わった理由を読む。
+
+    OpenAI と Gemini は finish_reason、Anthropic（langchain-anthropic）は stop_reason にだけ入れる。値は各社の綴りのまま。
+
+    OpenAI の Responses API（GPT-6 の世代の Agent）では、finish_reason に状態の名前（completed / incomplete）が入る。
+    そのときだけ、LangChain がそろえた綴り（normalized_finish_reason。stop / tool_call / length / refusal /
+    content_filter など）を返す。
+    WHY: 状態の名前では、出力の上限で切れた応答も、断られた応答も見分けられない。切れた答えがそのまま声になり、
+         断られた要求を同じモデルへ送り直してしまう。
+    WHY ほかの応答では、そろえた綴りを使わない: 理由を見分ける一覧（graph._TRUNCATED_FINISH など）と過去のログが、
+         各社の綴りで書いてある。
+
+    Returns:
+        終わった理由。読めなければ None
+    """
+    if not isinstance(metadata, dict):
+        return None
+    reason = reason_text(metadata.get("finish_reason")) or reason_text(metadata.get("stop_reason"))
+    if reason in _RESPONSES_STATUSES:
+        return reason_text(metadata.get("normalized_finish_reason")) or reason
+    return reason
+
+
+def _finish_reason(response: Any) -> str:
+    """LangChain の AIMessage から、応答が終わった理由を読む（読み方は finish_from_metadata）。
 
     OpenAI の拒否は finish_reason が stop のまま、拒否の文が message.refusal（LangChain では
     additional_kwargs["refusal"]）に入る。これだけは "refusal" に読み替える（Anthropic の stop_reason と同じ綴り）。
@@ -530,10 +556,7 @@ def _finish_reason(response: Any) -> str:
     extra = getattr(response, "additional_kwargs", None)
     if isinstance(extra, dict) and isinstance(extra.get("refusal"), str) and extra["refusal"]:
         return "refusal"
-    meta = getattr(response, "response_metadata", None)
-    if not isinstance(meta, dict):
-        return "stop"
-    return reason_text(meta.get("finish_reason")) or reason_text(meta.get("stop_reason")) or "stop"
+    return finish_from_metadata(getattr(response, "response_metadata", None)) or "stop"
 
 
 def read_sdk_reply(provider: str, resp: Any) -> tuple[str, str]:

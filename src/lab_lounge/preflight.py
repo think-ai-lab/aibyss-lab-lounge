@@ -2112,6 +2112,8 @@ def _api_kind(metadata: dict[str, Any]) -> str:
 
 def _summarize_agent_result(result: dict[str, Any]) -> dict[str, Any]:
     """agent.invoke の結果から、判定に使う値だけを取り出す。本文は長さしか残さない。"""
+    from .llm import finish_from_metadata
+
     structured = result.get("structured_response")
     response = getattr(structured, "response", None)
     if isinstance(structured, dict):
@@ -2138,7 +2140,7 @@ def _summarize_agent_result(result: dict[str, Any]) -> dict[str, Any]:
         "output_tokens": output_tokens,
         "steps": len(ai_messages),
         "tools": tools,
-        "finish": last_metadata.get("finish_reason") or last_metadata.get("stop_reason") or "",
+        "finish": finish_from_metadata(last_metadata) or "",
         "api": _api_kind(last_metadata),
     }
 

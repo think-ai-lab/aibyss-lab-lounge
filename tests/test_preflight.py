@@ -3265,6 +3265,13 @@ class TestTruncation:
         )
         assert any("切れました" in p for p in preflight._agent_problems(summary, []))
 
+    def test_responses_api_status_is_read_as_the_reason(self):
+        """OpenAI の Responses API は、終わった理由の欄に状態の名前を入れる。切れた応答を合格にしない。"""
+        result = _agent_result(SimpleNamespace(response="x"), finish="incomplete")
+        result["messages"][-1].response_metadata["normalized_finish_reason"] = "length"
+        summary = preflight._summarize_agent_result(result)
+        assert any("切れました" in p for p in preflight._agent_problems(summary, []))
+
     def test_judged_on_the_last_step_and_tokens_add_up(self):
         summary = preflight._summarize_agent_result(
             _agent_result(SimpleNamespace(response="x"), finishes=["tool_calls", "length"]),

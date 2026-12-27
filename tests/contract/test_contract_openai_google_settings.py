@@ -7,6 +7,7 @@ L2 は表で送る中身を決めるので、characters.py のモデル名を書
 
 - 道具つきの Agent: 道具の往復をはさんで答えまで通る。考えた跡が、次の要求へそのまま入る
 - 道具なしの呼び出し（フォールバックと導入セリフの call_llm、つなぎ）: 考える量を送る
+- Responses API の終わり方: 途中で切れた答えを声にせず、断られた要求を送り直さない
 - 表にないモデルには、今までどおりの中身だけを送る
 
 表の中身は、実装の表を読まずにここへ書き写している。実装の表を書き換えたら、ここも赤くなる。
@@ -15,6 +16,7 @@ L2 は表で送る中身を決めるので、characters.py のモデル名を書
 from __future__ import annotations
 
 import json
+import logging
 import warnings
 
 import pytest
@@ -109,6 +111,53 @@ def test_gpt_6_single_calls_send_the_effort(fake_llm, monkeypatch, model):
         assert request.route.endswith("/chat/completions")
         assert request.body["reasoning_effort"] == _OPENAI[model]
         assert "temperature" not in request.body
+
+
+_CUT = [
+    pytest.param([{"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "fake"}], id="only-thinking"),
+    pytest.param([{
+        "type": "message", "id": "msg_1", "role": "assistant", "status": "incomplete",
+        "content": [{"type": "output_text", "text": "本文の途中で切れ", "annotations": []}],
+    }], id="half-text"),
+    pytest.param([{
+        "type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "MimiResponse",
+        "arguments": '{"response": "本文の途中で切れ', "status": "incomplete",
+    }], id="half-tool-call"),
+]
+
+
+@pytest.mark.parametrize("output", _CUT)
+def test_gpt_6_reply_cut_by_the_limit_goes_to_the_fallback(agent_env, caplog, output):
+    """出力の上限で切れた応答は、途中まで本文があっても声にせず、フォールバックの答えを使う。
+
+    WHY: Responses API は、切れた応答でも、終わった理由の欄に状態の名前（incomplete）しか入れない。
+    """
+    caplog.set_level(logging.INFO, logger="lab_lounge.graph")
+    agent_env.llm.script("gpt-6.2-sol", [("responses_cut", {"output": output})])
+    agent_env.llm.scene("openai", "ok", text="フォールバックです")
+
+    result = graph.run_graph(
+        "やあ", model="gpt-6.2-sol", provider="openai", system_prompt=_PROMPT, character_slug="mimi", common=agent_env.common,
+    )
+
+    assert result.text == "フォールバックです"
+    agent_request, fallback = agent_env.llm.requests_for("openai", "gpt-6.2-sol")
+    assert agent_request.route.endswith("/responses") and "tools" not in fallback.body
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("finish=length" in m for m in messages), "ステップの記録に、切れたことが出ていない"
+    assert not any(m.startswith("Agent 実行完了 ") for m in messages)
+
+
+def test_gpt_6_refusal_is_not_sent_again(agent_env):
+    """断られた応答は拒否として扱い、同じモデルへ送り直さない。"""
+    agent_env.llm.scene("openai", "refusal")
+
+    result = graph.run_graph(
+        "やあ", model="gpt-6.2-sol", provider="openai", system_prompt=_PROMPT, character_slug="mimi", common=agent_env.common,
+    )
+
+    assert result.degraded == "refusal"
+    assert len(agent_env.llm.requests_for("openai", "gpt-6.2-sol")) == 1
 
 
 # ─── Gemini ───────────────────────────────────────────────────────

@@ -36,11 +36,11 @@ from .llm import (
     LLMResult,
     call_llm,
     extract_text,
+    finish_from_metadata,
     get_llm_max_output_tokens,
     get_llm_timeout_config,
     get_model_settings,
     get_prompt_cache_ttl,
-    reason_text,
     shared_anthropic_http_client,
     shared_openai_http_client,
 )
@@ -694,11 +694,8 @@ def _extract_llm_usage(response: Any) -> dict[str, Any]:
                 info["output"] = legacy.get("output_tokens") or legacy.get("completion_tokens") or 0
 
         meta = getattr(message, "response_metadata", None) or {}
-        # finish: OpenAI Chat / Gemini は finish_reason、Anthropic は stop_reason。
-        # OpenAI Responses API はどちらも持たず status ("completed" / "incomplete") のみ。
-        info["finish"] = (
-            meta.get("finish_reason") or meta.get("stop_reason") or meta.get("status")
-        )
+        # status は、終わった理由を入れない形 (古い langchain-openai の Responses API) のための控え。
+        info["finish"] = finish_from_metadata(meta) or meta.get("status")
         # モデル名: OpenAI / Anthropic は model_name、Gemini は model_version (model_name の版もある)。
         info["model"] = meta.get("model_name") or meta.get("model_version") or meta.get("model")
         if info["model"] is None:
@@ -1243,18 +1240,16 @@ def _last_ai_message(messages: Any) -> Any:
 
 
 def _message_finish(msg: Any) -> str | None:
-    """AI メッセージの終わった理由 (finish_reason、無ければ Anthropic の stop_reason)。読めなければ None。"""
-    meta = getattr(msg, "response_metadata", None)
-    if not isinstance(meta, dict):
-        return None
-    return reason_text(meta.get("finish_reason")) or reason_text(meta.get("stop_reason"))
+    """AI メッセージの終わった理由 (読み方は llm.finish_from_metadata)。読めなければ None。"""
+    return finish_from_metadata(getattr(msg, "response_metadata", None))
 
 
 def _message_refused(msg: Any) -> bool:
     """AI メッセージが拒否かどうか。
 
     拒否の形: Anthropic は stop_reason=refusal、Gemini は finish_reason=SAFETY など、
-    OpenAI は finish_reason が stop のまま additional_kwargs["refusal"] に拒否の文が入る。
+    OpenAI は finish_reason が stop のまま additional_kwargs["refusal"] に拒否の文が入る
+    (Responses API では、LangChain がそろえた綴りが refusal になる)。
     """
     if msg is None:
         return False

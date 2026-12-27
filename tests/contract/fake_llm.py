@@ -261,6 +261,13 @@ def _openai_empty_length(req: RecordedRequest) -> Reply:
     return reply
 
 
+def _openai_responses_cut(req: RecordedRequest, *, output: list[dict[str, Any]]) -> Reply:
+    """出力の上限で切れた Responses の応答を返す（status が incomplete）。output は、そこまでに出た項目。"""
+    reply = _openai_text(req)
+    reply.body.update(status="incomplete", incomplete_details={"reason": "max_output_tokens"}, output=output)
+    return reply
+
+
 def _openai_refusal(req: RecordedRequest) -> Reply:
     """安全上の理由で応答を拒んだ応答を返す（content が null で、message.refusal に拒否の文）。
 
@@ -600,6 +607,7 @@ SCENES: dict[str, dict[str, Callable[..., Reply]]] = {
         "tool_calls": _scene_tool_calls("openai"),
         "thinking_tool_call": _openai_after_reasoning(_scene_tool_call("openai")),
         "empty_length": _openai_empty_length,
+        "responses_cut": _openai_responses_cut,
         "refusal": _openai_refusal,
         "embedding": _openai_embedding,
         "transcription": _openai_transcription,
