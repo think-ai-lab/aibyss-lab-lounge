@@ -380,6 +380,16 @@ def google_response_schema(req: RecordedRequest) -> dict[str, Any] | None:
     return config.get("responseJsonSchema") or config.get("responseSchema") or {}
 
 
+def google_thinking_level(req: RecordedRequest) -> str | None:
+    """Gemini の要求に書かれた考える量（大文字）を返す。無ければ None。
+
+    google-genai は、generationConfig の中のここだけを thinking_level の綴りで送る。実 API は、どちらの綴りも読む。
+    """
+    thinking = (req.body.get("generationConfig") or {}).get("thinkingConfig") or {}
+    level = thinking.get("thinkingLevel") or thinking.get("thinking_level")
+    return str(level).upper() if level else None
+
+
 def anthropic_response_schema(req: RecordedRequest) -> dict[str, Any] | None:
     """Anthropic の要求が構造化出力（ProviderStrategy、output_config.format）なら、その JSON Schema を返す。"""
     form = (req.body.get("output_config") or {}).get("format") or {}
@@ -519,6 +529,33 @@ def _anthropic_after_thinking(scene: Callable[..., Reply]) -> Callable[..., Repl
     return wrapped
 
 
+def _openai_after_reasoning(scene: Callable[..., Reply]) -> Callable[..., Reply]:
+    """場面の応答の先頭に、考えた跡（reasoning の項目）を足した場面を作る。Responses の要求だけに使える。
+
+    store=False で送ると、実 API は考えの中身を暗号（encrypted_content）で返し、次の要求に積み直すことを求める。
+    """
+
+    def wrapped(req: RecordedRequest, *, encrypted: str = "fake-encrypted", **params: Any) -> Reply:
+        reply = scene(req, **params)
+        reply.body["output"].insert(
+            0, {"type": "reasoning", "id": "rs_fake", "summary": [], "encrypted_content": encrypted},
+        )
+        return reply
+
+    return wrapped
+
+
+def _google_signed(scene: Callable[..., Reply]) -> Callable[..., Reply]:
+    """場面の応答の最初の部品に、考えた跡の署名（thoughtSignature。base64）を付けた場面を作る。"""
+
+    def wrapped(req: RecordedRequest, *, signature: str = "ZmFrZQ==", **params: Any) -> Reply:
+        reply = scene(req, **params)
+        reply.body["candidates"][0]["content"]["parts"][0]["thoughtSignature"] = signature
+        return reply
+
+    return wrapped
+
+
 def _anthropic_schema_enforcement_failed(
     req: RecordedRequest, *, text: str = "", tool: tuple[str, dict[str, Any]] | None = None,
 ) -> Reply:
@@ -561,6 +598,7 @@ SCENES: dict[str, dict[str, Callable[..., Reply]]] = {
         "text": _openai_text,
         "tool_call": _scene_tool_call("openai"),
         "tool_calls": _scene_tool_calls("openai"),
+        "thinking_tool_call": _openai_after_reasoning(_scene_tool_call("openai")),
         "empty_length": _openai_empty_length,
         "refusal": _openai_refusal,
         "embedding": _openai_embedding,
@@ -572,6 +610,7 @@ SCENES: dict[str, dict[str, Callable[..., Reply]]] = {
         "text": _google_text,
         "tool_call": _scene_tool_call("google"),
         "tool_calls": _scene_tool_calls("google"),
+        "thinking_tool_call": _google_signed(_scene_tool_call("google")),
         "max_tokens_no_text": _google_max_tokens_no_text,
         "safety": _google_safety,
         "http_error": _http_error("google"),
@@ -640,8 +679,44 @@ _ANTHROPIC_MODEL_RULES: dict[str, _ModelRules] = {
 }
 
 
+# GPT-6 の世代が受け付ける、考える量。モデル名の先頭で引く。
+# 公式（2026-12-27 に読んだ、モデルごとの資料。送って確かめていない。400 の文は、形だけを真似て作った）
+_GPT_6_EFFORTS: dict[str, frozenset[str]] = {
+    "gpt-6.3-astra": frozenset({"low", "medium", "high", "xhigh", "max"}),
+    "gpt-6.2-sol": frozenset({"low", "medium", "high", "xhigh", "max"}),
+    "gpt-6.1-terra": frozenset({"none", "low", "medium", "high", "xhigh", "max"}),
+    "gpt-6-luna": frozenset({"none", "low", "medium", "high", "xhigh", "max"}),
+}
+
+
+def _openai_rejection(req: RecordedRequest) -> Reply | None:
+    """GPT-6 の世代の拒否。受け付けない考える量と、Chat Completions での道具（Luna が考えないときだけ通る）。"""
+    model, body = req.model or "", req.body
+    efforts = next((e for prefix, e in _GPT_6_EFFORTS.items() if model.startswith(prefix)), None)
+    if efforts is None:
+        return None
+    chat = req.route.endswith("/chat/completions")
+    effort = body.get("reasoning_effort") if chat else (body.get("reasoning") or {}).get("effort")
+    if effort is not None and effort not in efforts:
+        return Reply(400, _error_body("openai", 400, f"Unsupported reasoning effort for this model: {effort}"))
+    if chat and body.get("tools") and not (model.startswith("gpt-6-luna") and effort == "none"):
+        return Reply(400, _error_body("openai", 400, "Tool calling requires the Responses API for this model."))
+    return None
+
+
+def _google_rejection(req: RecordedRequest) -> Reply | None:
+    """Gemini 4 Neon の拒否。考える量の minimal を受け付けない（公式。送って確かめていない）。"""
+    if (req.model or "").startswith("gemini-4-neon") and google_thinking_level(req) == "MINIMAL":
+        return Reply(400, _error_body("google", 400, "Thinking level MINIMAL is not supported for this model."))
+    return None
+
+
 def official_rejection(req: RecordedRequest) -> Reply | None:
     """公式の拒否の規則に当たれば 400 の応答を、当たらなければ None を返す。"""
+    if req.provider == "openai":
+        return _openai_rejection(req)
+    if req.provider == "google":
+        return _google_rejection(req)
     if req.provider != "anthropic":
         return None
     body = req.body

@@ -119,7 +119,7 @@ def _get_llm_for_agent(provider: str, model: str):
     except がフォールバック (単一ノード) へ流して配信が自力復帰する。値は env で調整可能。
     ただし OpenAI の Agent だけは再試行しない (下の分岐の WHY を参照)。
 
-    Anthropic のモデルごとの設定 (考える量、考えない設定) は llm.get_model_settings の表に従う。協働先の
+    モデルごとの設定 (考える量、考えない設定、OpenAI の道の選び方) は llm.get_model_settings の表に従う。協働先の
     Agent (ask_character) もこの関数でモデルを作るので、同じ設定になる。
     """
     timeout, max_retries = get_llm_timeout_config("agent")
@@ -132,13 +132,10 @@ def _get_llm_for_agent(provider: str, model: str):
         from langchain_google_genai import ChatGoogleGenerativeAI
         # google genai は max_retries=0 を「デフォルト(5 回)」と解釈するため、
         # 0 を避けて最低 1 を渡す (明示的に有限回へ抑える)。
-        # WHY temperature を書く: langchain-google-genai 4.2.1 は、指定が無いと Gemini 3 に 1.0 を埋めて送っていた。
-        # 4.3 から埋めなくなったので、ライブラリの版で送る中身が変わらないように、ここで決める。
-        # Gemini 4 系へ替えるときは、llm._call_google の同じ値と一緒に外す (4 系はこの値を使わず、Google は今後
-        # 400 にすると案内している。4.6 は、4 系への要求からはこの値を自分で除いて UserWarning を出す)。
+        # temperature と考える量は、llm._call_google と同じく、モデルごとの設定で決める。
         kwargs: dict[str, Any] = {
             "model": model, "timeout": timeout, "max_retries": max(1, max_retries),
-            "temperature": 1.0,
+            **get_model_settings(model).google_options(),
         }
         if max_out is not None:
             kwargs["max_output_tokens"] = max_out
@@ -148,7 +145,7 @@ def _get_llm_for_agent(provider: str, model: str):
         kwargs = {"model": model, "timeout": timeout, "max_retries": max_retries}
         if max_out is not None:
             kwargs["max_tokens"] = max_out
-        # モデルごとの設定。表にないモデルでは何も足さない。
+        # 表にないモデルでは何も足さない。
         kwargs.update(get_model_settings(model).request_options())
         # http_client: 混雑のときに提供元が求める長い待ち時間に、従わないため (llm._drop_long_retry_after)。
         return ChatAnthropic(http_client=shared_anthropic_http_client(), **kwargs)
@@ -159,17 +156,20 @@ def _get_llm_for_agent(provider: str, model: str):
         # step 15 回のうち 4 回が 40 秒超)。同じ入力で再試行しても同じように考え続けるので、時間切れ (40 秒) の後の
         # 再試行は待ちを延ばすだけ (最悪 約 85 秒 → 約 45 秒)。時間切れは 40 秒のまま (後継の候補の道具の後の step が
         # 34 秒まであったので、縮めると普段の答えを切る)。ほかの提供元と、フォールバック (llm.call_llm) の再試行は今のまま。
-        kwargs = {"model": model, "timeout": timeout, "max_retries": 0}
+        # GPT-6 の世代は、Responses API で、考える量を付けて呼ぶ (openai_agent_options。表にないモデルでは空)。
+        kwargs = {
+            "model": model, "timeout": timeout, "max_retries": 0,
+            **get_model_settings(model).openai_agent_options(),
+        }
         if max_out is not None:
             kwargs["max_tokens"] = max_out
-        # NOTE: ここでは reasoning_effort を付与しない。
+        # NOTE: 表にないモデル (gpt-5.5 など) には、reasoning_effort を付与しない。
         # gpt-5.5 は「function tools + reasoning_effort」の組合せを /v1/chat/completions で
         # 拒否する (400 BadRequest、要 /v1/responses。実走 run_loop_20260531_193332 で観測)。
         # Agent は必ず bind_tools するため、ここで reasoning_effort を付けると毎回 400 →
         # フォールバック (ツールなし) に落ち、ask_character が一切呼ばれなくなる regression に
-        # なる。reasoning_effort はツールを使わない経路 (llm._call_openai = フォールバック /
-        # 導入セリフ) でのみ適用する。Agent 経路で推論を抑えたい場合は Responses API
-        # (use_responses_api=True) への移行が必要 (別途検討)。
+        # なる。gpt-5.5 の reasoning_effort は、ツールを使わない経路 (llm._call_openai =
+        # フォールバック / 導入セリフ) でのみ適用する。
         # http_client: Anthropic と同じ理由。今は再試行しないので待つことは無いが、回数を戻したときに抜けないように渡す。
         return ChatOpenAI(http_client=shared_openai_http_client(), http_socket_options=(), **kwargs)
 

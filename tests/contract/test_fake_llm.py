@@ -121,6 +121,34 @@ def test_new_models_reject_what_the_real_api_rejects(fake_llm, extra, sonnet_55,
             assert reply["error"]["message"].startswith(expected), (model, reply)
 
 
+_TOOLS = {"tools": [{"type": "function", "function": {"name": "t", "parameters": {"type": "object"}}}]}
+
+
+@pytest.mark.parametrize("path, model, extra, expected", [
+    ("/v1/chat/completions", "gpt-6.2-sol", {"reasoning_effort": "low"}, 200),
+    ("/v1/chat/completions", "gpt-6.2-sol", {"reasoning_effort": "none"}, 400),
+    ("/v1/chat/completions", "gpt-6.2-sol", {"reasoning_effort": "low", **_TOOLS}, 400),
+    ("/v1/chat/completions", "gpt-6-luna", {"reasoning_effort": "none", **_TOOLS}, 200),
+    ("/v1/chat/completions", "gpt-6-luna", _TOOLS, 400),
+    ("/v1/chat/completions", "gpt-5.5", {"reasoning_effort": "none", **_TOOLS}, 200),
+    ("/v1/responses", "gpt-6.3-astra", {"reasoning": {"effort": "none"}}, 400),
+    ("/v1/responses", "gpt-6.3-astra", {"reasoning": {"effort": "low"}, **_TOOLS}, 200),
+    ("/v1beta/models/gemini-4-neon:generateContent", None,
+     {"generationConfig": {"thinkingConfig": {"thinking_level": "MINIMAL"}}}, 400),
+    ("/v1beta/models/gemini-4-neon:generateContent", None,
+     {"generationConfig": {"thinkingConfig": {"thinkingLevel": "low"}}}, 200),
+    ("/v1beta/models/gemini-helium:generateContent", None,
+     {"generationConfig": {"thinkingConfig": {"thinkingLevel": "minimal"}}}, 200),
+])
+def test_openai_and_gemini_rules_follow_the_documents(fake_llm, path, model, extra, expected):
+    """受け付けない考える量と、Chat Completions での道具だけが 400 になる（どれも公式の資料から）。"""
+    body = {"contents": [{"role": "user", "parts": [{"text": "hi"}]}]} if model is None else {"model": model}
+    if path.endswith("/completions"):
+        body["messages"] = [{"role": "user", "content": "hi"}]
+
+    assert _post(fake_llm.url, path, {**body, **extra}, {}) == expected
+
+
 def test_ok_answers_the_anthropic_output_format_with_required_values(fake_llm):
     """output_config.format（json_schema）の要求には、必須の項目だけの JSON の本文で答える。"""
     fake_llm.scene("anthropic", "ok", text="こんにちは")

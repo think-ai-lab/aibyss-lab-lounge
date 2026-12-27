@@ -8,7 +8,7 @@ llm.py — LLM アダプタ
   - graph.py（ツール無効時の単一ノードと、Agent が失敗した後のフォールバック）と、
     ask_character（導入セリフ）から呼ばれる。直接呼ぶことも想定する
   - 応答の読み方（extract_text、reason_text）をまとめて持つ
-  - Anthropic のモデルごとの送信の設定の表（get_model_settings）を持つ。Agent、つなぎ、ルーターも同じ表を読む
+  - モデルごとの送信の設定の表（get_model_settings）を持つ。Agent、つなぎ、ルーターも同じ表を読む
   - Anthropic と OpenAI へ送る HTTP クライアントを作る（open_anthropic、open_openai と、LangChain に渡す
     shared_anthropic_http_client、shared_openai_http_client）。混雑のときに提供元が求める長い待ち時間に、従わないため
 
@@ -77,8 +77,9 @@ def get_llm_reasoning_effort() -> str | None:
     深い推論は不要なので、reasoning_effort を下げて推論時間そのものを抑える
     (max_tokens は出力量しか抑えないため、推論時間ストールには効かない。本設定が補完する)。
 
-    対象は OpenAI provider のみ (anthropic/google は別機構)。現状 OpenAI 側は gpt-5 系
-    (gpt-5.5 / gpt-5.4-mini / gpt-5.4-nano) のみで、いずれも reasoning_effort に対応する。
+    対象は OpenAI provider のみ (anthropic/google は別機構)。今のキャラが使う gpt-5 系
+    (gpt-5.5 / gpt-5.4-mini / gpt-5.4-nano) は、いずれも reasoning_effort に対応する。
+    モデルごとの設定の表 (get_model_settings) に行があるモデル (GPT-6 の世代) では、表の値を使う。
 
     Returns:
         L2_LLM_REASONING_EFFORT の値 (既定 "low")。空文字 = 設定しない (None、モデル既定に従う)。
@@ -281,27 +282,58 @@ def shared_openai_http_client() -> Any:
 
 @dataclass(frozen=True)
 class ModelSettings:
-    """Anthropic のモデル 1 つへ送る設定。表（_MODEL_SETTINGS）の 1 行。
+    """モデル 1 つへ送る設定。表（_MODEL_SETTINGS）の 1 行。
 
     何も書かない ModelSettings() は「表にないモデル」を表し、送る中身を何も変えない。
+    要求に足す引数は、提供元ごとの関数で作る: request_options（Anthropic）、openai_agent_options（OpenAI の
+    道具つきの Agent）、google_options（LangChain の Gemini）。
 
     Attributes:
-        effort:                   考える量（output_config.effort）。None なら送らない
-        thinking_type:            考えない設定（thinking の type）。None なら thinking を送らない
-        native_structured_output: Agent の応答の型を、API の構造化出力（langchain の ProviderStrategy）で渡すか。
-                                  False なら create_agent に任せる（Anthropic では、型を道具として渡し、
-                                  道具を必ず使わせる形になる）
+        effort:                   考える量。Anthropic は output_config.effort、OpenAI は reasoning の effort、
+                                  Gemini は thinking_level。None なら送らない
+        thinking_type:            （Anthropic）考えない設定（thinking の type）。None なら thinking を送らない
+        native_structured_output: （Anthropic）Agent の応答の型を、API の構造化出力（langchain の ProviderStrategy）で
+                                  渡すか。False なら、型を道具として渡し、道具を必ず使わせる
         extra_output_tokens:      考える分として、出力の上限に足す量。読むのは、上限を小さく決めている
                                   つなぎの言葉（filler._call_filler_llm）だけ
+        responses_api:            （OpenAI）道具つきの Agent を、Responses API で呼ぶか
+        fixed_sampling:           （Gemini）temperature を変えられないモデルか。True なら送らない
     """
 
     effort: str | None = None
     thinking_type: str | None = None
     native_structured_output: bool = False
     extra_output_tokens: int = 0
+    responses_api: bool = False
+    fixed_sampling: bool = False
+
+    def openai_agent_options(self) -> dict[str, Any]:
+        """道具つきの ChatOpenAI に足す引数を返す。Responses API を使わないモデルは空。
+
+        WHY 部品に選ばせない: langchain-openai は、名前が gpt-6 で始まり道具があると、自分で Responses API に替える。
+             名前の表は部品の版で変わりうるので、L2 で決めて書く。考える量と store は、部品も書かない。
+        WHY store=False: 書かないと、会話が OpenAI の側に残る。False なら考えの跡は暗号のまま応答に入り、
+             LangChain が道具の後の要求へ積み直すので、考えの続きは失われない。
+        """
+        if not self.responses_api:
+            return {}
+        return {"use_responses_api": True, "store": False, "reasoning": {"effort": self.effort}}
+
+    def google_options(self) -> dict[str, Any]:
+        """ChatGoogleGenerativeAI に足す引数を返す。表にないモデルは temperature=1.0 だけ。
+
+        WHY temperature を必ず書く: 書かないときに送る値を、langchain-google-genai が、版と、知っているモデルの表で
+             決める（4.2.1 は Gemini 3 に 1.0 を埋め、4.3 からは埋めない。4.6 は、知らない名前に 0.7 を埋める）。
+             部品の版で送る中身が変わらないように、ここで決める。
+        WHY None: 3.5 Flash-Lite と Gemini 4 の世代は、この値を無視する。None と書くと、部品の既定の値も送られない。
+        """
+        options: dict[str, Any] = {"temperature": None if self.fixed_sampling else 1.0}
+        if self.effort is not None:
+            options["thinking_level"] = self.effort
+        return options
 
     def request_options(self) -> dict[str, Any]:
-        """要求に足す引数を返す。ChatAnthropic にも、SDK の messages.create にも、そのまま渡せる。
+        """Anthropic への要求に足す引数を返す。ChatAnthropic にも、SDK の messages.create にも、そのまま渡せる。
 
         WHY LangChain の reasoning_effort を使わない: 使うと、書いていない
         thinking={"type": "adaptive", "display": "summarized"} まで LangChain が足す。
@@ -317,9 +349,9 @@ class ModelSettings:
         return options
 
 
-# モデルごとの設定の表。鍵は API に渡すモデル名で、完全に一致したときだけ使う（この 3 つに日付つきの名前はない）。
-# どの行も、2026-12-24 に実 API で受け付けられた形。
+# モデルごとの設定の表。鍵は API に渡すモデル名で、完全に一致したときだけ使う（どれも、日付つきの名前はない）。
 #
+# ── Anthropic ──（どの行も、2026-12-24 に実 API で受け付けられた形）
 # WHY モデルごとに書く: 考えない設定の形と、道具を必ず使わせる指定（tool_choice の any）を受け付けるかが、
 #     同じ世代でも違い、合わない形は 400 で拒まれる。拒まれると、つなぎの言葉も Agent も落ちる。
 #       - Sonnet 5.5: between_tools だけを受け付ける（disabled は 400）。道具の強制は 400
@@ -334,6 +366,14 @@ class ModelSettings:
 # WHY Sonnet 5.6 だけ出力の上限に足す: 考えるのを切れず、考えた分も上限に入る。つなぎの言葉の上限は 150 で、
 #     長く考えた回は、途中で切れた文がそのまま声になる（つなぎは、本文があれば切れていても使う）。
 #     1,024 は公式の目安。上限を広げるだけなので、短く済んだ回の時間と費用は変わらない。
+#
+# ── OpenAI（GPT-6 の世代）と Gemini ──（公式の資料と偽のサーバで決めた形。実 API にはまだ流していない。2026-12-27）
+# WHY 書く: 書かないと、GPT-6 の Terra と Luna は medium、Gemini 4 の世代は high で考え、答えが遅くなる。
+#     考えた分も出力の上限に入るので、上限の小さいつなぎの言葉は、本文が出る前に切れうる。
+# WHY Luna は考えない（none）: つなぎと導入セリフの候補なので、早さをとる。Sol と Astra は none を受け付けない。
+# WHY GPT-6 の Agent は Responses API: 公式の案内が、道具の呼び出しをここに寄せている（Sol は、ほかの道では断る）。
+#     Luna は Chat Completions でも通るが、送り方と、終わり方の読み方が 2 通りにならないように、そろえる。
+# WHY Gemini 3.5 Flash-Lite にも書く: 既定と同じ値だが、提供元が既定を上げると、つなぎの上限（150）を考える分で使い切る。
 _MODEL_SETTINGS: dict[str, ModelSettings] = {
     "claude-sonnet-5-5": ModelSettings(
         effort="low", thinking_type="between_tools", native_structured_output=True,
@@ -342,16 +382,23 @@ _MODEL_SETTINGS: dict[str, ModelSettings] = {
     "claude-sonnet-5-6": ModelSettings(
         effort="low", native_structured_output=True, extra_output_tokens=1024,
     ),
+    "gpt-6.3-astra": ModelSettings(effort="low", responses_api=True),
+    "gpt-6.2-sol": ModelSettings(effort="low", responses_api=True),
+    "gpt-6.1-terra": ModelSettings(effort="low", responses_api=True),
+    "gpt-6-luna": ModelSettings(effort="none", responses_api=True),
+    "gemini-4-neon": ModelSettings(effort="low", fixed_sampling=True),
+    "gemini-helium": ModelSettings(effort="low", fixed_sampling=True),
+    "gemini-3.5-flash-lite": ModelSettings(effort="minimal", fixed_sampling=True),
 }
 
 _NO_MODEL_SETTINGS = ModelSettings()
 
 
 def get_model_settings(model: str) -> ModelSettings:
-    """モデル名から、送信の設定を引く。Anthropic へ送る 5 つの所が、同じ表を読むための口。
+    """モデル名から、送信の設定を引く。LLM へ送る所が、同じ表を読むための口。
 
-    読む所: llm._call_anthropic、graph._get_llm_for_agent（協働先の Agent も使う）、graph._build_agent_graph、
-    filler._call_filler_llm、router._call_router_llm。
+    読む所: call_llm の各社の関数、graph._get_llm_for_agent（協働先の Agent も使う）、graph._build_agent_graph、
+    filler._call_filler_llm、router._call_router_llm（Anthropic のときだけ）。
 
     Args:
         model: API に渡すモデル名（例: "claude-haiku-5-5"）
@@ -580,8 +627,9 @@ def _call_openai(
     _max_out = get_llm_max_output_tokens()
     if _max_out is not None:
         kwargs.setdefault("max_tokens", _max_out)
-    # reasoning_effort (= 推論時間の抑制、gpt-5 系のみ)。フォールバックも遅延/ストールを避ける。
-    _effort = get_llm_reasoning_effort()
+    # reasoning_effort (= 推論時間の抑制)。フォールバックも遅延/ストールを避ける。モデルごとの設定の表に
+    # あればその値、無ければ環境変数の値 (受け付ける値がモデルで違うので、表を優先する)。
+    _effort = get_model_settings(model).effort or get_llm_reasoning_effort()
     if _effort is not None:
         kwargs.setdefault("reasoning_effort", _effort)
     llm = ChatOpenAI(model=model, http_client=shared_openai_http_client(), http_socket_options=(), **kwargs)
@@ -647,8 +695,9 @@ def _call_google(
     _timeout, _max_retries = get_llm_timeout_config("agent")
     kwargs.setdefault("timeout", _timeout)
     kwargs.setdefault("max_retries", max(1, _max_retries))
-    # 指定が無ければ 1.0 を送る。理由と、外す時期は graph._get_llm_for_agent の temperature と同じ。
-    kwargs.setdefault("temperature", 1.0)
+    # temperature と考える量。呼び出し元の指定が無ければ、モデルごとの設定に従う (ModelSettings.google_options)。
+    for name, value in get_model_settings(model).google_options().items():
+        kwargs.setdefault(name, value)
     # 出力トークン上限。google は param 名が max_output_tokens (openai/anthropic と異なる)。
     _max_out = get_llm_max_output_tokens()
     if _max_out is not None:

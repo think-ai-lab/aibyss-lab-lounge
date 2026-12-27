@@ -17,11 +17,12 @@ tests/contract/goldens/ の golden と比べる。SDK や LangChain を上げて
 
 WHY 文字列の中身を残さない: system prompt に今日の日付やキャラの設定が入るので、中身や長さを残すと
     golden が日ごとに変わる。ここで見たいのは SDK が送る形と引数の変化で、文面ではない。
-WHY 14 本: raw の SDK（router）と call_llm が 3 社ずつ、本応答の Agent と協働先の Agent が 4 人ずつ。
+WHY 16 本: raw の SDK（router）と call_llm が 3 社ずつ、本応答の Agent と協働先の Agent が 4 人ずつ。
     同じ社でも道ごとに SDK の層が違う（raw / LangChain の adapter / Agent の束ね方）ので、道ごとに残す。
     協働先を別に残すのは、本応答の Agent と道具の束ね方が違うため（応答の型がなく、ask_character を持たない）。
     Agent が 4 人なのは、Anthropic が 2 人いるため。モデルごとの設定の表にあるかで、送る中身が変わる。
     協働先が 2 往復なのは、道具の呼び出しと結果を次の要求へ載せて返す形まで見るため。
+    残りの 2 本は、設定の表にあって、まだどのキャラも使っていない形: OpenAI の Responses API と、Gemini 4 の世代。
 """
 
 from __future__ import annotations
@@ -65,6 +66,12 @@ _KEY_SHAPES = ("sk-", "AIza")
 _RAW_MODELS = {"anthropic": "claude-haiku-4-5", "openai": "gpt-5.4-mini", "google": "gemini-3.1-flash-lite"}
 # Agent（本応答と協働先）を流すキャラ。3 社に加えて、設定の表にある Anthropic のモデルを使う aruka も見る。
 _AGENT_SLUGS = ["mimi", "chisame", "sakura", "aruka"]
+# 設定の表にあって、まだどのキャラも使っていない形。golden の名前 → (提供元, モデル, 流すキャラ)。
+# モデルごとの違い（考える量など）は test_contract_openai_google_settings.py が見る。
+_UNUSED_SHAPES = {
+    "agent_gpt_6": ("openai", "gpt-6.2-sol", "mimi"),
+    "agent_gemini_4": ("google", "gemini-helium", "chisame"),
+}
 
 
 def digest(value: Any, key: str | None = None) -> Any:
@@ -137,6 +144,25 @@ def test_agent_request_digest(agent_env, update_goldens, slug):
     )
 
     _check_golden(f"agent_{slug}", agent_env.llm.requests_for(char.llm_provider), update_goldens)
+
+
+@pytest.mark.parametrize("name", list(_UNUSED_SHAPES))
+def test_unused_shape_request_digest(agent_env, update_goldens, monkeypatch, name):
+    """まだどのキャラも使っていない形の Agent が送る要求。考えた跡つきで検索の道具を呼び、2 往復めで答える。"""
+    provider, model, slug = _UNUSED_SHAPES[name]
+    monkeypatch.setattr("lab_lounge.mcp_servers.web_search.web_search", lambda *_a, **_k: "検索の結果")
+    agent_env.llm.script(model, [("thinking_tool_call", {"name": "web_search_tool", "args": {"query": "新しいモデル"}})])
+    agent_env.llm.scene(provider, "ok", text="見つけました")
+
+    result = graph.run_graph(
+        "やあ", model=model, provider=provider, system_prompt="あなたはテストのキャラです。",
+        character_slug=slug, common=agent_env.common,
+    )
+
+    assert json.loads(result.text)["response"] == "見つけました"
+    requests = agent_env.llm.requests_for(provider)
+    assert len(requests) == 2, "道具を呼ぶ往復と、答える往復の 2 回ではありません"
+    _check_golden(name, requests, update_goldens)
 
 
 @pytest.mark.parametrize("slug", _AGENT_SLUGS)

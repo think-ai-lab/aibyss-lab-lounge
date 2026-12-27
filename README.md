@@ -536,7 +536,7 @@ uv run --frozen --all-extras python -m lab_lounge.probe history --label past
 
 1. 基準の回を流しておく（上の `baseline`）。
 2. 新しいモデルを 1 行で足して、同じ発話で `agent` を流す。`--llm provider:model` で、4 キャラ全員をそのモデルに差し替えられます。モデルが価格表（`spend prices`）に無ければ、送らずに止まるので、先に価格を確かめて表へ足します（一時的な上書きは `--price model=入力,出力[,キャッシュ読み[,キャッシュ書き]]`、使ったことは記録に残ります）。
-   Anthropic の新しい世代のモデルは、考えない設定と、道具の強制を受け付けるかがモデルごとに違い、合わないと 400 で拒まれます（temperature は、どのモデルも既定以外の値を断るので、L2 は送りません）。送り方は `src/lab_lounge/llm.py` の表（`get_model_settings`）で決めているので、行が無ければ先に足します。
+   Anthropic の新しい世代のモデルは、考えない設定と、道具の強制を受け付けるかがモデルごとに違い、合わないと 400 で拒まれます（temperature は、どのモデルも既定以外の値を断るので、L2 は送りません）。GPT-6 の世代は、道具を Responses API でしか受け付けないモデルがあり、GPT-6 も Gemini 4 の世代も、考える量を書かないと長く考えます。送り方は `src/lab_lounge/llm.py` の表（`get_model_settings`）で決めているので、行が無ければ先に足します。
    ```bash
    uv run --frozen --all-extras python -m lab_lounge.probe agent --profile dev --label try_new --llm anthropic:<新しいモデル> --max-usd 3.0
    ```

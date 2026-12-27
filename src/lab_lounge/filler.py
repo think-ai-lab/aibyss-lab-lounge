@@ -748,8 +748,8 @@ def _call_filler_llm(
     None を返すときは degradation の filler_none に数える（2 回続くと V2 の帯に出る）。呼び出し元は
     キャッシュの continue へ落とすので、声は止まらない。
 
-    Anthropic のモデルごとの設定（考える量、考えない設定）は llm.get_model_settings の表に従う。出力の上限は 150 で、
-    考えるのを切れないモデルだけ、考える分（extra_output_tokens）を足す。
+    モデルごとの設定（考える量、考えない設定）は llm.get_model_settings の表に従い、表にないモデルには何も足さない。
+    出力の上限は 150 で、考えるのを切れないモデルだけ、考える分（extra_output_tokens）を足す。
 
     temperature は、どの提供元にも送らない（理由は router._call_router_llm の説明と同じ）。各社の既定に任せても、
     独り言の言い回しは毎回変わる。
@@ -762,14 +762,15 @@ def _call_filler_llm(
     # per-request timeout + 自動 retry。filler も raw SDK クライアントを直接生成するため
     # timeout 無しだとハングし、本応答の前段で固まりうる。scope="router" (短め timeout)。
     _timeout, _max_retries = get_llm_timeout_config("router")
+    settings = get_model_settings(model)
+    max_output = 150 + settings.extra_output_tokens
 
     try:
         if provider == "anthropic":
-            settings = get_model_settings(model)
             with open_anthropic(timeout=_timeout, max_retries=_max_retries) as client:
                 resp = client.messages.create(
                     model=model,
-                    max_tokens=150 + settings.extra_output_tokens,
+                    max_tokens=max_output,
                     system=system_prompt,
                     messages=[{"role": "user", "content": user_text}],
                     **settings.request_options(),
@@ -794,7 +795,11 @@ def _call_filler_llm(
                 contents=user_text,
                 config=_GOOGLE_GENAI_TYPES.GenerateContentConfig(
                     system_instruction=system_prompt,
-                    max_output_tokens=150,
+                    max_output_tokens=max_output,
+                    # None なら、SDK は要求に書かない。
+                    thinking_config=(
+                        _GOOGLE_GENAI_TYPES.ThinkingConfig(thinking_level=settings.effort) if settings.effort else None
+                    ),
                 ),
             )
 
@@ -806,7 +811,8 @@ def _call_filler_llm(
                         {"role": "system", "content": system_prompt},
                         {"role": "user", "content": user_text},
                     ],
-                    max_completion_tokens=150,
+                    max_completion_tokens=max_output,
+                    **({"reasoning_effort": settings.effort} if settings.effort else {}),
                 )
 
         text, reason = read_sdk_reply(provider, resp)
