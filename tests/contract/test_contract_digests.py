@@ -17,8 +17,11 @@ tests/contract/goldens/ の golden と比べる。SDK や LangChain を上げて
 
 WHY 文字列の中身を残さない: system prompt に今日の日付やキャラの設定が入るので、中身や長さを残すと
     golden が日ごとに変わる。ここで見たいのは SDK が送る形と引数の変化で、文面ではない。
-WHY 9 本: raw の SDK（router）、Agent（create_agent）、call_llm の 3 つの道 × 3 社。同じ社でも道ごとに
-    SDK の層が違う（raw / LangChain の adapter / create_agent の束ね方）ので、それぞれ 1 本ずつ残す。
+WHY 13 本: raw の SDK（router）、Agent（create_agent）、call_llm の 3 つの道 × 3 社と、協働先の Agent の 4 本。
+    同じ社でも道ごとに SDK の層が違う（raw / LangChain の adapter / Agent の束ね方）ので、道ごとに残す。
+    協働先を別に残すのは、本応答の Agent と道具の束ね方が違うため（応答の型がなく、ask_character を持たない）。
+    Anthropic は、モデルごとの設定の表にあるかで送る中身が変わるので、2 本ある。
+    協働先が 2 往復なのは、道具の呼び出しと結果を次の要求へ載せて返す形まで見るため。
 """
 
 from __future__ import annotations
@@ -32,6 +35,7 @@ import pytest
 from lab_lounge import graph
 from lab_lounge.characters import get_character
 from lab_lounge.llm import call_llm
+from lab_lounge.mcp_servers.ask_character import _run_collaboration_agent
 from lab_lounge.router import _call_router_llm
 
 _GOLDEN_DIR = Path(__file__).resolve().parent / "goldens"
@@ -58,6 +62,8 @@ _KEY_SHAPES = ("sk-", "AIza")
 
 _RAW_MODELS = {"anthropic": "claude-haiku-4-5", "openai": "gpt-5.4-mini", "google": "gemini-3.1-flash-lite"}
 _AGENT_SLUGS = {"anthropic": "sakura", "openai": "mimi", "google": "chisame"}
+# 協働先の Agent を流すキャラ。3 社に加えて、設定の表にある Anthropic のモデルを使う aruka も見る。
+_COLLAB_SLUGS = ["mimi", "chisame", "sakura", "aruka"]
 
 
 def digest(value: Any, key: str | None = None) -> Any:
@@ -131,3 +137,36 @@ def test_agent_request_digest(agent_env, update_goldens, provider):
     )
 
     _check_golden(f"agent_{slug}", agent_env.llm.requests_for(provider), update_goldens)
+
+
+@pytest.mark.parametrize("slug", _COLLAB_SLUGS)
+def test_collaboration_request_digest(agent_env, update_goldens, monkeypatch, slug):
+    """協働先の Agent が送る要求の形。1 往復めで検索の道具を呼び、2 往復めで答える。
+
+    WHY 答えの文、検索の回数、要求の数も確かめる: Agent が失敗するとフォールバックの単一ノードが答えるので、
+    確かめないと、その要求を golden にしてしまう。
+    """
+    searches: list[str] = []
+
+    def fake_search(query, *, time_range):
+        searches.append(query)
+        return "検索の結果"
+
+    monkeypatch.setattr("lab_lounge.mcp_servers.web_search.web_search", fake_search)
+    char = get_character(slug)
+    agent_env.llm.script(
+        char.llm_model,
+        [("tool_call", {"name": "web_search_tool", "args": {"query": "新しいモデル", "time_range": "week"}})],
+    )
+    agent_env.llm.scene(char.llm_provider, "ok", text="見つけました")
+
+    answer = _run_collaboration_agent(
+        question="どう思う？", model=char.llm_model, provider=char.llm_provider,
+        combined_prompt="あなたはテストのキャラです。", character_slug=slug, common=agent_env.common,
+    )
+
+    assert answer == "見つけました"
+    assert searches == ["新しいモデル"]
+    requests = agent_env.llm.requests_for(char.llm_provider)
+    assert len(requests) == 2, "道具を呼ぶ往復と、答える往復の 2 回ではありません"
+    _check_golden(f"collab_{slug}", requests, update_goldens)

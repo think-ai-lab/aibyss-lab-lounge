@@ -1,0 +1,181 @@
+[
+  {
+    "path": "/v1/chat/completions",
+    "header_names": [
+      "accept",
+      "accept-encoding",
+      "authorization",
+      "connection",
+      "content-length",
+      "content-type",
+      "host",
+      "user-agent",
+      "x-stainless-arch",
+      "x-stainless-async",
+      "x-stainless-lang",
+      "x-stainless-os",
+      "x-stainless-package-version",
+      "x-stainless-raw-response",
+      "x-stainless-read-timeout",
+      "x-stainless-retry-count",
+      "x-stainless-runtime",
+      "x-stainless-runtime-version"
+    ],
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "max_completion_tokens": 4096,
+      "messages": [
+        {
+          "content": "<str>",
+          "role": "system"
+        },
+        {
+          "content": "<str>",
+          "role": "user"
+        }
+      ],
+      "model": "gpt-5.5",
+      "parallel_tool_calls": false,
+      "stream": false,
+      "tools": [
+        {
+          "function": {
+            "description": "<str>",
+            "name": "web_search_tool",
+            "parameters": {
+              "properties": {
+                "query": {
+                  "type": "string"
+                },
+                "time_range": {
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "day",
+                        "week",
+                        "month",
+                        "year"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "<str>"
+                }
+              },
+              "required": [
+                "query"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        }
+      ]
+    }
+  },
+  {
+    "path": "/v1/chat/completions",
+    "header_names": [
+      "accept",
+      "accept-encoding",
+      "authorization",
+      "connection",
+      "content-length",
+      "content-type",
+      "host",
+      "user-agent",
+      "x-stainless-arch",
+      "x-stainless-async",
+      "x-stainless-lang",
+      "x-stainless-os",
+      "x-stainless-package-version",
+      "x-stainless-raw-response",
+      "x-stainless-read-timeout",
+      "x-stainless-retry-count",
+      "x-stainless-runtime",
+      "x-stainless-runtime-version"
+    ],
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "max_completion_tokens": 4096,
+      "messages": [
+        {
+          "content": "<str>",
+          "role": "system"
+        },
+        {
+          "content": "<str>",
+          "role": "user"
+        },
+        {
+          "content": null,
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "<str>",
+                "name": "web_search_tool"
+              },
+              "id": "<str>",
+              "type": "function"
+            }
+          ]
+        },
+        {
+          "content": "<str>",
+          "role": "tool",
+          "tool_call_id": "<str>"
+        }
+      ],
+      "model": "gpt-5.5",
+      "parallel_tool_calls": false,
+      "stream": false,
+      "tools": [
+        {
+          "function": {
+            "description": "<str>",
+            "name": "web_search_tool",
+            "parameters": {
+              "properties": {
+                "query": {
+                  "type": "string"
+                },
+                "time_range": {
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "day",
+                        "week",
+                        "month",
+                        "year"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "<str>"
+                }
+              },
+              "required": [
+                "query"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        }
+      ]
+    }
+  }
+]
