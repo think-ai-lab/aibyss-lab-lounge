@@ -37,10 +37,6 @@
       ],
       "model": "claude-sonnet-4-6",
       "system": "<str>",
-      "tool_choice": {
-        "disable_parallel_tool_use": true,
-        "type": "auto"
-      },
       "tools": [
         {
           "description": "<str>",
@@ -141,10 +137,6 @@
       ],
       "model": "claude-sonnet-4-6",
       "system": "<str>",
-      "tool_choice": {
-        "disable_parallel_tool_use": true,
-        "type": "auto"
-      },
       "tools": [
         {
           "description": "<str>",

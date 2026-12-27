@@ -1437,17 +1437,9 @@ def _run_collaboration_agent(
         exclude_event_ids=[],
     )
 
-    llm = _get_llm_for_agent(provider, model)
-    # 並列ツール呼び出しを抑制 (graph.py と同じ理由: S999 対策)。
-    # 協働先 Agent は ask_character を呼べないため再帰並列の懸念は無いが、
-    # web_search / retrieve_memory も同時実行されると音声レイテンシが乱れるため
-    # 抑制しておく。
-    bound_llm = (
-        llm.bind_tools(collab_tools, parallel_tool_calls=False)
-        if provider in ("openai", "anthropic")
-        else llm
-    )
-    agent = create_react_agent(bound_llm, collab_tools, prompt=combined_prompt)
+    # 協働先の道具 (検索と記憶) は声を出さないので、1 つの応答に並んだら同時に動いてよい。
+    # 声を出す ask_character は、上で外してある。
+    agent = create_react_agent(_get_llm_for_agent(provider, model), collab_tools, prompt=combined_prompt)
 
     # Agent 実行 (BubbleToolCallbackHandler で bubble.update を発行)
     # provider と system_prompt は、Agent が失敗したときの単一ノードのフォールバックが使う。

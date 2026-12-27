@@ -10,14 +10,17 @@ caller（ここではミミ）の Agent が ask_character_tool を呼ぶと、�
 
 ここでは本物の LangChain と SDK を偽の LLM サーバへ向けて、この往復が今の形で通ることを固定する（TEST-01）。
 caller の情報（caller_slug など）は contextvars で道具まで届く必要があり、届かないと導入セリフが丸ごと
-抜ける。協働先に OpenAI 以外（Anthropic）を選んだのは、協働先の並列の禁止と、失敗時のフォールバックの
-provider を確かめるため。
+抜ける。協働先に OpenAI 以外（Anthropic）を選んだのは、失敗時のフォールバックの provider を確かめるため。
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import re
+import threading
+
+import pytest
 
 from lab_lounge import graph
 from lab_lounge.characters import get_call_name, get_character
@@ -104,8 +107,8 @@ def test_round_trip_reaches_target_and_back(agent_env):
     assert _MEMO in system and "## 現在日時" in system
     assert "ask_character" not in system
     assert [t["name"] for t in collab.body["tools"]] == ["web_search_tool"]
-    # 協働先の並列の禁止は、create_react_agent が bind し直さないので要求に残っている。
-    assert collab.body["tool_choice"] == {"type": "auto", "disable_parallel_tool_use": True}
+    # 道具を使うかも、並べて呼ぶかも、協働先のモデルに任せる。
+    assert "tool_choice" not in collab.body
     # caller の 2 回目の要求に、整えた協働先の答えが道具の結果として入る。
     back = agent_env.llm.requests_for("openai", caller_model)[-1]
     assert f"【{target_name}からの応答】\nさくらの答え" in _last_user_text(back)
@@ -137,6 +140,35 @@ def test_target_failure_returns_no_reply_without_target_voice(agent_env, monkeyp
     target_calls = [r for r in agent_env.llm.requests if r.model == target_model]
     assert len(target_calls) == 2, [(r.provider, r.path) for r in target_calls]
     assert {r.provider for r in target_calls} == {target_provider}
+
+
+@pytest.mark.parametrize("target", ["mimi", "chisame", "sakura", "aruka"])
+def test_target_searches_run_at_the_same_time(agent_env, monkeypatch, target):
+    """協働先が検索を 2 つ並べて呼んだら、同時に動く。
+
+    WHY 待ち合わせで見る: 1 つずつ動くと、先の検索が相手を待ちきれずに例外を出し、答えが変わる。
+    """
+    both_running = threading.Barrier(2, timeout=20)
+
+    def fake_search(query, *, time_range):
+        both_running.wait()
+        return f"{query}の結果"
+
+    monkeypatch.setattr("lab_lounge.mcp_servers.web_search.web_search", fake_search)
+    provider, model = _model_of(target)
+    agent_env.llm.script(model, [("tool_calls", {"calls": [
+        ("web_search_tool", {"query": "深海"}), ("web_search_tool", {"query": "海溝"}),
+    ]})])
+    agent_env.llm.scene(provider, "ok", text="見つけました")
+
+    answer = ask_character._run_collaboration_agent(
+        question=_QUESTION, model=model, provider=provider, combined_prompt="あなたはテストのキャラです。",
+        character_slug=target, common=agent_env.common,
+    )
+
+    assert answer == "見つけました"
+    back = json.dumps(agent_env.llm.requests_for(provider, model)[-1].body, ensure_ascii=False)
+    assert "深海の結果" in back and "海溝の結果" in back
 
 
 # ─── 方針のテスト ─────────────────────────────────────────────────

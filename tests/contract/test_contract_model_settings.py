@@ -117,7 +117,7 @@ def test_agent_sends_the_table_and_gets_a_structured_reply(agent_env, caplog, mo
 
 @pytest.mark.parametrize("model", _MODELS)
 def test_collaboration_agent_sends_the_table(agent_env, model):
-    """協働先の Agent も同じ設定で通る。並列の道具の禁止（auto のまま）も、要求に残る。"""
+    """協働先の Agent も同じ設定で通る。道具の強制（tool_choice）は付かない。"""
     agent_env.llm.scene("anthropic", "ok", text="協働先の答え")
 
     assert _run_collab(agent_env, model) == "協働先の答え"
@@ -126,7 +126,7 @@ def test_collaboration_agent_sends_the_table(agent_env, model):
     _assert_settings(sent.body, model)
     assert sent.body["max_tokens"] == 4096
     assert set(tool_schemas(sent)) == {"web_search_tool"}, "Agent でなく単発の呼び出しになっている"
-    assert sent.body["tool_choice"] == {"type": "auto", "disable_parallel_tool_use": True}
+    assert "tool_choice" not in sent.body
 
 
 @pytest.mark.parametrize("model", _MODELS)
