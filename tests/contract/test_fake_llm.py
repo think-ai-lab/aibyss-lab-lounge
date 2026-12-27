@@ -148,6 +148,19 @@ def test_schema_enforcement_failed_scene_is_only_for_models_that_return_it(fake_
     fake_llm.errors.clear()  # このテストは失敗を起こす側
 
 
+def test_tool_calls_scene_lists_the_calls_in_one_reply(fake_llm):
+    """道具の呼び出しを、書いた順に 1 つの応答へ並べる。id は呼び出しごとに違う。"""
+    fake_llm.scene("anthropic", "tool_calls", calls=[("search", {"q": "a"}), ("ask", {"q": "b"})])
+
+    status, reply = _anthropic_reply(fake_llm, "claude-a")
+
+    assert (status, reply["stop_reason"]) == (200, "tool_use")
+    assert [(b["type"], b["name"], b["input"]) for b in reply["content"]] == [
+        ("tool_use", "search", {"q": "a"}), ("tool_use", "ask", {"q": "b"}),
+    ]
+    assert len({b["id"] for b in reply["content"]}) == 2
+
+
 def test_script_replies_in_order_then_falls_back_to_scene(fake_llm):
     """台本は呼ばれた順に使われ、使い切ったら scene（既定の "ok"）へ戻る。モデルごとに別の列。"""
     fake_llm.script("claude-a", [("text", {"text": "一つ目"}), ("text", {"text": "二つ目"})])

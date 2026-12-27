@@ -1,16 +1,17 @@
 """
 Agent（graph.run_graph の道具つきの道）の契約テスト
 
-本応答は、langchain の create_agent で組み立てた Agent が作る。応答の型（<Slug>Response）は、プロバイダに
-よって 2 通りの戦略で強制される。
+本応答は、langchain の create_agent で組み立てた Agent が作る。応答の型（<Slug>Response）は、2 通りの戦略で
+強制される。どちらにするかは graph._build_agent_graph が決める（create_agent に選ばせると、langchain の版が持つ
+モデルの表しだいで変わる）。
 
-- ToolStrategy: 型を道具として tools に足し、tool_choice で必ず呼ばせる（OpenAI は "required"、Anthropic は any）。
-  L2 が bind_tools 済みのモデルを渡すので、create_agent はモデルの対応を確かめられず、こちらを選ぶ
-- ProviderStrategy: 型の JSON Schema を API の構造化出力に渡す（Gemini の responseJsonSchema）。
-  Gemini は bind_tools せずに渡すので、create_agent がこちらを選ぶ
+- ToolStrategy: 型を道具として tools に足し、tool_choice で必ず呼ばせる（OpenAI は "required"、Anthropic は any）
+- ProviderStrategy: 型の JSON Schema を API の構造化出力に渡す（Gemini の responseJsonSchema）。道具の強制を
+  受け付けない Anthropic のモデルもこちらで、test_contract_model_settings.py が見る
 
-ここでは今の戦略と道具の一覧を、記録した要求から固定する（AGENT-05）。langchain を上げて戦略が変わったら
-赤くなり、そのときにこの表を読み直す。あわせて、Agent が壊れたときにフォールバックへ流れるかを確かめる。
+ここでは今の戦略と道具の一覧を、記録した要求から固定する（AGENT-05）。戦略が変わったら赤くなり、そのときに
+この表を読み直す。あわせて、Agent が壊れたときにフォールバックへ流れるかを確かめる。道具が 1 つの応答に
+並んだときの動かし方は、test_contract_one_voice.py が見る。
 """
 
 from __future__ import annotations
@@ -128,32 +129,6 @@ def test_google_empty_reply_falls_back(agent_env, caplog):
 
 
 # ─── 方針のテスト ─────────────────────────────────────────────────
-
-
-@pytest.mark.parametrize("slug, banned", [
-    pytest.param(
-        "mimi", lambda body: body.get("parallel_tool_calls") is False,
-        marks=pytest.mark.xfail(raises=AssertionError, reason="AGENT-01: bind_tools の parallel_tool_calls=False を create_agent が bind し直して消す。create_agent に渡した後も残る形で付ける"),
-        id="openai",
-    ),
-    pytest.param(
-        "sakura", lambda body: (body.get("tool_choice") or {}).get("disable_parallel_tool_use") is True,
-        marks=pytest.mark.xfail(raises=AssertionError, reason="AGENT-01, CL-08: tool_choice の disable_parallel_tool_use が create_agent の bind し直しで消える。消えない形で付ける"),
-        id="anthropic",
-    ),
-])
-def test_parallel_tool_calls_are_disabled_on_the_wire(agent_env, slug, banned):
-    """並列の道具の呼び出しの禁止が、実際に送る要求に載っている。
-
-    WHY: 同じ応答で ask_character を 2 回並べて呼ぶと、2 人の協働先が同時に話しだす（以前に配信で起きた）。
-         コードは bind_tools で禁止しているが、要求に載らなければ効かない。
-    """
-    provider, model = _model_of(slug)
-
-    _run(agent_env, slug)
-
-    sent = agent_env.llm.requests_for(provider, model)[0]
-    assert banned(sent.body), {k: sent.body.get(k) for k in ("parallel_tool_calls", "tool_choice")}
 
 
 def test_openai_empty_length_falls_back(agent_env, caplog):

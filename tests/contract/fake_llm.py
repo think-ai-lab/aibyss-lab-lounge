@@ -28,7 +28,8 @@ WHY 偽の HTTP サーバか（ほかの手では SDK の中身を通らない�
       どちらでもなければ本文だけ（"text" と同じ）
     - ``script(model, [reply, ...])``: そのモデルへの応答を、呼ばれた順に並べる。使い切ったら scene に戻る。
       reply は scene の名前（文字列）、``(名前, {params})`` の組、または ``Reply`` そのもの。
-      道具を呼ばせるときは ``("tool_call", {"name": "ask_character_tool", "args": {...}})``
+      道具を呼ばせるときは ``("tool_call", {"name": "ask_character_tool", "args": {...}})``。1 つの応答に並べるときは
+      ``("tool_calls", {"calls": [(名前, 引数), ...]})``
     - ``requests`` / ``requests_for(provider, model)``: 記録した要求。鍵の値は残さない（ヘッダの名前だけ残す）
     - 公式の拒否の規則（``official_rejection``）は、場面と台本より先に見る。当たれば、場面に関わらず 400
 
@@ -433,6 +434,40 @@ def _scene_tool_call(provider: str) -> Callable[..., Reply]:
     return scene
 
 
+# 場面 "tool_calls" で、道具の名前の代わりに書く印。応答の型の道具（MimiResponse など）で答える。
+STRUCTURED_REPLY = "<応答の型>"
+
+
+def _call_blocks(provider: str, reply: Reply) -> list[Any]:
+    """道具を呼ぶ応答の中の、呼び出しが入っている list を返す（Chat Completions、Messages、generateContent の形）。"""
+    if provider == "anthropic":
+        return reply.body["content"]
+    if provider == "openai":
+        return reply.body["choices"][0]["message"]["tool_calls"]
+    return reply.body["candidates"][0]["content"]["parts"]
+
+
+def _scene_tool_calls(provider: str) -> Callable[..., Reply]:
+    """1 つの応答に、道具の呼び出しを並べる場面を作る。
+
+    台本では ("tool_calls", {"calls": [(名前, 引数), ...]}) の形で使う。名前を STRUCTURED_REPLY にすると、要求にある
+    応答の型の道具を呼ぶ（引数は {"text": 本文}）。
+    """
+
+    def scene(req: RecordedRequest, *, calls: list[tuple[str, dict[str, Any]]]) -> Reply:
+        replies = []
+        for name, args in calls:
+            if name == STRUCTURED_REPLY:
+                name = structured_tool_name(req) or ""
+                args = example_from_schema(tool_schemas(req)[name], **args)
+            replies.append(_tool_call(provider, req, name, args))
+        for other in replies[1:]:
+            _call_blocks(provider, replies[0]).extend(_call_blocks(provider, other))
+        return replies[0]
+
+    return scene
+
+
 def _openai_embedding(req: RecordedRequest, *, vector: tuple[float, ...] = (1.0, 0.0)) -> Reply:
     """OpenAI の埋め込みの応答。base64 を求められたら（SDK の既定）、float32 を詰めた base64 で返す。"""
     packed = base64.b64encode(struct.pack(f"<{len(vector)}f", *vector)).decode("ascii")
@@ -511,6 +546,7 @@ SCENES: dict[str, dict[str, Callable[..., Reply]]] = {
         "ok": _scene_ok("anthropic"),
         "text": _anthropic_text,
         "tool_call": _scene_tool_call("anthropic"),
+        "tool_calls": _scene_tool_calls("anthropic"),
         "thinking_first": _anthropic_thinking_first,
         "thinking_ok": _anthropic_after_thinking(_scene_ok("anthropic")),
         "thinking_tool_call": _anthropic_after_thinking(_scene_tool_call("anthropic")),
@@ -524,6 +560,7 @@ SCENES: dict[str, dict[str, Callable[..., Reply]]] = {
         "ok": _scene_ok("openai"),
         "text": _openai_text,
         "tool_call": _scene_tool_call("openai"),
+        "tool_calls": _scene_tool_calls("openai"),
         "empty_length": _openai_empty_length,
         "refusal": _openai_refusal,
         "embedding": _openai_embedding,
@@ -534,6 +571,7 @@ SCENES: dict[str, dict[str, Callable[..., Reply]]] = {
         "ok": _scene_ok("google"),
         "text": _google_text,
         "tool_call": _scene_tool_call("google"),
+        "tool_calls": _scene_tool_calls("google"),
         "max_tokens_no_text": _google_max_tokens_no_text,
         "safety": _google_safety,
         "http_error": _http_error("google"),

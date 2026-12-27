@@ -409,10 +409,15 @@ def _build_agent_graph(
     Markdown コードブロック / 絵文字 / 装飾文字なしの strict JSON が返る
     (実測でレイテンシも -15% 短縮)。
 
-    応答の型の渡し方: ふつうは型をそのまま渡し、create_agent に選ばせる。道具の強制 (tool_choice の any) を
-    受け付けないモデルは、llm.get_model_settings の表に従って ProviderStrategy で包み、API の構造化出力を使う。
-    このとき、型に合わないまま終わった応答 (stop_reason=schema_enforcement_failed) は、道具を動かす前に
-    例外にして、フォールバックへ流す。
+    応答の型の渡し方は、create_agent に選ばせず、ここで決める (選ばせると、langchain の版が持つモデルの表しだいで、
+    送る中身が黙って変わる)。
+
+    - ProviderStrategy (API の構造化出力): Gemini と、道具の強制 (tool_choice の any) を受け付けないモデル
+      (llm.get_model_settings の表)。後者で、型に合わないまま終わった応答 (stop_reason=schema_enforcement_failed) は、
+      道具を動かす前に例外にして、フォールバックへ流す
+    - ToolStrategy (型を道具として渡し、必ずどれかを呼ばせる): ほかのモデル
+
+    1 つの応答に「ほかのキャラに聞く」が並んでも、声が重ならないように 1 つずつ動かす (agent_middleware)。
 
     Args:
         provider:        LLM プロバイダ (openai/anthropic/google)
@@ -428,6 +433,7 @@ def _build_agent_graph(
             "langchain (v1+) が必要です。"
             " uv sync --extra llm でインストールしてください。"
         ) from exc
+    from .agent_middleware import one_voice_at_a_time
 
     # ログ強化 L-2: character_slug を渡して、ツール登録ログにキャラ情報を含める
     # バグ 3 修正: disable_tools を伝播して fallback パスでは ask_character を除外
@@ -449,18 +455,6 @@ def _build_agent_graph(
     parts = [p for p in [system_prompt, skills_text] if p]
     combined_prompt = "\n\n".join(parts) if parts else None
 
-    llm = _get_llm_for_agent(provider, model)
-    # 並列ツール呼び出しを抑制する (S999 で観測された複数 ask_character の同時発火対策)。
-    # parallel_tool_calls=False を bind_tools 時に渡すことで、LLM の 1 応答内で
-    # 同時に複数のツールが呼ばれなくなる (= 同一ターンで ask_character を 2 回並列発行
-    # しなくなる)。LangChain v0.3+ で OpenAI / Anthropic 共通の引数。
-    # Gemini は本パラメータ非対応のため bind_tools せず素通しする (Skills の文言で誘導)。
-    bound_llm = (
-        llm.bind_tools(tools, parallel_tool_calls=False)
-        if provider in ("openai", "anthropic")
-        else llm
-    )
-
     # Phase 0.5-A フェーズ 8: キャラ別 Pydantic スキーマで構造化出力を強制。
     # スキーマは voicepeak_emotion_keys から動的生成 (mimi/chisame/sakura で
     # emotion キーが異なる)。response_format=Pydantic で LLM が必ず JSON
@@ -470,16 +464,22 @@ def _build_agent_graph(
         _get_character_response_schema(character_slug) if character_slug else None
     )
 
+    # WHY bind_tools した LLM を渡さない: create_agent は道具を自分で bind し直すので、先に付けた引数は要求に残らない。
+    middleware: list = [one_voice_at_a_time]
     kwargs: dict = {
-        "model": bound_llm,
+        "model": _get_llm_for_agent(provider, model),
         "tools": tools,
         "system_prompt": combined_prompt,
+        "middleware": middleware,
     }
     if response_schema is not None:
-        kwargs["response_format"] = response_schema
-        if get_model_settings(model).native_structured_output:
+        from langchain.agents.structured_output import ProviderStrategy, ToolStrategy
+
+        native = get_model_settings(model).native_structured_output
+        strategy = ProviderStrategy if native or provider == "google" else ToolStrategy
+        kwargs["response_format"] = strategy(response_schema)
+        if native:
             from langchain.agents.middleware import wrap_model_call
-            from langchain.agents.structured_output import ProviderStrategy
 
             @wrap_model_call
             def discard_schema_failure(request, handler):
@@ -498,16 +498,13 @@ def _build_agent_graph(
                         )
                 return response
 
-            kwargs["response_format"] = ProviderStrategy(response_schema)
-            kwargs["middleware"] = [discard_schema_failure]
+            middleware.append(discard_schema_failure)
 
     agent = create_agent(**kwargs)
     # ログ強化 L-2: キャラ識別子を先頭に出して、ターン毎にどのキャラの Agent か判別容易に
     logger.info(
-        "Agent 構築完了 (新 API) [character=%s]: tools=%d model=%s skills=%s "
-        "parallel_tool_calls=%s structured_output=%s",
+        "Agent 構築完了 (新 API) [character=%s]: tools=%d model=%s skills=%s structured_output=%s",
         character_slug or "?", len(tools), model, bool(skills_text),
-        False if provider in ("openai", "anthropic") else "(provider非対応)",
         response_schema.__name__ if response_schema else "(無効)",
     )
     return agent
@@ -749,7 +746,7 @@ class BubbleToolCallbackHandler:
         # Phase 0.5-F-6-f: Agent 内部 LLM step の境界観察用 (= hang 調査ログ強化)。
         # `on_chat_model_start` / `on_llm_end` で step 開始/完了を INFO 出力し、
         # tool 呼出後の継続 LLM step がどこで応答停止したかを再発時に追えるようにする。
-        # parallel_tool_calls=False で逐次実行のため、単純な counter + t0 で十分。
+        # 本応答の LLM step は 1 つずつ進む (同時に動くことがあるのは道具だけ) ので、単純な counter + t0 で十分。
         self._llm_step_count = 0
         self._llm_step_t0: float | None = None
         # 道具の run_id と、その子として走った「補助」LLM 呼び出し (run_id → 開始時刻)。

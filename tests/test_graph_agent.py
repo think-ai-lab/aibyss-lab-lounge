@@ -475,7 +475,9 @@ class TestBuildAgentGraphWithStructuredOutput:
     """Phase 0.5-A フェーズ 8: _build_agent_graph が response_format を渡す。"""
 
     def test_passes_response_format_when_character_slug_set(self, monkeypatch):
-        """character_slug 指定時に create_agent の response_format に Pydantic スキーマが渡される。"""
+        """character_slug 指定時に、Pydantic スキーマが、渡し方 (道具として渡す ToolStrategy) を決めた形で渡される。"""
+        from langchain.agents.structured_output import ToolStrategy
+
         from lab_lounge import graph as graph_mod
 
         # _load_mcp_tools が空でない tool list を返すよう mock
@@ -487,7 +489,6 @@ class TestBuildAgentGraphWithStructuredOutput:
 
         # _get_llm_for_agent も mock (実 LLM 呼出を避ける)
         mock_llm = MagicMock()
-        mock_llm.bind_tools.return_value = mock_llm
         monkeypatch.setattr(graph_mod, "_get_llm_for_agent", lambda *a: mock_llm)
 
         # langchain.agents.create_agent を spy
@@ -506,9 +507,12 @@ class TestBuildAgentGraphWithStructuredOutput:
             )
 
         # response_format に Pydantic スキーマが渡されている
-        assert "response_format" in captured_kwargs
-        schema = captured_kwargs["response_format"]
-        assert schema.__name__ == "MimiResponse"
+        response_format = captured_kwargs["response_format"]
+        assert isinstance(response_format, ToolStrategy)
+        assert response_format.schema.__name__ == "MimiResponse"
+        # LLM は、道具を bind せずに渡す (create_agent が自分で bind する)
+        assert captured_kwargs["model"] is mock_llm
+        mock_llm.bind_tools.assert_not_called()
         # system_prompt も渡される (旧 prompt= からのリネーム)
         assert "system_prompt" in captured_kwargs
         # tools も渡される
