@@ -80,6 +80,26 @@ def test_agent_returns_structured_response_with_current_strategy(agent_env, capl
         assert config["responseJsonSchema"]["title"] == type_name
 
 
+@pytest.mark.parametrize("slug", list(_STRATEGY))
+def test_out_of_range_speed_does_not_cost_another_request(agent_env, slug):
+    """speed が範囲の外の答えでも、要求は 1 回で済み、本文がそのまま使われる。
+
+    WHY: 型が断ると、戦略によって作り直しの往復か、フォールバックの呼び直しになり、そのぶん無音が延びる。
+    """
+    provider, model = _model_of(slug)
+    answer = {"response": "こんにちは", "speed": 210, "pose": "neutral"}
+    if _STRATEGY[slug][0] == "tool":
+        reply = ("tool_call", {"name": f"{slug.capitalize()}Response", "args": answer})
+    else:
+        reply = ("text", {"text": json.dumps(answer, ensure_ascii=False)})
+    agent_env.llm.script(model, [reply])
+
+    result = _run(agent_env, slug)
+
+    assert json.loads(result.text) == answer
+    assert len(agent_env.llm.requests_for(provider, model)) == 1
+
+
 @pytest.mark.parametrize("slug", ["mimi", "chisame", "sakura"])
 @pytest.mark.parametrize("sent_range, used", [("week", "week"), ("yesterday", None)])
 def test_search_range_goes_from_the_model_to_the_search(agent_env, monkeypatch, slug, sent_range, used):

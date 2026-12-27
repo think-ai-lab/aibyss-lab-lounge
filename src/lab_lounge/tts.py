@@ -343,6 +343,12 @@ def _extract_say_lines(text: str) -> str:
     return text
 
 
+# LLM の答えの数の範囲 (両端を含む)。応答の型 (graph._get_character_response_schema) がモデルへ伝える数と、
+# 受け取った後に _parse_voicepeak_json が確かめる数を、ここで 1 つにする。
+SPEED_RANGE = (50, 200)
+EMOTION_RANGE = (0, 100)
+
+
 def _as_int_or_none(value: object) -> int | None:
     """JSON の値を int にする。読めない値は例外にせず None を返す。
 
@@ -393,6 +399,12 @@ def _parse_voicepeak_json(
       - {"response": null} の本文は空文字にする。str(None) の「None」は読み上げられていた。
         空かどうかの判断は呼び出し側（graph の定型句、ask_character の空判定）に任せる。
       - emotion / speed の読めない値は捨てる（emotion は項目ごと、speed は None）。
+      - SPEED_RANGE の外の speed は、読めない値と同じく None（呼び出し側がふつうの速さで読む）。
+        WHY: 応答の型は範囲の外を断らないし、型を使わない応答もある。speed: 1 をそのまま渡すと、
+        irodori では長さが 100 倍の指定になる。
+      - EMOTION_RANGE の外の emotion は、範囲の端に丸める（強い・弱いという向きは残す）。
+      外れた値があったときは、項目の名前と数だけをログに 1 行残す（本文は書かない）。1 つの答えを何か所かで
+      読むので、同じ行が並ぶことがある。
 
     Returns:
         (say_text, emotion_dict_or_None, speed_or_None, pose_or_None)
@@ -433,6 +445,7 @@ def _parse_voicepeak_json(
     # Phase 0.5-M: octamaid 形式 ("SAY: ...\nLOG: ...") から SAY 行のみ抽出。
     # 他キャラ (mimi/chisame/sakura) は SAY: prefix なしなので変更なし (= 安全側)。
     say_text = _extract_say_lines(say_text)
+    out_of_range: list[str] = []  # ログに残す「項目=数」
     emotion = obj.get("emotion")
     if isinstance(emotion, dict):
         # 項目ごとに読む。1 つの壊れた値で、ほかの感情の指定まで失わない。
@@ -441,9 +454,19 @@ def _parse_voicepeak_json(
             for k, v in emotion.items()
             if (strength := _as_int_or_none(v)) is not None
         }
+        low, high = EMOTION_RANGE
+        for key, strength in emotion.items():
+            if not low <= strength <= high:
+                out_of_range.append(f"emotion.{key}={strength}")
+                emotion[key] = min(max(strength, low), high)
     else:
         emotion = None
     speed_val = _as_int_or_none(obj.get("speed"))
+    if speed_val is not None and not SPEED_RANGE[0] <= speed_val <= SPEED_RANGE[1]:
+        out_of_range.append(f"speed={speed_val}")
+        speed_val = None
+    if out_of_range:
+        logger.info("LLM の応答の数が範囲の外です: %s", ", ".join(out_of_range))
     pose_val = obj.get("pose")
     if pose_val is not None:
         pose_val = str(pose_val).strip().lower()

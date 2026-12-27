@@ -362,29 +362,36 @@ class TestGetCharacterResponseSchema:
         s2 = _get_character_response_schema("mimi")
         assert s1 is s2
 
-    def test_speed_validation(self):
-        """speed フィールドは 50-200 の範囲制約付き。"""
+    def test_out_of_range_numbers_are_accepted_and_ranges_stay_in_the_schema(self, monkeypatch):
+        """範囲の外の speed や感情でも型は断らず、範囲はモデルへ送る JSON Schema に残る。
+
+        WHY: 型が断ると、本文が正しくても答えを作り直して 1 往復ぶん待つ。外れた値は受け取った後に直す。
+        """
+        from lab_lounge import characters
+        from lab_lounge.characters import CharacterConfig
         from lab_lounge.graph import _get_character_response_schema
-        from pydantic import ValidationError
-        Schema = _get_character_response_schema("mimi")
-        # 範囲内 OK
-        Schema(
-            response="test",
-            emotion={"happy": 50, "fun": 0, "angry": 0, "sad": 0, "sulky": 0},
-            speed=100,
-            pose="neutral",
+
+        def schema_range(prop):
+            return prop["minimum"], prop["maximum"]
+
+        for slug in ("mimi", "octamaid", "nonexistent"):
+            schema = _get_character_response_schema(slug)
+            assert schema(response="test", speed=500).speed == 500
+            assert schema(response="test", speed=1).speed == 1
+            assert schema_range(schema.model_json_schema()["properties"]["speed"]) == (50, 200)
+
+        fake = CharacterConfig(
+            slug="vprange", display_name="VP", wake_word=None,
+            tts_provider="voicepeak", tts_voice="X", system_prompt_file="system_mimi.txt",
+            voicepeak_emotion_keys=("happy",),
         )
-        # 範囲外 NG
-        try:
-            Schema(
-                response="test",
-                emotion={"happy": 50, "fun": 0, "angry": 0, "sad": 0, "sulky": 0},
-                speed=500,  # 200 超過
-                pose="neutral",
-            )
-            raise AssertionError("ValidationError が出るはず")
-        except ValidationError:
-            pass
+        monkeypatch.setattr(characters, "get_character", lambda s: fake)
+        schema = _get_character_response_schema("vprange")
+        answer = schema(response="test", emotion={"happy": 250}, speed=500)
+        assert (answer.emotion.happy, answer.speed) == (250, 500)
+        json_schema = schema.model_json_schema()
+        assert schema_range(json_schema["properties"]["speed"]) == (50, 200)
+        assert schema_range(json_schema["$defs"]["VprangeEmotion"]["properties"]["happy"]) == (0, 100)
 
 
 class TestRunAgentStructuredResponse:

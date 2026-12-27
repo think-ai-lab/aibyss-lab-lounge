@@ -5,6 +5,8 @@ test_tts.py — tts.synthesize テスト
 edge-tts / mutagen がインストールされていなくても動作する。
 """
 
+import logging
+
 import pytest
 from unittest.mock import ANY, MagicMock
 
@@ -486,6 +488,42 @@ class TestParseVoicepeakJsonGuards:
         """dict のままにして、「emotion の指定なし」を VOICEPEAK 側の `if emotion:` が読み分ける。"""
         _, emotion, _, _ = tts_mod._parse_voicepeak_json('{"emotion": {"happy": "high"}, "response": "x"}')
         assert emotion == {}
+
+    @pytest.mark.parametrize("raw,expected", [
+        ("49", None), ("50", 50), ("200", 200), ("201", None),
+        ("1", None),
+        ("1.2", None),   # int() で 1 になる。倍率のつもりの値
+        ("true", None),  # int(True) は 1
+    ])
+    def test_speed_outside_the_range_becomes_none(self, raw, expected):
+        """範囲の外の speed は、読めない値と同じく None にする（端の値は通す）。
+
+        WHY: そのまま声の道具へ渡すと、speed: 1 は irodori で長さが 100 倍の指定になる。
+        """
+        text = '{"speed": %s, "response": "こんにちは"}' % raw
+        say, _, speed, _ = tts_mod._parse_voicepeak_json(text)
+        assert (say, speed) == ("こんにちは", expected)
+
+    @pytest.mark.parametrize("raw,expected", [("-5", 0), ("0", 0), ("100", 100), ("250", 100)])
+    def test_emotion_outside_the_range_is_clamped(self, raw, expected):
+        """範囲の外の感情は、項目を捨てずに端の値へ丸める。"""
+        text = '{"emotion": {"happy": %s}, "response": "x"}' % raw
+        assert tts_mod._parse_voicepeak_json(text)[1] == {"happy": expected}
+
+    def test_out_of_range_values_are_logged_once_without_the_text(self, caplog):
+        """外れた値は 1 行にまとめて残す。書くのは項目の名前と数だけで、本文はログに出さない。"""
+        caplog.set_level(logging.INFO, logger="lab_lounge.tts")
+        text = '{"emotion": {"happy": 250, "sad": -5, "fun": 30}, "speed": 210, "response": "ひみつの本文"}'
+        tts_mod._parse_voicepeak_json(text)
+        (record,) = caplog.records
+        assert record.levelno == logging.INFO
+        assert record.getMessage() == "LLM の応答の数が範囲の外です: emotion.happy=250, emotion.sad=-5, speed=210"
+
+    def test_values_inside_the_range_are_not_logged(self, caplog):
+        """ふつうの応答ではログを増やさない。"""
+        caplog.set_level(logging.INFO, logger="lab_lounge.tts")
+        tts_mod._parse_voicepeak_json('{"emotion": {"happy": 100}, "speed": 50, "response": "x"}')
+        assert caplog.records == []
 
     def test_bad_values_do_not_stop_a_whole_voicevox_turn(self, tmp_path, monkeypatch):
         """VOICEVOX の経路（octamaid）で、speed と emotion が壊れた応答でも合成まで届く。"""

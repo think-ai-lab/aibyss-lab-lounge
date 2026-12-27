@@ -329,6 +329,10 @@ def _get_character_response_schema(character_slug: str):
     voicepeak_emotion_keys が空のキャラ (octamaid 等) は emotion フィールド無し
     のスキーマを返す。
 
+    speed と emotion の範囲は、JSON Schema の minimum / maximum としてモデルに伝えるだけで、受け取りでは断らない。
+    WHY: 範囲の外の数が 1 つあるだけで断ると、本文が正しくても答えを丸ごと作り直し、1 往復ぶん待つ。
+    外れた値は、受け取った後に tts._parse_voicepeak_json が安全な値にする (型を使わない応答も同じ所を通る)。
+
     @lru_cache でキャッシュしているのは、生成された Pydantic クラスを LangChain
     側が schema として参照する際に「同一スキーマ ≒ 同一クラス」の同一性を維持
     するため (毎回新規クラスを生成すると参照同一性が崩れる可能性)。
@@ -341,6 +345,11 @@ def _get_character_response_schema(character_slug: str):
     """
     from pydantic import Field, create_model
     from .characters import get_character
+    from .tts import EMOTION_RANGE, SPEED_RANGE
+
+    # WHY ge / le でなく json_schema_extra: 送る JSON Schema は同じまま、pydantic の検証だけを外す。
+    speed_range = {"minimum": SPEED_RANGE[0], "maximum": SPEED_RANGE[1]}
+    emotion_range = {"minimum": EMOTION_RANGE[0], "maximum": EMOTION_RANGE[1]}
 
     # 未登録 slug は KeyError を投げる仕様なので try/except で吸収して generic に
     try:
@@ -352,7 +361,7 @@ def _get_character_response_schema(character_slug: str):
         return create_model(
             "GenericResponse",
             response=(str, Field(..., description="応答テキスト")),
-            speed=(int, Field(default=100, ge=50, le=200, description="発話速度")),
+            speed=(int, Field(default=100, json_schema_extra=speed_range, description="発話速度")),
             pose=(str, Field(default="neutral", description="OBS 立ち絵 pose")),
         )
 
@@ -363,13 +372,13 @@ def _get_character_response_schema(character_slug: str):
         return create_model(
             f"{character_slug.capitalize()}Response",
             response=(str, Field(..., description="ユーザーへの応答テキスト")),
-            speed=(int, Field(default=100, ge=50, le=200, description="発話速度")),
+            speed=(int, Field(default=100, json_schema_extra=speed_range, description="発話速度")),
             pose=(str, Field(default="neutral", description="OBS 立ち絵 pose")),
         )
 
     # キャラ別の emotion フィールドを動的構築
     emotion_fields = {
-        k: (int, Field(default=0, ge=0, le=100, description=f"{k} 強度 (0-100)"))
+        k: (int, Field(default=0, json_schema_extra=emotion_range, description=f"{k} 強度 (0-100)"))
         for k in emotion_keys
     }
     emotion_schema = create_model(
@@ -381,7 +390,7 @@ def _get_character_response_schema(character_slug: str):
         f"{character_slug.capitalize()}Response",
         response=(str, Field(..., description="ユーザーへの応答テキスト")),
         emotion=(emotion_schema, Field(..., description="感情パラメータ")),
-        speed=(int, Field(default=100, ge=50, le=200, description="発話速度")),
+        speed=(int, Field(default=100, json_schema_extra=speed_range, description="発話速度")),
         pose=(str, Field(default="neutral", description="OBS 立ち絵 pose")),
     )
 
