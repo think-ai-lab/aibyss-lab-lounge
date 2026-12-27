@@ -262,6 +262,16 @@ def test_llm_override_sends_every_character_to_one_model(agent_probe_env):
     assert {line["model"] for line in _metrics(out_dir)} == {"claude-haiku-4-5"}
 
 
+def test_agent_counts_tools_on_the_responses_api(agent_probe_env):
+    """GPT-6 の世代（Responses API）でも、道具を呼んだこと、往復の数、終わり方を数える。"""
+    agent, out_dir, _spend_dir, _utterances, _context = agent_probe_env
+    agent.llm.script("gpt-6.2-sol", [("tool_call", {"name": "web_search_tool", "args": {"query": "q"}})])
+    assert _agent_run(agent_probe_env, "--characters", "mimi", "--llm", "openai:gpt-6.2-sol", "--limit", "1") == 0
+    (line,) = _metrics(out_dir)
+    assert (line["error"], line["tools_fired"], line["finish"]) == (None, ["web_search_tool"], "tool_call")
+    assert [step["finish"] for step in line["steps"]] == ["tool_call"] * 2
+
+
 def test_failed_agent_calls_are_recorded_by_type_and_exit_1(agent_probe_env, capsys):
     agent, out_dir, _spend_dir, _utterances, _context = agent_probe_env
     agent.llm.scene("anthropic", "http_error", status=400)

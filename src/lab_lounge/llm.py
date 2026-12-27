@@ -324,7 +324,8 @@ class ModelSettings:
         """ChatGoogleGenerativeAI に足す引数を返す。表にないモデルは temperature=1.0 だけ。
 
         WHY temperature を必ず書く: 書かないときに送る値を、langchain-google-genai が、版と、知っているモデルの表で
-             決める（4.2.1 は Gemini 3 に 1.0 を埋め、4.3 からは埋めない。4.6 は、知らない名前に 0.7 を埋める）。
+             決める（4.2.1 は Gemini 3 に 1.0 を埋め、4.3 からは埋めない。4.6 は、名前から世代の数を読めない
+             gemini-helium に 0.7 を埋める）。
              部品の版で送る中身が変わらないように、ここで決める。
         WHY None: 3.5 Flash-Lite と Gemini 4 の世代は、この値を無視する。None と書くと、部品の既定の値も送られない。
         """
@@ -364,13 +365,14 @@ class ModelSettings:
 # WHY Haiku 5.5 は考えない: 導入セリフが 0.9〜1.1 秒で返る（考えるままだと 2.7〜2.9 秒）。
 # WHY Haiku 5.5 だけ型の渡し方が違う: 道具の強制を受け付けるので、変える必要がない。API の構造化出力に替えると、
 #     頼んだ記憶の検索をせずに短く答えて終わった（1 回の観察）。
-# WHY Sonnet 5.6 だけ出力の上限に足す: 考えるのを切れず、考えた分も上限に入る。つなぎの言葉の上限は 150 で、
+# WHY 3 つのうち Sonnet 5.6 だけ出力の上限に足す: 考えるのを切れず、考えた分も上限に入る。つなぎの言葉の上限は 150 で、
 #     長く考えた回は、途中で切れた文がそのまま声になる（つなぎは、本文があれば切れていても使う）。
 #     1,024 は公式の目安。上限を広げるだけなので、短く済んだ回の時間と費用は変わらない。
 #
 # ── OpenAI（GPT-6 の世代）と Gemini ──（公式の資料と偽のサーバで決めた形。実 API にはまだ流していない。2026-12-27）
 # WHY 書く: 書かないと、GPT-6 の Terra と Luna は medium、Gemini 4 の世代は high で考え、答えが遅くなる。
 #     考えた分も出力の上限に入るので、上限の小さいつなぎの言葉は、本文が出る前に切れうる。
+# WHY low の行は出力の上限に足す: 少なくても考えるので、上の Sonnet 5.6 と同じことが起きうる。
 # WHY Luna は考えない（none）: つなぎと導入セリフの候補なので、早さをとる。Sol と Astra は none を受け付けない。
 # WHY GPT-6 の Agent は Responses API: 公式の案内が、道具の呼び出しをここに寄せている（Sol は、ほかの道では断る）。
 #     Luna は Chat Completions でも通るが、送り方と、終わり方の読み方が 2 通りにならないように、そろえる。
@@ -383,12 +385,12 @@ _MODEL_SETTINGS: dict[str, ModelSettings] = {
     "claude-sonnet-5-6": ModelSettings(
         effort="low", native_structured_output=True, extra_output_tokens=1024,
     ),
-    "gpt-6.3-astra": ModelSettings(effort="low", responses_api=True),
-    "gpt-6.2-sol": ModelSettings(effort="low", responses_api=True),
-    "gpt-6.1-terra": ModelSettings(effort="low", responses_api=True),
+    "gpt-6.3-astra": ModelSettings(effort="low", responses_api=True, extra_output_tokens=1024),
+    "gpt-6.2-sol": ModelSettings(effort="low", responses_api=True, extra_output_tokens=1024),
+    "gpt-6.1-terra": ModelSettings(effort="low", responses_api=True, extra_output_tokens=1024),
     "gpt-6-luna": ModelSettings(effort="none", responses_api=True),
-    "gemini-4-neon": ModelSettings(effort="low", fixed_sampling=True),
-    "gemini-helium": ModelSettings(effort="low", fixed_sampling=True),
+    "gemini-4-neon": ModelSettings(effort="low", fixed_sampling=True, extra_output_tokens=1024),
+    "gemini-helium": ModelSettings(effort="low", fixed_sampling=True, extra_output_tokens=1024),
     "gemini-3.5-flash-lite": ModelSettings(effort="minimal", fixed_sampling=True),
 }
 
@@ -399,7 +401,7 @@ def get_model_settings(model: str) -> ModelSettings:
     """モデル名から、送信の設定を引く。LLM へ送る所が、同じ表を読むための口。
 
     読む所: call_llm の各社の関数、graph._get_llm_for_agent（協働先の Agent も使う）、graph._build_agent_graph、
-    filler._call_filler_llm、router._call_router_llm（Anthropic のときだけ）。
+    filler._call_filler_llm、router._call_router_llm。
 
     Args:
         model: API に渡すモデル名（例: "claude-haiku-5-5"）
@@ -526,9 +528,10 @@ def finish_from_metadata(metadata: Any) -> str | None:
 
     OpenAI の Responses API（GPT-6 の世代の Agent）では、finish_reason に状態の名前（completed / incomplete）が入る。
     そのときだけ、LangChain がそろえた綴り（normalized_finish_reason。stop / tool_call / length / refusal /
-    content_filter など）を返す。
+    content_filter など）を返す。途中で終わった（incomplete）のに、そろえた綴りが無いか other なら、length とする。
     WHY: 状態の名前では、出力の上限で切れた応答も、断られた応答も見分けられない。切れた答えがそのまま声になり、
          断られた要求を同じモデルへ送り直してしまう。
+    WHY incomplete は length: 部品が名前を付けていない理由で途中で終わっても、答えは切れている。声にしない。
     WHY ほかの応答では、そろえた綴りを使わない: 理由を見分ける一覧（graph._TRUNCATED_FINISH など）と過去のログが、
          各社の綴りで書いてある。
 
@@ -539,7 +542,10 @@ def finish_from_metadata(metadata: Any) -> str | None:
         return None
     reason = reason_text(metadata.get("finish_reason")) or reason_text(metadata.get("stop_reason"))
     if reason in _RESPONSES_STATUSES:
-        return reason_text(metadata.get("normalized_finish_reason")) or reason
+        unified = reason_text(metadata.get("normalized_finish_reason"))
+        if reason == "incomplete" and unified in (None, "other"):
+            return "length"
+        return unified or reason
     return reason
 
 

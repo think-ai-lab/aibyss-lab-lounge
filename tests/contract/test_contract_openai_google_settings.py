@@ -6,7 +6,7 @@ L2 は表で送る中身を決めるので、characters.py のモデル名を書
 公式の規則で拒む偽の LLM サーバへ向けて、次を確かめる（Anthropic の行は test_contract_model_settings.py）。
 
 - 道具つきの Agent: 道具の往復をはさんで答えまで通る。考えた跡が、次の要求へそのまま入る
-- 道具なしの呼び出し（フォールバックと導入セリフの call_llm、つなぎ）: 考える量を送る
+- 道具なしの呼び出し（フォールバックと導入セリフの call_llm、つなぎ、判定の router）: 考える量を送る
 - Responses API の終わり方: 途中で切れた答えを声にせず、断られた要求を送り直さない
 - 表にないモデルには、今までどおりの中身だけを送る
 
@@ -25,11 +25,17 @@ from fake_llm import google_thinking_level, tool_schemas
 from lab_lounge import graph
 from lab_lounge.filler import _call_filler_llm
 from lab_lounge.llm import call_llm, get_model_settings
+from lab_lounge.router import _call_router_llm
 
 # モデル → 送るはずの考える量。Gemini の 3 つは、どれも temperature を無視するモデルなので、送らない。
 _OPENAI = {"gpt-6.3-astra": "low", "gpt-6.2-sol": "low", "gpt-6.1-terra": "low", "gpt-6-luna": "none"}
 _GEMINI = {"gemini-4-neon": "LOW", "gemini-helium": "LOW", "gemini-3.5-flash-lite": "MINIMAL"}
 _PROMPT = "あなたはテストのキャラです。"
+
+
+def _output_limits(effort: str) -> list[int]:
+    """call_llm、つなぎ、router の順の、出力の上限。少しでも考えるモデルは、つなぎにだけ考える分を足す。"""
+    return [4096, 150 + (1024 if effort.lower() == "low" else 0), 20]
 
 
 @pytest.fixture
@@ -98,15 +104,16 @@ def test_gpt_6_gets_its_reasoning_back_after_a_tool(agent_env, searches, model):
 
 @pytest.mark.parametrize("model", list(_OPENAI))
 def test_gpt_6_single_calls_send_the_effort(fake_llm, monkeypatch, model):
-    """道具なしの call_llm とつなぎにも考える量を送る。環境変数の値より、表の値を使う。"""
+    """道具なしの call_llm、つなぎ、router にも考える量を送る。環境変数の値より、表の値を使う。"""
     monkeypatch.setenv("L2_LLM_REASONING_EFFORT", "minimal")  # GPT-6 の世代は受け付けない値
     fake_llm.scene("openai", "ok", text="やあ")
 
     assert call_llm("やあ", model=model, provider="openai", system_prompt=_PROMPT).text == "やあ"
     assert _call_filler_llm(model, "独り言を 1 文で。", "やあ") == "やあ"
+    assert _call_router_llm(model, "宛先を判定してください。", "やあ") == "やあ"
 
     sent = fake_llm.requests_for("openai", model)
-    assert [r.body["max_completion_tokens"] for r in sent] == [4096, 150]
+    assert [r.body["max_completion_tokens"] for r in sent] == _output_limits(_OPENAI[model])
     for request in sent:
         assert request.route.endswith("/chat/completions")
         assert request.body["reasoning_effort"] == _OPENAI[model]
@@ -183,14 +190,15 @@ def test_gemini_agent_sends_the_level_and_no_temperature(agent_env, searches, mo
 
 @pytest.mark.parametrize("model", list(_GEMINI))
 def test_gemini_single_calls_send_the_level(fake_llm, model):
-    """道具なしの call_llm とつなぎにも、考える量を送り、temperature は書かない。"""
+    """道具なしの call_llm、つなぎ、router にも、考える量を送り、temperature は書かない。"""
     fake_llm.scene("google", "ok", text="やあ")
 
     assert call_llm("やあ", model=model, provider="google", system_prompt=_PROMPT).text == "やあ"
     assert _call_filler_llm(model, "独り言を 1 文で。", "やあ") == "やあ"
+    assert _call_router_llm(model, "宛先を判定してください。", "やあ") == "やあ"
 
     sent = fake_llm.requests_for("google", model)
-    assert [r.body["generationConfig"]["maxOutputTokens"] for r in sent] == [4096, 150]
+    assert [r.body["generationConfig"]["maxOutputTokens"] for r in sent] == _output_limits(_GEMINI[model])
     for request in sent:
         assert "temperature" not in request.body["generationConfig"]
         assert google_thinking_level(request) == _GEMINI[model]
@@ -200,7 +208,7 @@ def test_gemini_single_calls_send_the_level(fake_llm, model):
 
 
 def test_models_outside_the_table_keep_the_old_requests(fake_llm):
-    """表にないモデルの設定は空で、つなぎの要求にも、考える量は付かない。
+    """表にないモデルの設定は空で、つなぎと router の要求にも、考える量は付かない。
 
     送る中身の全体は test_contract_digests.py の golden が見る。つなぎには golden が無いので、ここで鍵を数え上げる。
     """
@@ -211,10 +219,12 @@ def test_models_outside_the_table_keep_the_old_requests(fake_llm):
 
     _call_filler_llm("gpt-5.4-nano", "独り言を 1 文で。", "やあ")
     _call_filler_llm("gemini-3.1-flash-lite", "独り言を 1 文で。", "やあ")
+    _call_router_llm("gpt-5.4-nano", "宛先を判定してください。", "やあ")
+    _call_router_llm("gemini-3.1-flash-lite", "宛先を判定してください。", "やあ")
 
-    (openai,), (google,) = fake_llm.requests_for("openai"), fake_llm.requests_for("google")
-    assert set(openai.body) == {"model", "messages", "max_completion_tokens"}
-    assert google.body["generationConfig"] == {"maxOutputTokens": 150}
+    openai, google = fake_llm.requests_for("openai"), fake_llm.requests_for("google")
+    assert [set(r.body) for r in openai] == [{"model", "messages", "max_completion_tokens"}] * 2
+    assert [r.body["generationConfig"] for r in google] == [{"maxOutputTokens": 150}, {"maxOutputTokens": 20}]
 
 
 def test_call_llm_prefers_what_the_caller_passes_to_gemini(fake_llm):

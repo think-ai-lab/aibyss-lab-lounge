@@ -154,7 +154,7 @@ cp .env.example .env   # 既定値のまま動作する。秘匿値（API キー
 | `L2_USE_REAL_STT` | `false` | `true` で real STT を呼ぶ |
 | `L2_STT_PROVIDER` | `faster-whisper` | STT プロバイダ（`openai` / `faster-whisper`） |
 | `L2_DEFAULT_SPEAKER` | `octamaid` | 既定キャラ slug（wake hint / 文字列一致なし時） |
-| `L2_USE_LLM_ROUTER` / `L2_LLM_ROUTER_MODEL` | `true` / `claude-haiku-4-5` | LLM によるキャラ・ルーティング（`claude-sonnet-5-6` は使わない。考えるのを切れず、出力の上限 20 tokens に答えが入らないおそれがある） |
+| `L2_USE_LLM_ROUTER` / `L2_LLM_ROUTER_MODEL` | `true` / `claude-haiku-4-5` | LLM によるキャラ・ルーティング（考えてから答えるモデルは使わない。出力の上限 20 tokens を考える分が使い切り、答えが出ないおそれがある。例: `claude-sonnet-5-6`、`gpt-6.2-sol`、`gemini-4-neon`） |
 | `L2_USE_INTENT_GATE` / `L2_INTENT_GATE_MODEL` | `true` / `claude-haiku-4-5` | 挙手・承認の意図判定（軽量分類 LLM） |
 | `L2_ENABLE_RAG` / `L2_USE_C2_RETRIEVER` | `false` / `false` | seed corpus RAG / C2 会話メモリ RAG（どちらも `retrieve_memory` ツールからしか呼ばれないので、`L2_ENABLE_TOOLS` が前提） |
 | `L2_C2_URL` | `http://127.0.0.1:8100` | C2 のベース URL（RAG 参照先。`run_dev.ps1` / `run_prod.ps1` が起動前に `/health` を確かめる先でもある） |

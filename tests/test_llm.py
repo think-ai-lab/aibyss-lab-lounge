@@ -227,7 +227,10 @@ class TestFinishReason:
         ({"finish_reason": "completed", "normalized_finish_reason": "stop"}, "stop"),
         ({"finish_reason": "completed", "normalized_finish_reason": "refusal"}, "refusal"),
         ({"finish_reason": "incomplete", "normalized_finish_reason": "length"}, "length"),
-        ({"finish_reason": "incomplete"}, "incomplete"),
+        ({"finish_reason": "incomplete", "normalized_finish_reason": "content_filter"}, "content_filter"),
+        ({"finish_reason": "incomplete", "normalized_finish_reason": "other"}, "length"),
+        ({"finish_reason": "incomplete"}, "length"),
+        ({"finish_reason": "completed"}, "completed"),
         ({"finish_reason": "MAX_TOKENS", "normalized_finish_reason": "length"}, "MAX_TOKENS"),
         ({"stop_reason": "tool_use", "normalized_finish_reason": "tool_call"}, "tool_use"),
     ])

@@ -141,12 +141,18 @@ def _anthropic_text(req: RecordedRequest, *, text: str = "ok", usage: dict[str, 
     })
 
 
+# Responses API の応答の ID。会話の中で重ならないように、プロセスで 1 つずつ増やす。
+# WHY: LangChain は、これをメッセージの ID に使う。同じ ID を返すと、LangGraph が前の応答を後の応答で書き換え、
+#      道具を呼んだ記録が消える（実 API の ID は、応答ごとに違う）。
+_response_ids = itertools.count(1)
+
+
 def _openai_text(req: RecordedRequest, *, text: str = "ok") -> Reply:
     """OpenAI の、本文だけの正常な応答。Chat Completions と Responses の両方の道に答える。"""
     model = req.model or "gpt-fake"
     if req.route.endswith("/responses"):
         return Reply(200, {
-            "id": "resp_fake",
+            "id": f"resp_fake_{next(_response_ids)}",
             "object": "response",
             "created_at": 0,
             "model": model,
@@ -390,7 +396,8 @@ def google_response_schema(req: RecordedRequest) -> dict[str, Any] | None:
 def google_thinking_level(req: RecordedRequest) -> str | None:
     """Gemini の要求に書かれた考える量（大文字）を返す。無ければ None。
 
-    google-genai は、generationConfig の中のここだけを thinking_level の綴りで送る。実 API は、どちらの綴りも読む。
+    google-genai は、generationConfig の中のここだけを thinking_level の綴りで送る。綴りが変わっても読めるように、
+    両方を見る（実 API がどちらの綴りも受け付けるかは、ここでは確かめていない）。
     """
     thinking = (req.body.get("generationConfig") or {}).get("thinkingConfig") or {}
     level = thinking.get("thinkingLevel") or thinking.get("thinking_level")

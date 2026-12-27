@@ -1104,8 +1104,9 @@ def _get_agent_invoke_timeout() -> float:
     再試行は OpenAI の Agent が 0 回、ほかの提供元が L2_LLM_MAX_RETRIES (既定 1) 回なので、1 step の最悪は
     約 40s (OpenAI) / 約 80s (ほか)。90s はそれを上回りつつ、ハング時の dead air を抑える値。
     普段の step は数秒〜十数秒 (2026-11 の計測で、道具の結果を受けた次の step も多くは 16 秒以内)。
-    なお Agent の経路は reasoning_effort を付けない (_get_llm_for_agent を参照) ので、推論の量はモデルの
-    既定のまま。考えすぎた step は per-request の上限で切れ、フォールバックへ流れる。
+    なお Agent の経路は、環境変数の考える量 (L2_LLM_REASONING_EFFORT) を読まない (_get_llm_for_agent を参照)。
+    llm.get_model_settings の表に行があるモデルは表の量、無いモデルはモデルの既定の量で考える。考えすぎた step は
+    per-request の上限で切れ、フォールバックへ流れる。
     env (L2_AGENT_INVOKE_TIMEOUT_SEC) で調整可能。
     """
     return float(os.environ.get("L2_AGENT_INVOKE_TIMEOUT_SEC", "90"))

@@ -199,9 +199,9 @@ def _call_router_llm(
 
     None を返すときは degradation の router_none に数える（2 回続くと V2 の帯に出る）。成功で回復する。
 
-    Anthropic のモデルごとの設定（考える量、考えない設定）は llm.get_model_settings の表に従う。ただし
-    Sonnet 5.6（claude-sonnet-5-6）は、ルーターに使わない。考えるのを切れないモデルなので、上限の 20 tokens を
-    考える分が使い切り、答えの本文が出ないおそれがある（実 API では確かめていない）。
+    モデルごとの設定（考える量、考えない設定）は llm.get_model_settings の表に従い、表にないモデルには何も足さない。
+    ただし、少しでも考えるモデル（claude-sonnet-5-6、gpt-6.2-sol、gemini-4-neon など）は、ルーターに使わない。
+    上限の 20 tokens を考える分が使い切り、答えの本文が出ないおそれがある（実 API では確かめていない）。
 
     temperature は、どの提供元にも送らない（各社の既定に任せる）。
     WHY: 新しい世代のモデルは、temperature を 400 で断るか、無視する。Anthropic の新しい API の版と SDK は、
@@ -223,6 +223,7 @@ def _call_router_llm(
     # (短め timeout) を使い、stall 時に早期復帰させる。timeout 無しだと判定 LLM の
     # ハングが dispatcher を固め、配信全体が停止する (実走 20260522 で観測した 529 も同経路)。
     _timeout, _max_retries = get_llm_timeout_config("router")
+    settings = get_model_settings(model)
 
     try:
         if provider == "anthropic":
@@ -232,7 +233,7 @@ def _call_router_llm(
                     max_tokens=20,
                     system=system_prompt,
                     messages=[{"role": "user", "content": user_text}],
-                    **get_model_settings(model).request_options(),
+                    **settings.request_options(),
                 )
 
         elif provider == "google":
@@ -254,6 +255,10 @@ def _call_router_llm(
                 config=_GOOGLE_GENAI_TYPES.GenerateContentConfig(
                     system_instruction=system_prompt,
                     max_output_tokens=20,
+                    # None なら、SDK は要求に書かない。
+                    thinking_config=(
+                        _GOOGLE_GENAI_TYPES.ThinkingConfig(thinking_level=settings.effort) if settings.effort else None
+                    ),
                 ),
             )
 
@@ -263,6 +268,7 @@ def _call_router_llm(
                     model=model,
                     messages=messages,
                     max_completion_tokens=20,
+                    **({"reasoning_effort": settings.effort} if settings.effort else {}),
                 )
 
         text, reason = read_sdk_reply(provider, resp)
