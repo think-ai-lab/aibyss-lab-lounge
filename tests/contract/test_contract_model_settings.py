@@ -40,7 +40,9 @@ _MODELS = list(_EXPECTED)
 # つなぎの言葉の出力の上限が、ふだん（150）と違うモデル。考えるのを切れないので、考える分を足す。
 _FILLER_MAX_TOKENS = {"claude-sonnet-5-6": 150 + 1024}
 # 今のキャラが使うモデルのうち、設定の表にあるもの。表にあるモデルへ替えると送る中身が変わるので、ここへも書き写す。
-_CURRENT_IN_TABLE = {"chisame": {"gemini-helium"}, "aruka": {"claude-sonnet-5-6"}}
+_CURRENT_IN_TABLE = {
+    "chisame": {"gemini-helium"}, "sakura": {"claude-sonnet-5-6"}, "aruka": {"claude-sonnet-5-6"},
+}
 # Agent を流すキャラ。モデルは引数で渡すので、登録のモデルは使わない。
 _SLUG = "sakura"
 _PROMPT = "あなたはテストのキャラです。"

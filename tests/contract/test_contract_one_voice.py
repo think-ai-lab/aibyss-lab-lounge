@@ -31,7 +31,7 @@ from lab_lounge.mcp_servers.ask_character import set_ask_character_context, wait
 
 _SPEAKERS = [char.slug for char in get_all_characters() if char.speaks]
 # 応答の型を道具として渡すモデルの話し手。「聞く」と答えを、同じ応答に並べられる。
-_ANSWER_WITH_A_TOOL = ["mimi", "sakura", "octamaid"]
+_ANSWER_WITH_A_TOOL = ["mimi", "octamaid"]
 
 
 def _model_of(slug: str) -> tuple[str, str]:

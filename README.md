@@ -177,7 +177,7 @@ cp .env.example .env   # 既定値のまま動作する。秘匿値（API キー
 |------|--------|--------------|-----|--------------|
 | `mimi` | ミミ・オクタヴィア | ミミ様 | OpenAI `gpt-5.5` | irodori VoiceDesign（mimi） |
 | `chisame` | 波心ちさめ | ちさめさん | Google `gemini-helium` | irodori VoiceDesign（chisame） |
-| `sakura` | 八重笠さくら | さくらさん | Anthropic `claude-sonnet-4-6` | irodori VoiceDesign（sakura） |
+| `sakura` | 八重笠さくら | さくらさん | Anthropic `claude-sonnet-5-6` | irodori VoiceDesign（sakura） |
 | `octamaid` | オクタメイド | オクタメイド | 既定（OpenAI） | VOICEVOX（89 / Voidoll） |
 | `ruka` | 坂東ルカ | *(なし)* | 既定（OpenAI） | irodori VoiceDesign（ruka。声はまだ無い） |
 | `aruka` | アルカ（AIホスト） | アルカさん | Anthropic `claude-sonnet-5-6` | irodori VoiceDesign（aruka） |
@@ -402,7 +402,7 @@ TTS まで通すときは `--no-pipeline` を外す。irodori のアンカー音
 
 **`--paid` の副作用**: dev ストリームへ `preflight-<時刻>` の `stream_id` で publish するので、dev の C2 と V2 の HUD に点検の発話が入り、以後の dev の記憶にも混ざりうる。`data/audio/` に WAV が残る（gitignore 済み）。音は鳴らさず、OBS の立ち絵も切り替えない。`--allow-prod` を付けると、これらが本番の正史に恒久的に残る。`L2_DEBUG_ARTIFACTS` と LangSmith への送信は止めて流し、本番で有効なら `flag/*` の行に「この実行では止めています」と出す。
 
-**期待される出力（抜粋）**:
+**期待される出力（抜粋。秒数と tokens は一例）**:
 
 ```text
 [PASS ] deps/uv.lock: 147 件が lock と一致
@@ -413,7 +413,7 @@ TTS まで通すときは `--no-pipeline` を外す。irodori のアンカー音
 [FAIL*] filler/aruka: claude-sonnet-5-6: None が返りました (空応答)
 [PASS ] memory: 412ms docs=5 c2=2 c2-recent=1 seed=2
 [PASS ] main/mimi: gpt-5.5 7.9s api=chat source=structured_response in=13980 out=210 steps=1 called=-
-[PASS ] collab/sakura->chisame: claude-sonnet-4-6 21.4s steps=2 called=ask_character_tool chunks=2
+[PASS ] collab/sakura->chisame: claude-sonnet-5-6 21.4s steps=2 called=ask_character_tool chunks=2
 
 PASS 36 / FAIL 1 / WARN 2 / SKIP 1 / 本応答の tokens in=52310 out=840
   FAIL（別枠） filler/aruka

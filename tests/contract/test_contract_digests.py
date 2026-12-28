@@ -20,7 +20,7 @@ WHY 文字列の中身を残さない: system prompt に今日の日付やキャ
 WHY 16 本: raw の SDK（router）と call_llm が 3 社ずつ、本応答の Agent と協働先の Agent が 4 人ずつ。
     同じ社でも道ごとに SDK の層が違う（raw / LangChain の adapter / Agent の束ね方）ので、道ごとに残す。
     協働先を別に残すのは、本応答の Agent と道具の束ね方が違うため（応答の型がなく、ask_character を持たない）。
-    Agent が 4 人なのは、Anthropic が 2 人いるため。モデルごとの設定の表にあるかで、送る中身が変わる。
+    Agent の 4 人は、本応答のモデルを自分で決めているキャラ（既定のモデルを使うオクタメイドは入れない）。
     協働先が 2 往復なのは、道具の呼び出しと結果を次の要求へ載せて返す形まで見るため。
     残りの 2 本は、考えた跡つきで道具を呼ぶ本応答の Agent: OpenAI の Responses API と、Gemini 4 の世代。
     本応答の 4 人の golden は 1 往復で終わるので、考えた跡を次の要求へ載せて返す形は、ここで残す。
@@ -36,7 +36,7 @@ import pytest
 
 from lab_lounge import graph
 from lab_lounge.characters import get_character
-from lab_lounge.llm import call_llm
+from lab_lounge.llm import ModelSettings, call_llm, get_model_settings
 from lab_lounge.mcp_servers.ask_character import _run_collaboration_agent
 from lab_lounge.router import _call_router_llm
 
@@ -65,7 +65,7 @@ _KEPT_STRING_KEYS = frozenset({
 _KEY_SHAPES = ("sk-", "AIza")
 
 _RAW_MODELS = {"anthropic": "claude-haiku-4-5", "openai": "gpt-5.4-mini", "google": "gemini-3.1-flash-lite"}
-# Agent（本応答と協働先）を流すキャラ。3 社に加えて、設定の表にある Anthropic のモデルを使う aruka も見る。
+# Agent（本応答と協働先）を流すキャラ。本応答のモデルを自分で決めている全員。
 _AGENT_SLUGS = ["mimi", "chisame", "sakura", "aruka"]
 # 考えた跡つきで道具を呼ぶ、本応答の Agent の形（2 往復）。golden の名前 → (提供元, モデル, 流すキャラ)。
 # モデルごとの違い（考える量など）は test_contract_openai_google_settings.py が見る。
@@ -181,10 +181,10 @@ def test_collaboration_request_digest(agent_env, update_goldens, monkeypatch, sl
 
     monkeypatch.setattr("lab_lounge.mcp_servers.web_search.web_search", fake_search)
     char = get_character(slug)
-    # WHY Gemini は考えた跡つき: 本物の Gemini は、道具を呼ぶ応答に署名（thoughtSignature）を付けて返し、次の要求で
-    # 返してもらうのを待つ。署名の無い応答で流すと、返せているかが golden に出ない（LangChain は、名前に 3 以上の番号が
-    # あるモデルにだけ代わりの印を足すので、gemini-helium では欄ごと消える）。
-    scene = "thinking_tool_call" if char.llm_provider == "google" else "tool_call"
+    # WHY 考えるモデル（設定の表にあるもの）は考えた跡つき: 本物は、道具を呼ぶ応答に考えた跡の署名を付けて返し、次の要求で
+    # 返してもらうのを待つ。跡の無い応答で流すと、返せているかが golden に出ない（Gemini は、LangChain が名前に 3 以上の
+    # 番号があるモデルにだけ代わりの印を足すので、gemini-helium では欄ごと消える）。
+    scene = "tool_call" if get_model_settings(char.llm_model) == ModelSettings() else "thinking_tool_call"
     agent_env.llm.script(
         char.llm_model,
         [(scene, {"name": "web_search_tool", "args": {"query": "新しいモデル", "time_range": "week"}})],

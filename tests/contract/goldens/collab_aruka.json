@@ -115,6 +115,11 @@
         {
           "content": [
             {
+              "signature": "<str>",
+              "thinking": "<str>",
+              "type": "thinking"
+            },
+            {
               "id": "<str>",
               "input": {
                 "query": "<str>",

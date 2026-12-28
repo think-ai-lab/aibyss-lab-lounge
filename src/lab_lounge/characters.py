@@ -151,7 +151,9 @@ CHARACTER_REGISTRY: dict[str, CharacterConfig] = {
         system_prompt_file="system_sakura.txt",
         sample_fallback="sample_empath.md",  # 実キャラ資産が無い環境での代替サンプル (感情寄り)
         llm_provider="anthropic",
-        llm_model="claude-sonnet-4-6",
+        # WHY もっと安い claude-sonnet-5-5 にしない: ほかの人に聞くとよい問いで、聞かずに答えることがあった
+        #   (同じ条件の 30 問で 2 問。5.6 は 0 問)。
+        llm_model="claude-sonnet-5-6",
         filler_model="claude-haiku-4-5",
         porcupine_model="sakura-san_ja_windows_v3_0_0.ppn",
         aliases=["さくら", "桜さん", "桜"],

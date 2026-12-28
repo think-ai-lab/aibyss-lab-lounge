@@ -22,7 +22,7 @@ import logging
 
 import pytest
 
-from fake_llm import tool_schemas
+from fake_llm import anthropic_response_schema, google_response_schema, openai_response_schema, tool_schemas
 from lab_lounge import degradation, graph
 from lab_lounge.characters import get_character
 
@@ -30,8 +30,12 @@ from lab_lounge.characters import get_character
 _STRATEGY = {
     "mimi": ("tool", "required"),
     "chisame": ("provider", None),
-    "sakura": ("tool", {"type": "any"}),
+    "sakura": ("provider", None),
     "octamaid": ("tool", "required"),
+}
+# 型を API の構造化出力で渡す戦略 ("provider") のとき、要求に載った型を読む関数。
+_NATIVE_SCHEMA = {
+    "openai": openai_response_schema, "anthropic": anthropic_response_schema, "google": google_response_schema,
 }
 # Agent の道具の一覧（L2_ENABLE_RAG=false のとき）。retrieve_memory_tool は付かない。
 _AGENT_TOOLS = {"web_search_tool", "ask_character_tool"}
@@ -76,9 +80,8 @@ def test_agent_returns_structured_response_with_current_strategy(agent_env, capl
         assert sent.body.get("tool_choice") == tool_choice
     else:
         assert tools == _AGENT_TOOLS
-        config = sent.body["generationConfig"]
-        assert config["responseMimeType"] == "application/json"
-        assert config["responseJsonSchema"]["title"] == type_name
+        assert "tool_choice" not in sent.body
+        assert _NATIVE_SCHEMA[provider](sent)["title"] == type_name
 
 
 @pytest.mark.parametrize("slug", list(_STRATEGY))
