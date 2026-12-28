@@ -634,7 +634,7 @@ _V5_FIXTURE = {
         "mimi": {
             "ref_wav": "mimi_ref.wav", "seed": 7, "style": "上品な話し方。", "tags": "[warm]{}",
             "pose_map": {
-                "happy": {"tags": "[chuckle][warm, amused]{}"},
+                "happy": {"tags": "[warm, amused]{}ふふふ。"},
                 "special_sulky": {"style": "拗ねてみせる演技で。", "tags": "[playfully sulky]{}"},
             },
         },
@@ -666,7 +666,7 @@ class TestV5Request:
         v5_voices.unlink()
         assert both == self._payload("こんばんは、アビスメイト。", pose="happy", speed=110)
         assert v5 == {
-            "text": "[chuckle][warm, amused]こんばんは、アビスメイト。", "style": "上品な話し方。",
+            "text": "[warm, amused]こんばんは、アビスメイト。ふふふ。", "style": "上品な話し方。",
             "duration_scale": 0.95, "num_steps": 20, "t_schedule_mode": "nonuniform",
             "ref_wav": str(tmp_path / "mimi_ref.wav"), "seed": 7,
         }
@@ -704,7 +704,7 @@ class TestV5Request:
         ("mimi", None, "上品な話し方。", "[warm]はい。"),
         ("mimi", "neutral", "上品な話し方。", "[warm]はい。"),
         ("mimi", "no-such-pose", "上品な話し方。", "[warm]はい。"),
-        ("mimi", "happy", "上品な話し方。", "[chuckle][warm, amused]はい。"),                       # タグだけ替わる
+        ("mimi", "happy", "上品な話し方。", "[warm, amused]はい。ふふふ。"),                         # タグだけ替わる
         ("mimi", "special_sulky", "上品な話し方。拗ねてみせる演技で。", "[playfully sulky]はい。"),  # 文は足し、タグは替える
         ("chisame", "special_overdrive", "落ち着いた話し方。早口で。", "はい。"),                  # タグを使わない人
     ])
@@ -755,7 +755,7 @@ class TestV5Request:
             text, voice="mimi", output_dir=str(tmp_path), on_chunk_ready=lambda url, t, last, sp: shown.append(t),
         )
         assert shown == ["深さは 5.5 m[1]です。"]
-        assert cap_gen.calls[0]["v5"]["text"] == "[chuckle][warm, amused]深さは 5てんごメートル（1）です。"
+        assert cap_gen.calls[0]["v5"]["text"] == "[warm, amused]深さは 5てんごメートル（1）です。ふふふ。"
 
 
 # ─── 単位の読み ──────────────────────────────────────────────────────

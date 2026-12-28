@@ -221,7 +221,7 @@ L2 は、ある設定をすべて 1 つの依頼に入れて送り、動いて�
       "style": "落ち着いた知性と余裕がにじむ、上品で優雅な話し方。",
       "tags": "[refined, composed, warm]{}",
       "pose_map": {
-        "happy": { "tags": "[soft breathy chuckle][warm, warmly amused]{}" },
+        "happy": { "tags": "[warm, warmly amused]{}ふふふ。" },
         "special_sulky": { "style": "拗ねてみせる演技で、本気の不機嫌ではない。", "tags": "[playfully sulky]{}" }
       }
     }
@@ -234,8 +234,9 @@ L2 は、ある設定をすべて 1 つの依頼に入れて送り、動いて�
 - `tags`: 話し方のタグ。`{}` の所に台詞が入る。省くと、タグなし。`pose_map` の `tags` は、いつものタグの代わりになる。
   言葉は irodori-TTS の [`docs/tags.csv`](https://github.com/Aratako/Irodori-TTS/blob/main/docs/tags.csv) から選ぶ
 - 書かれていない pose は、いつもの話し方で話す
-- 避ける書き方: 笑い（`[soft breathy chuckle]` など）を台詞の後ろに置くと、文の終わりが切れることがある。`<fast>` で台詞を
-  囲み、早口の説明と短い倍率も重ねると、声がつぶれることがある
+- 笑い声を足すとき: `{}` の後ろに「ふふふ。」と文字で書く（画面の文字は変わらない）。笑いのタグ（`[soft chuckle]` など）を台詞の
+  後ろに置くと、途中で切れたり、笑いではない声になったりすることがある
+- 避ける書き方: `<fast>` で台詞を囲み、早口の説明と短い倍率も重ねると、声がつぶれることがある
 
 ### 読み辞書（readings）
 

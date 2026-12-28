@@ -1950,7 +1950,7 @@ class TestStaticFindings:
         os.environ["L2_USE_REAL_TTS"] = "true"
         (isolated / "a.wav").write_bytes(b"x")
         self._write_v5_voice(isolated, ref_wav="a.wav", style="上品に。", tags="[warm]{}", pose_map={
-            "happy": {"tags": "[chuckle][warm, amused]{}"}, "special_sulky": {"style": "拗ねて。"}, "x": {"tags": "<soft>{}</soft>"},
+            "happy": {"tags": "[warm, amused]{}ふふふ。"}, "special_sulky": {"style": "拗ねて。"}, "x": {"tags": "<soft>{}</soft>"},
         })
         if not with_vd:
             voices.unlink()
