@@ -95,7 +95,8 @@ CHARACTER_REGISTRY: dict[str, CharacterConfig] = {
         system_prompt_file="system_mimi.txt",
         sample_fallback="sample_empath.md",  # 実キャラ資産が無い環境での代替サンプル (感情寄り)
         llm_provider="openai",
-        llm_model="gpt-5.5",
+        # WHY もっと安い gpt-6.1-terra にしない: 声で聴き比べたとき、話し方で一度も選ばれなかった (5 問)。
+        llm_model="gpt-6.2-sol",
         filler_model="gpt-5.4-mini",
         porcupine_model="mimi-sama_ja_windows_v4_0_0.ppn",
         aliases=["ミミ", "お嬢様"],

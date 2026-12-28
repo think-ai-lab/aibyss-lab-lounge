@@ -79,7 +79,7 @@ def get_llm_reasoning_effort() -> str | None:
     (max_tokens は出力量しか抑えないため、推論時間ストールには効かない。本設定が補完する)。
 
     対象は OpenAI provider のみ (anthropic/google は別機構)。今のキャラが使う gpt-5 系
-    (gpt-5.5 / gpt-5.4-mini / gpt-5.4-nano) は、いずれも reasoning_effort に対応する。
+    (gpt-5.4-mini / gpt-5.4-nano) は、いずれも reasoning_effort に対応する。
     モデルごとの設定の表 (get_model_settings) に行があるモデル (GPT-6 の世代) では、表の値を使う。
 
     Returns:

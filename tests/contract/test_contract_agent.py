@@ -22,20 +22,16 @@ import logging
 
 import pytest
 
-from fake_llm import anthropic_response_schema, google_response_schema, openai_response_schema, tool_schemas
+from fake_llm import anthropic_response_schema, google_response_schema, tool_schemas
 from lab_lounge import degradation, graph
 from lab_lounge.characters import get_character
 
 # 今の 4 人の、構造化の戦略。tool_choice は記録した要求に載った値。
 _STRATEGY = {
-    "mimi": ("tool", "required"),
+    "mimi": ("provider", None),
     "chisame": ("provider", None),
     "sakura": ("provider", None),
     "octamaid": ("tool", "required"),
-}
-# 型を API の構造化出力で渡す戦略 ("provider") のとき、要求に載った型を読む関数。
-_NATIVE_SCHEMA = {
-    "openai": openai_response_schema, "anthropic": anthropic_response_schema, "google": google_response_schema,
 }
 # Agent の道具の一覧（L2_ENABLE_RAG=false のとき）。retrieve_memory_tool は付かない。
 _AGENT_TOOLS = {"web_search_tool", "ask_character_tool"}
@@ -45,6 +41,14 @@ def _model_of(slug: str) -> tuple[str, str]:
     """キャラの本応答の (provider, model) を返す。model が空のキャラは L2_LLM_MODEL の既定を使う。"""
     char = get_character(slug)
     return char.llm_provider, char.llm_model or "gpt-5.4-mini"
+
+
+def _native_type_name(provider: str, sent) -> str:
+    """API の構造化出力で渡した型の名前を、要求から読む。OpenAI は型の外の name に、ほかの 2 社は型の title に入る。"""
+    if provider == "openai":
+        return sent.body["text"]["format"]["name"]
+    read = {"anthropic": anthropic_response_schema, "google": google_response_schema}[provider]
+    return read(sent)["title"]
 
 
 def _run(env, slug: str):
@@ -81,7 +85,7 @@ def test_agent_returns_structured_response_with_current_strategy(agent_env, capl
     else:
         assert tools == _AGENT_TOOLS
         assert "tool_choice" not in sent.body
-        assert _NATIVE_SCHEMA[provider](sent)["title"] == type_name
+        assert _native_type_name(provider, sent) == type_name
 
 
 @pytest.mark.parametrize("slug", list(_STRATEGY))
@@ -104,10 +108,10 @@ def test_out_of_range_speed_does_not_cost_another_request(agent_env, slug):
     assert len(agent_env.llm.requests_for(provider, model)) == 1
 
 
-@pytest.mark.parametrize("slug", ["mimi", "chisame", "sakura"])
+@pytest.mark.parametrize("slug", ["mimi", "octamaid", "chisame", "sakura"])
 @pytest.mark.parametrize("sent_range, used", [("week", "week"), ("yesterday", None)])
 def test_search_range_goes_from_the_model_to_the_search(agent_env, monkeypatch, slug, sent_range, used):
-    """3 社とも、期間の選択肢が要求に載り、LLM が選んだ期間で 1 回だけ検索して、次の往復で答える。
+    """3 社とも（OpenAI は 2 つの API とも）、期間の選択肢が要求に載り、LLM が選んだ期間で 1 回だけ検索して、次の往復で答える。
 
     WHY 知らない値も流す: 引数の誤りとして LLM へ突き返すと、呼び直しの往復（数秒の無音）が増える。
     """
@@ -156,21 +160,23 @@ def test_google_empty_reply_falls_back(agent_env, caplog):
 
 
 def test_openai_empty_length_falls_back(agent_env, caplog):
-    """OpenAI が推論で上限を使い切って本文が空なら、単一ノードのフォールバックで答える（AGENT-04、OAI-09）。
+    """OpenAI の Chat Completions が推論で上限を使い切って本文が空なら、単一ノードのフォールバックで答える（AGENT-04、OAI-09）。
 
-    WHY: mimi（gpt-5.5）は道具の結果を受けた次の step で出力の上限まで考え続け、本文の無い length を返すことがある
-         （2026-11-20 の切り分けで 15 回中 1 回）。以前はそれを成功として返し、ターンが無音になった。
+    WHY: 前にミミが使っていた gpt-5.5 は、道具の結果を受けた次の step で出力の上限まで考え続け、本文の無い length を
+         返すことがあった（2026-11-20 の切り分けで 15 回中 1 回）。以前はそれを成功として返し、ターンが無音になった。
+    WHY octamaid: Agent を Chat Completions で呼ぶのは、いまはこの人だけ。mimi（Responses API）が途中で切れたときは、
+         test_contract_openai_google_settings.py が見る。
     WHY ログも見る: 空の応答は「Agent 実行完了」の行より前に失敗にする（preflight と probe はその行を成功と数える）。
     """
-    provider, model = _model_of("mimi")
+    provider, model = _model_of("octamaid")
     agent_env.llm.script(model, ["empty_length"])
     agent_env.llm.scene(provider, "ok", text="フォールバックです")
 
-    result = _run(agent_env, "mimi")
+    result = _run(agent_env, "octamaid")
 
     assert result.text == "フォールバックです"
     messages = [r.getMessage() for r in caplog.records]
-    assert any(m.startswith("Agent 実行失敗 [character=mimi]") and "finish_reason=length" in m for m in messages)
+    assert any(m.startswith("Agent 実行失敗 [character=octamaid]") and "finish_reason=length" in m for m in messages)
     assert not any(m.startswith("Agent 実行完了 ") for m in messages)
     assert degradation.snapshot()["agent_fallback"]["model"] == model
 
@@ -194,29 +200,31 @@ def test_agent_build_failure_falls_back(agent_env, monkeypatch):
     assert result.text == "フォールバックです"
 
 
-def test_openai_bad_request_falls_back_with_the_status(agent_env):
+@pytest.mark.parametrize("slug", ["mimi", "octamaid"])
+def test_openai_bad_request_falls_back_with_the_status(agent_env, slug):
     """道具の後の step の 400 も、フォールバックで答える。帯（agent_fallback）には HTTP の status だけを載せる。
 
-    WHY 400: mimi は出力の上限に届くと、決められた道具の呼び出し（tool_choice="required"）を書けずに 400 になる
-         ことがある（2026-11-20 の切り分けで 15 回中 2 回）。
+    WHY 400: 型を道具で渡すモデルは、出力の上限に届くと、決められた道具の呼び出し（tool_choice="required"）を書けずに
+         400 になることがある（2026-11-20 の gpt-5.5 の切り分けで 15 回中 2 回）。
     """
-    provider, model = _model_of("mimi")
+    provider, model = _model_of(slug)
     agent_env.llm.script(model, [("http_error", {"status": 400, "message": "fake bad request"})])
     agent_env.llm.scene(provider, "ok", text="フォールバックです")
 
-    result = _run(agent_env, "mimi")
+    result = _run(agent_env, slug)
 
     assert result.text == "フォールバックです"
     band = degradation.snapshot()["agent_fallback"]
     assert (band["count"], band["model"], band["status"]) == (1, model, 400)
 
 
-@pytest.mark.parametrize("slug", ["mimi", "sakura"])
+@pytest.mark.parametrize("slug", ["mimi", "octamaid", "sakura"])
 def test_refusal_is_not_retried_and_gives_up_quietly(agent_env, caplog, slug):
     """拒否は同じモデルで再試行せず、本文が空の結果（degraded="refusal"）を返す。定型句への置き換えは後段。
 
     WHY 再試行しない: 同じ入力の拒否は、何度送っても拒否になる。待ち時間と費用だけが増える。
-    mimi（OpenAI）は finish_reason が stop のまま message.refusal に、sakura（Anthropic）は stop_reason=refusal に出る。
+    出る所: octamaid（OpenAI の Chat Completions）は finish_reason が stop のまま message.refusal、mimi（Responses API）は
+    本文の部品の refusal、sakura（Anthropic）は stop_reason=refusal。
     """
     provider, model = _model_of(slug)
     agent_env.llm.scene(provider, "refusal")
@@ -269,11 +277,11 @@ def test_agent_success_recovers_the_band(agent_env):
     assert [(p["kind"], p["count"]) for p in sent] == [("agent_fallback", 1), ("agent_fallback", 0)]
 
 
-@pytest.mark.parametrize("slug, agent_requests", [("mimi", 1), ("sakura", 2)])
+@pytest.mark.parametrize("slug, agent_requests", [("mimi", 1), ("octamaid", 1), ("sakura", 2)])
 def test_only_the_openai_agent_does_not_retry(agent_env, monkeypatch, slug, agent_requests):
     """OpenAI の Agent の要求だけは再試行しない。ほかの提供元の Agent は L2_LLM_MAX_RETRIES のまま再試行する。
 
-    WHY: mimi（gpt-5.5）は考えすぎて時間切れになると、同じ入力の再試行でも同じく考え続ける。再試行は待ちを
+    WHY: 前にミミが使っていた gpt-5.5 は考えすぎて時間切れになると、同じ入力の再試行でも同じく考え続ける。再試行は待ちを
          延ばすだけなので、OpenAI の Agent だけ 0 にした（最悪の待ちが約 85 秒から約 45 秒へ）。
     数え方: Agent の要求は tools を持ち、フォールバックの要求は持たない。
     """

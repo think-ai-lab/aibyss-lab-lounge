@@ -41,7 +41,7 @@ _MODELS = list(_EXPECTED)
 _FILLER_MAX_TOKENS = {"claude-sonnet-5-6": 150 + 1024}
 # 今のキャラが使うモデルのうち、設定の表にあるもの。表にあるモデルへ替えると送る中身が変わるので、ここへも書き写す。
 _CURRENT_IN_TABLE = {
-    "chisame": {"gemini-helium"}, "sakura": {"claude-sonnet-5-6"}, "aruka": {"claude-sonnet-5-6"},
+    "mimi": {"gpt-6.2-sol"}, "chisame": {"gemini-helium"}, "sakura": {"claude-sonnet-5-6"}, "aruka": {"claude-sonnet-5-6"},
 }
 # Agent を流すキャラ。モデルは引数で渡すので、登録のモデルは使わない。
 _SLUG = "sakura"

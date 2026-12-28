@@ -175,7 +175,7 @@ cp .env.example .env   # 既定値のまま動作する。秘匿値（API キー
 
 | slug | 表示名 | ウェイクワード | LLM | TTS（ボイス） |
 |------|--------|--------------|-----|--------------|
-| `mimi` | ミミ・オクタヴィア | ミミ様 | OpenAI `gpt-5.5` | irodori VoiceDesign（mimi） |
+| `mimi` | ミミ・オクタヴィア | ミミ様 | OpenAI `gpt-6.2-sol` | irodori VoiceDesign（mimi） |
 | `chisame` | 波心ちさめ | ちさめさん | Google `gemini-helium` | irodori VoiceDesign（chisame） |
 | `sakura` | 八重笠さくら | さくらさん | Anthropic `claude-sonnet-5-6` | irodori VoiceDesign（sakura） |
 | `octamaid` | オクタメイド | オクタメイド | 既定（OpenAI） | VOICEVOX（89 / Voidoll） |
@@ -406,13 +406,13 @@ TTS まで通すときは `--no-pipeline` を外す。irodori のアンカー音
 
 ```text
 [PASS ] deps/uv.lock: 147 件が lock と一致
-[INFO ] model/mimi: main=openai:gpt-5.5 filler=gpt-5.4-mini
+[INFO ] model/mimi: main=openai:gpt-6.2-sol filler=gpt-5.4-mini
 [PASS ] key/openai: set
 [INFO ] url/REDIS_URL: loopback:6379
 [WARN ] stream_context: data/stream_context/current.md は 2026-05-24 更新（160 日前）。今日の話として全キャラの prompt に入ります
 [FAIL*] filler/aruka: claude-sonnet-5-6: None が返りました (空応答)
 [PASS ] memory: 412ms docs=5 c2=2 c2-recent=1 seed=2
-[PASS ] main/mimi: gpt-5.5 7.9s api=chat source=structured_response in=13980 out=210 steps=1 called=-
+[PASS ] main/mimi: gpt-6.2-sol 7.9s api=responses source=structured_response in=13980 out=210 steps=1 called=-
 [PASS ] collab/sakura->chisame: claude-sonnet-5-6 21.4s steps=2 called=ask_character_tool chunks=2
 
 PASS 36 / FAIL 1 / WARN 2 / SKIP 1 / 本応答の tokens in=52310 out=840

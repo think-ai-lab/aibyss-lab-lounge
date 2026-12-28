@@ -31,7 +31,7 @@ from lab_lounge.mcp_servers.ask_character import set_ask_character_context, wait
 
 _SPEAKERS = [char.slug for char in get_all_characters() if char.speaks]
 # 応答の型を道具として渡すモデルの話し手。「聞く」と答えを、同じ応答に並べられる。
-_ANSWER_WITH_A_TOOL = ["mimi", "octamaid"]
+_ANSWER_WITH_A_TOOL = ["octamaid"]
 
 
 def _model_of(slug: str) -> tuple[str, str]:
@@ -65,6 +65,13 @@ def _calls_and_results(provider: str, body: dict) -> tuple[list[str], list[str]]
     """要求に積まれた、道具の呼び出しと結果の印を取り出す。Gemini は id を送らないので、道具の名前で見る。"""
     calls: list[str] = []
     results: list[str] = []
+    if provider == "openai" and "input" in body:  # Responses API
+        for item in body["input"]:
+            if item.get("type") == "function_call":
+                calls.append(item["call_id"])
+            elif item.get("type") == "function_call_output":
+                results.append(item["call_id"])
+        return calls, results
     if provider == "openai":
         for message in body["messages"]:
             calls += [call["id"] for call in message.get("tool_calls") or []]

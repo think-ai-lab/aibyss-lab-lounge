@@ -1,6 +1,6 @@
 [
   {
-    "path": "/v1/chat/completions",
+    "path": "/v1/responses",
     "header_names": [
       "accept",
       "accept-encoding",
@@ -25,61 +25,66 @@
       "content-type": "application/json"
     },
     "body": {
-      "max_completion_tokens": 4096,
-      "messages": [
+      "input": [
         {
           "content": "<str>",
-          "role": "system"
+          "role": "system",
+          "type": "message"
         },
         {
           "content": "<str>",
-          "role": "user"
+          "role": "user",
+          "type": "message"
         }
       ],
-      "model": "gpt-5.5",
+      "max_output_tokens": 4096,
+      "model": "gpt-6.2-sol",
+      "reasoning": {
+        "effort": "<str>"
+      },
+      "store": false,
       "stream": false,
       "tools": [
         {
-          "function": {
-            "description": "<str>",
-            "name": "web_search_tool",
-            "parameters": {
-              "properties": {
-                "query": {
-                  "type": "string"
-                },
-                "time_range": {
-                  "anyOf": [
-                    {
-                      "enum": [
-                        "day",
-                        "week",
-                        "month",
-                        "year"
-                      ],
-                      "type": "string"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ],
-                  "default": null,
-                  "description": "<str>"
-                }
+          "description": "<str>",
+          "name": "web_search_tool",
+          "parameters": {
+            "properties": {
+              "query": {
+                "type": "string"
               },
-              "required": [
-                "query"
-              ],
-              "type": "object"
-            }
+              "time_range": {
+                "anyOf": [
+                  {
+                    "enum": [
+                      "day",
+                      "week",
+                      "month",
+                      "year"
+                    ],
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "<str>"
+              }
+            },
+            "required": [
+              "query"
+            ],
+            "type": "object"
           },
+          "strict": false,
           "type": "function"
         }
       ]
     }
   },
   {
-    "path": "/v1/chat/completions",
+    "path": "/v1/responses",
     "header_names": [
       "accept",
       "accept-encoding",
@@ -104,73 +109,78 @@
       "content-type": "application/json"
     },
     "body": {
-      "max_completion_tokens": 4096,
-      "messages": [
+      "input": [
         {
           "content": "<str>",
-          "role": "system"
+          "role": "system",
+          "type": "message"
         },
         {
           "content": "<str>",
-          "role": "user"
+          "role": "user",
+          "type": "message"
         },
         {
-          "content": null,
-          "role": "assistant",
-          "tool_calls": [
-            {
-              "function": {
-                "arguments": "<str>",
-                "name": "web_search_tool"
-              },
-              "id": "<str>",
-              "type": "function"
-            }
-          ]
+          "encrypted_content": "<str>",
+          "id": "<str>",
+          "summary": [],
+          "type": "reasoning"
         },
         {
-          "content": "<str>",
-          "role": "tool",
-          "tool_call_id": "<str>"
+          "arguments": "<str>",
+          "call_id": "<str>",
+          "id": "<str>",
+          "name": "web_search_tool",
+          "status": "<str>",
+          "type": "function_call"
+        },
+        {
+          "call_id": "<str>",
+          "output": "<str>",
+          "type": "function_call_output"
         }
       ],
-      "model": "gpt-5.5",
+      "max_output_tokens": 4096,
+      "model": "gpt-6.2-sol",
+      "reasoning": {
+        "effort": "<str>"
+      },
+      "store": false,
       "stream": false,
       "tools": [
         {
-          "function": {
-            "description": "<str>",
-            "name": "web_search_tool",
-            "parameters": {
-              "properties": {
-                "query": {
-                  "type": "string"
-                },
-                "time_range": {
-                  "anyOf": [
-                    {
-                      "enum": [
-                        "day",
-                        "week",
-                        "month",
-                        "year"
-                      ],
-                      "type": "string"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ],
-                  "default": null,
-                  "description": "<str>"
-                }
+          "description": "<str>",
+          "name": "web_search_tool",
+          "parameters": {
+            "properties": {
+              "query": {
+                "type": "string"
               },
-              "required": [
-                "query"
-              ],
-              "type": "object"
-            }
+              "time_range": {
+                "anyOf": [
+                  {
+                    "enum": [
+                      "day",
+                      "week",
+                      "month",
+                      "year"
+                    ],
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "<str>"
+              }
+            },
+            "required": [
+              "query"
+            ],
+            "type": "object"
           },
+          "strict": false,
           "type": "function"
         }
       ]

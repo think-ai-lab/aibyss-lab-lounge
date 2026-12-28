@@ -469,11 +469,11 @@ STRUCTURED_REPLY = "<応答の型>"
 
 
 def _call_blocks(provider: str, reply: Reply) -> list[Any]:
-    """道具を呼ぶ応答の中の、呼び出しが入っている list を返す（Chat Completions、Messages、generateContent の形）。"""
+    """道具を呼ぶ応答の中の、呼び出しが入っている list を返す（Chat Completions、Responses、Messages、generateContent の形）。"""
     if provider == "anthropic":
         return reply.body["content"]
     if provider == "openai":
-        return reply.body["choices"][0]["message"]["tool_calls"]
+        return reply.body["output"] if "output" in reply.body else reply.body["choices"][0]["message"]["tool_calls"]
     return reply.body["candidates"][0]["content"]["parts"]
 
 

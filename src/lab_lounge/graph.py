@@ -156,6 +156,7 @@ def _get_llm_for_agent(provider: str, model: str):
         # step 15 回のうち 4 回が 40 秒超)。同じ入力で再試行しても同じように考え続けるので、時間切れ (40 秒) の後の
         # 再試行は待ちを延ばすだけ (最悪 約 85 秒 → 約 45 秒)。時間切れは 40 秒のまま (後継の候補の道具の後の step が
         # 34 秒まであったので、縮めると普段の答えを切る)。ほかの提供元と、フォールバック (llm.call_llm) の再試行は今のまま。
+        # いまミミが使う gpt-6.2-sol も、再試行 0 のまま計測して、32 問に時間切れは無かった (1 往復は長くても 4 秒)。
         # GPT-6 の世代は、Responses API で、考える量を付けて呼ぶ (openai_agent_options。表にないモデルでは空)。
         kwargs = {
             "model": model, "timeout": timeout, "max_retries": 0,

@@ -68,8 +68,14 @@ def env_tts(env) -> dict:
 
 def _last_user_text(req) -> str:
     """OpenAI の要求の、最後のメッセージの本文を返す（道具の結果もここに入る）。"""
-    content = req.body["messages"][-1].get("content")
-    return content if isinstance(content, str) else str(content)
+    if "input" in req.body:  # Responses API。道具の結果は output に、発言は content に入る
+        last = req.body["input"][-1]
+        content = last.get("output") or last.get("content")
+    else:
+        content = req.body["messages"][-1].get("content")
+    if isinstance(content, list):  # 部品に分けて送られた本文
+        return "".join(part.get("text", "") for part in content)
+    return str(content)
 
 
 def _caller_steps(caplog) -> list[int]:
