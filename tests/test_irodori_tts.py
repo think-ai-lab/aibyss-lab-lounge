@@ -647,3 +647,67 @@ class TestGenerateSecondsPayload:
         )
         body = json.loads(captured["body"].decode("utf-8"))
         assert "seconds" not in body
+
+
+# ─── 単位の読み ──────────────────────────────────────────────────────
+
+
+class TestSpellUnits:
+    @pytest.mark.parametrize("text,spoken", [
+        ("深さは 10,935 m です。", "深さは 10,935メートル です。"),
+        ("10m先に、3 km の谷。", "10メートル先に、3キロメートル の谷。"),
+        ("体長は5cm、厚さは2 mm。", "体長は5センチメートル、厚さは2ミリメートル。"),
+        ("水深数千 m", "水深数千メートル"),
+        ("時速は 60 km/h、秒速は 1500m/s。", "時速は 60キロメートル毎時、秒速は 1500メートル毎秒。"),
+        ("１０m", "１０メートル"),
+    ])
+    def test_a_unit_after_a_number(self, text, spoken):
+        assert tts_mod._spell_units(text) == spoken
+
+    @pytest.mark.parametrize("text", [
+        "m は長さの単位です。", "iPhone 15 mini", "5mg", "500mL", "広さは 20 m²", "20 m2", "2 m/min", "GPT-5 model",
+        "10メートル", "A.I.byss", "",
+    ])
+    def test_everything_else_stays(self, text):
+        assert tts_mod._spell_units(text) == text
+
+    def test_a_decimal_before_the_unit(self, tmp_path, cap_gen):
+        """単位を先に直す。小数を先に直すと、単位の前が「ご」になり、「km」が残る。"""
+        tts_mod._call_irodori("深さは 5.5 km ですわ", voice="mimi", output_dir=str(tmp_path))
+        assert cap_gen.calls[0]["text"] == "深さは 5てんごキロメートル ですわ"
+
+
+# ─── 5 桁以上の数 ───────────────────────────────────────────────────
+
+
+class TestSpellBigNumbers:
+    @pytest.mark.parametrize("text,spoken", [
+        ("深さは10,935メートル", "深さは一万九百三十五メートル"),
+        ("10935と20,500", "一万九百三十五と二万五百"),
+        ("100,200個", "十万二百個"),
+        ("12,345円、111,111円", "一万二千三百四十五円、十一万千百十一円"),
+        ("1,500,000人", "百五十万人"),
+        ("10,000,000人", "一千万人"),  # 「千万」ではない
+        ("150,000,000 km", "一億五千万 km"),
+        ("9,999,999,999,999,999", "九千九百九十九兆九千九百九十九億九千九百九十九万九千九百九十九"),
+        ("44100Hz", "四万四千百Hz"),
+    ])
+    def test_to_kanji(self, text, spoken):
+        assert tts_mod._spell_big_numbers(text) == spoken
+
+    @pytest.mark.parametrize("text", [
+        "水深4,000メートル", "2026年", "1万935メートル", "3万8000円", "RTX50900", "00123", "0.12345",
+        "10,9355", "10,00", "1,2,3,4,5", "10,000,000,000,000,000", "",
+    ])
+    def test_everything_else_stays(self, text):
+        assert tts_mod._spell_big_numbers(text) == text
+
+    def test_with_a_unit_and_a_decimal(self, tmp_path, cap_gen):
+        """単位と小数を先に直す。画面へ渡す文は、元のまま。"""
+        shown = []
+        tts_mod._call_irodori(
+            "深さは 10,935 m、値段は 12,345.6 円ですわ", voice="mimi", output_dir=str(tmp_path),
+            on_chunk_ready=lambda url, text, last, speaker: shown.append(text),
+        )
+        assert cap_gen.calls[0]["text"] == "深さは 一万九百三十五メートル、値段は 一万二千三百四十五てんろく 円ですわ"
+        assert shown == ["深さは 10,935 m、値段は 12,345.6 円ですわ"]

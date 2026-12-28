@@ -31,6 +31,7 @@ import asyncio
 import concurrent.futures
 import logging
 import os
+import re
 import threading
 import time
 import uuid
@@ -119,6 +120,35 @@ def _mp3_duration_ms(filepath: Path) -> int | None:
         return int(MP3(str(filepath)).info.length * 1000)
     except Exception:
         return None
+
+
+# ─── 読み上げる文の直し (irodori と VOICEVOX で共通) ──────────────
+
+# 数字の後ろに付いたときだけ、日本語の読みに直す単位。
+_UNIT_READINGS: dict[str, str] = {
+    "km/h": "キロメートル毎時",
+    "m/s": "メートル毎秒",
+    "km": "キロメートル",
+    "cm": "センチメートル",
+    "mm": "ミリメートル",
+    "m": "メートル",
+}
+# 長い単位を先に試す ("km/h" を "km" より先に)。後ろに英数字や / や ² が続くものは、別の語か、表に無い
+# 単位 (mL, m² など) なので触らない。
+_UNIT_PATTERN = re.compile(
+    r"(?<=[0-9０-９数十百千万億])\s?("
+    + "|".join(sorted(_UNIT_READINGS, key=len, reverse=True))
+    + r")(?![A-Za-z0-9/^²³])"
+)
+
+
+def _spell_units(text: str) -> str:
+    """数字の後ろの長さと速さの単位を、日本語の読みに直す ("10,935 m" → "10,935メートル")。
+
+    WHY: VOICEVOX は "m" を「エム」と読み、irodori も "5 cm" や "1 m/s" を読みまちがえる。
+    喋る文にだけ使い、画面の文は元のまま残す。
+    """
+    return _UNIT_PATTERN.sub(lambda m: _UNIT_READINGS[m.group(1)], text)
 
 
 # ─── VOICEVOX adapter ────────────────────────────────────────────
@@ -251,7 +281,7 @@ def _call_voicevox(
     for i, chunk_text in enumerate(chunks):
         filepath = out_dir / f"{uuid.uuid4()}.wav"
         dur, sr = _generate_voicevox_single_file(
-            chunk_text,
+            _spell_units(chunk_text),
             speaker_id=speaker_id,
             voicevox_url=voicevox_url,
             filepath=filepath,
@@ -1263,6 +1293,40 @@ def _normalize_decimals(text: str) -> str:
     return _re.sub(r"([0-9]+)\.([0-9]+)", _repl, text)
 
 
+# 5 桁以上の整数。3 桁ごとに区切った "10,935" か、続けて書いた "10935"。英字の後ろの数字 (型番など) は見ない。
+_BIG_NUMBER_PATTERN = re.compile(
+    r"(?<![0-9A-Za-z.,])(?:[1-9][0-9]{0,2}(?:,[0-9]{3})+|[1-9][0-9]{4,})(?!,?[0-9])"
+)
+
+
+def _spell_big_numbers(text: str) -> str:
+    """5 桁以上の整数を漢数字に直す ("10,935" → "一万九百三十五")。4 桁までと、17 桁以上は、そのまま残す。
+
+    WHY: irodori は、数字だけで書いた 5 桁以上の数を読みまちがえる (実測: "20,500" → 「にまんせんごひゃく」。
+    カンマを取っても、"10035" などは崩れる)。漢数字なら正しく読む。4 桁までは、数字のままで読める。
+    """
+    def _repl(m) -> str:
+        digits = m.group().replace(",", "")
+        return _kanji_number(int(digits)) if 5 <= len(digits) <= 16 else m.group()
+
+    return _BIG_NUMBER_PATTERN.sub(_repl, text)
+
+
+def _kanji_number(value: int) -> str:
+    """1 以上 1 京未満の整数を、漢数字にする (100200 → "十万二百")。"""
+    spoken = ""
+    for power, unit in ((12, "兆"), (8, "億"), (4, "万"), (0, "")):
+        group = value // 10**power % 10_000
+        if group == 1000 and unit:
+            spoken += "一千" + unit  # 「千万」ではなく「一千万」
+        elif group:
+            spoken += "".join(
+                ("" if digit == "1" and place else "〇一二三四五六七八九"[int(digit)]) + place
+                for digit, place in zip(f"{group:04d}", ("千", "百", "十", "")) if digit != "0"
+            ) + unit
+    return spoken
+
+
 def _irodori_url() -> str:
     """サイドカーの /synthesize URL を返す (L2_TTS_IRODORI_URL で base 上書き可)。"""
     base = os.environ.get("L2_TTS_IRODORI_URL", "http://127.0.0.1:18080").rstrip("/")
@@ -1515,9 +1579,12 @@ def _call_irodori(
 
     for i, chunk_text in enumerate(chunks):
         # 喋るテキストにだけ読み補正を適用 (HUD は元 chunk_text のまま)。
-        # 読み辞書 → 小数正規化 → 末尾に pose 絵文字、の順で request_text を組む。
-        spoken_text = _apply_readings(chunk_text, voice)
+        # 読み辞書 → 単位 → 小数正規化 → 大きな数 → 末尾に pose 絵文字、の順で request_text を組む。
+        # WHY この順: 小数や大きな数を先に直すと、単位の前が数字でなくなり、単位を見つけられない。大きな数を
+        # 小数より先に直すと、"12,345.6" の小数点の前が数字でなくなり、小数を見つけられない。
+        spoken_text = _spell_units(_apply_readings(chunk_text, voice))
         spoken_text = _normalize_decimals(spoken_text)  # "5.5" → "5てんご"
+        spoken_text = _spell_big_numbers(spoken_text)  # "10,935" → "一万九百三十五"
         request_text = f"{spoken_text}{emoji}" if emoji else spoken_text
         # 短文は manual duration で predictor をバイパス (末尾幻聴抑制)。ただし pose 絵文字が
         # 付く場合は predictor に任せる (seconds=None): 絵文字は笑い声等の発声を生むため、

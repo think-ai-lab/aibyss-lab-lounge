@@ -287,6 +287,23 @@ class TestCallVoicevoxChunking:
         expected = 1000 * len(result.chunk_audio_urls)
         assert result.duration_ms == expected
 
+    def test_units_are_spelled_only_in_the_spoken_text(self, tmp_path, monkeypatch):
+        """「10,935 m」を「エム」と読ませない。画面へ渡す文は、元のまま。"""
+        spoken, shown = [], []
+
+        def fake_generate(text, *, speaker_id, voicevox_url, filepath):
+            spoken.append(text)
+            filepath.write_bytes(b"RIFF")
+            return 500, 24000
+
+        monkeypatch.setattr(tts_mod, "_generate_voicevox_single_file", fake_generate)
+        tts_mod._call_voicevox(
+            "深さは 10,935 m です。", voice="89", output_dir=str(tmp_path), speaker="octamaid",
+            on_chunk_ready=lambda url, text, last, speaker: shown.append(text),
+        )
+        assert spoken == ["深さは 10,935メートル です。"]
+        assert shown == ["深さは 10,935 m です。"]
+
     def test_speaker_defaults_to_voicevox_prefix(self, tmp_path):
         """speaker 未指定時は TTSResult.speaker が voicevox-<id> 形式。"""
         result = tts_mod._call_voicevox(
