@@ -39,6 +39,8 @@ _EXPECTED = {
 _MODELS = list(_EXPECTED)
 # つなぎの言葉の出力の上限が、ふだん（150）と違うモデル。考えるのを切れないので、考える分を足す。
 _FILLER_MAX_TOKENS = {"claude-sonnet-5-6": 150 + 1024}
+# 今のキャラが使うモデルのうち、設定の表にあるもの。表にあるモデルへ替えると送る中身が変わるので、ここへも書き写す。
+_CURRENT_IN_TABLE = {"chisame": {"gemini-helium"}, "aruka": {"claude-sonnet-5-6"}}
 # Agent を流すキャラ。モデルは引数で渡すので、登録のモデルは使わない。
 _SLUG = "sakura"
 _PROMPT = "あなたはテストのキャラです。"
@@ -156,11 +158,14 @@ def test_call_llm_prefers_what_the_caller_passes(fake_llm):
 
 
 def test_models_outside_the_table_get_no_settings():
-    """表にないモデルの設定は空。名前は完全一致で引く。今のキャラで、表にあるモデルを使うのはアルカだけ。"""
-    in_table = {c.slug for c in get_all_characters() if {c.llm_model, c.filler_model} & set(_EXPECTED)}
-    assert in_table == {"aruka"}
-    current = {m for c in get_all_characters() if c.slug not in in_table for m in (c.llm_model, c.filler_model)}
-    for model in current | {"claude-haiku-4-5", "claude-opus-5-5", "claude-sonnet-5", "claude-sonnet-5-5-x"}:
+    """表にないモデルの設定は空。名前は完全一致で引く。今のキャラで、表にあるモデルを使うのは、書き写した人だけ。"""
+    in_table = {}
+    for char in get_all_characters():
+        used = {m for m in (char.llm_model, char.filler_model) if get_model_settings(m) != ModelSettings()}
+        if used:
+            in_table[char.slug] = used
+    assert in_table == _CURRENT_IN_TABLE
+    for model in ("claude-haiku-4-5", "claude-opus-5-5", "claude-sonnet-5", "claude-sonnet-5-5-x"):
         settings = get_model_settings(model)
         assert settings == ModelSettings(), model
         assert settings.request_options() == {}, model

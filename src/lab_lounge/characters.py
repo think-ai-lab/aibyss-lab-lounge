@@ -121,7 +121,10 @@ CHARACTER_REGISTRY: dict[str, CharacterConfig] = {
         tts_voice="chisame",
         system_prompt_file="system_chisame.txt",
         llm_provider="google",
-        llm_model="gemini-3.1-pro-preview",
+        # 設定文の「答え方のお手本」と組で選んだモデル。お手本は、答えの長さと話の広げ方を、前のモデル
+        # （gemini-3.1-pro-preview）に寄せるために入れてある。戻すときは、設定文も一緒に戻す
+        # （前のモデルは、お手本なしで選んだ）。
+        llm_model="gemini-helium",
         filler_model="gemini-3.1-flash-lite",
         porcupine_model="chisame-san_ja_windows_v3_0_0.ppn",
         aliases=["ちさめ"],

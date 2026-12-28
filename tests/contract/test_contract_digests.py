@@ -22,7 +22,8 @@ WHY 16 本: raw の SDK（router）と call_llm が 3 社ずつ、本応答の A
     協働先を別に残すのは、本応答の Agent と道具の束ね方が違うため（応答の型がなく、ask_character を持たない）。
     Agent が 4 人なのは、Anthropic が 2 人いるため。モデルごとの設定の表にあるかで、送る中身が変わる。
     協働先が 2 往復なのは、道具の呼び出しと結果を次の要求へ載せて返す形まで見るため。
-    残りの 2 本は、設定の表にあって、まだどのキャラも使っていない形: OpenAI の Responses API と、Gemini 4 の世代。
+    残りの 2 本は、考えた跡つきで道具を呼ぶ本応答の Agent: OpenAI の Responses API と、Gemini 4 の世代。
+    本応答の 4 人の golden は 1 往復で終わるので、考えた跡を次の要求へ載せて返す形は、ここで残す。
 """
 
 from __future__ import annotations
@@ -66,9 +67,9 @@ _KEY_SHAPES = ("sk-", "AIza")
 _RAW_MODELS = {"anthropic": "claude-haiku-4-5", "openai": "gpt-5.4-mini", "google": "gemini-3.1-flash-lite"}
 # Agent（本応答と協働先）を流すキャラ。3 社に加えて、設定の表にある Anthropic のモデルを使う aruka も見る。
 _AGENT_SLUGS = ["mimi", "chisame", "sakura", "aruka"]
-# 設定の表にあって、まだどのキャラも使っていない形。golden の名前 → (提供元, モデル, 流すキャラ)。
+# 考えた跡つきで道具を呼ぶ、本応答の Agent の形（2 往復）。golden の名前 → (提供元, モデル, 流すキャラ)。
 # モデルごとの違い（考える量など）は test_contract_openai_google_settings.py が見る。
-_UNUSED_SHAPES = {
+_THINKING_SHAPES = {
     "agent_gpt_6": ("openai", "gpt-6.2-sol", "mimi"),
     "agent_gemini_4": ("google", "gemini-helium", "chisame"),
 }
@@ -146,10 +147,10 @@ def test_agent_request_digest(agent_env, update_goldens, slug):
     _check_golden(f"agent_{slug}", agent_env.llm.requests_for(char.llm_provider), update_goldens)
 
 
-@pytest.mark.parametrize("name", list(_UNUSED_SHAPES))
-def test_unused_shape_request_digest(agent_env, update_goldens, monkeypatch, name):
-    """まだどのキャラも使っていない形の Agent が送る要求。考えた跡つきで検索の道具を呼び、2 往復めで答える。"""
-    provider, model, slug = _UNUSED_SHAPES[name]
+@pytest.mark.parametrize("name", list(_THINKING_SHAPES))
+def test_thinking_shape_request_digest(agent_env, update_goldens, monkeypatch, name):
+    """考えるモデルの Agent が送る要求。考えた跡つきで検索の道具を呼び、2 往復めで、その跡を返しながら答える。"""
+    provider, model, slug = _THINKING_SHAPES[name]
     monkeypatch.setattr("lab_lounge.mcp_servers.web_search.web_search", lambda *_a, **_k: "検索の結果")
     agent_env.llm.script(model, [("thinking_tool_call", {"name": "web_search_tool", "args": {"query": "新しいモデル"}})])
     agent_env.llm.scene(provider, "ok", text="見つけました")
@@ -180,9 +181,13 @@ def test_collaboration_request_digest(agent_env, update_goldens, monkeypatch, sl
 
     monkeypatch.setattr("lab_lounge.mcp_servers.web_search.web_search", fake_search)
     char = get_character(slug)
+    # WHY Gemini は考えた跡つき: 本物の Gemini は、道具を呼ぶ応答に署名（thoughtSignature）を付けて返し、次の要求で
+    # 返してもらうのを待つ。署名の無い応答で流すと、返せているかが golden に出ない（LangChain は、名前に 3 以上の番号が
+    # あるモデルにだけ代わりの印を足すので、gemini-helium では欄ごと消える）。
+    scene = "thinking_tool_call" if char.llm_provider == "google" else "tool_call"
     agent_env.llm.script(
         char.llm_model,
-        [("tool_call", {"name": "web_search_tool", "args": {"query": "新しいモデル", "time_range": "week"}})],
+        [(scene, {"name": "web_search_tool", "args": {"query": "新しいモデル", "time_range": "week"}})],
     )
     agent_env.llm.scene(char.llm_provider, "ok", text="見つけました")
 

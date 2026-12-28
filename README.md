@@ -176,7 +176,7 @@ cp .env.example .env   # 既定値のまま動作する。秘匿値（API キー
 | slug | 表示名 | ウェイクワード | LLM | TTS（ボイス） |
 |------|--------|--------------|-----|--------------|
 | `mimi` | ミミ・オクタヴィア | ミミ様 | OpenAI `gpt-5.5` | irodori VoiceDesign（mimi） |
-| `chisame` | 波心ちさめ | ちさめさん | Google `gemini-3.1-pro-preview` | irodori VoiceDesign（chisame） |
+| `chisame` | 波心ちさめ | ちさめさん | Google `gemini-helium` | irodori VoiceDesign（chisame） |
 | `sakura` | 八重笠さくら | さくらさん | Anthropic `claude-sonnet-4-6` | irodori VoiceDesign（sakura） |
 | `octamaid` | オクタメイド | オクタメイド | 既定（OpenAI） | VOICEVOX（89 / Voidoll） |
 | `ruka` | 坂東ルカ | *(なし)* | 既定（OpenAI） | irodori VoiceDesign（ruka。声はまだ無い） |
@@ -187,6 +187,10 @@ cp .env.example .env   # 既定値のまま動作する。秘匿値（API キー
 VOICEPEAK に戻すには `characters.py` の該当キャラの `tts_provider="voicepeak"` ＋ `tts_voice`（Asumi Ririse / Miyamai Moca / Haruno Sora）を編集する。
 
 各キャラのシステムプロンプトは `src/lab_lounge/system_prompts/` に配置。
+ちさめのプロンプトの終わり近くには「答え方のお手本」（問いと答えの組）がある。`gemini-helium` の答えの長さと話の広げ方を、
+前のモデル（`gemini-3.1-pro-preview`）に寄せるためのもので、モデルを替えるときは一緒に見直す。
+お手本を直すときは、問いも答えも本番で送る形（答えは次の JSON を 1 行で）のまま書く（`tests/test_characters.py` が形を見る）。
+
 irodori_vd キャラ（ミミ/ちさめ/さくら/アルカ）は **pose-only**：LLM 出力は `{speed, pose, response}` で、
 pose → 本文末の正規絵文字 + caption 末尾サフィックス、speed → duration_scale に変換される
 （声質は self-ref アンカー + caption + seed で固定。emotion は使わない）。
