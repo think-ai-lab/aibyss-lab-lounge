@@ -71,18 +71,20 @@ def _no_network(monkeypatch):
     monkeypatch.setattr(socket.socket, "connect", refuse)
 
 
-# 差し替える前の、声を実際に作る関数。声の点検そのもののテスト（TestVoiceSynthesis）だけが使う。
+# 差し替える前の、声を実際に作る関数と、サイドカーに版を聞く関数。声の点検そのもののテスト（TestVoiceSynthesis）だけが使う。
 _REAL_MAKE_VOICE = preflight._make_voice
+_REAL_RUNNING_IRODORI = preflight._running_irodori
 
 
 @pytest.fixture(autouse=True)
 def _no_voice(monkeypatch):
-    """--static の声の点検を、声を作らずに「作れた」にする。
+    """--static の声の点検を、声を作らずに「作れた」にする。サイドカーの版は「分からない」にする。
 
     WHY: 上の _no_network でも本物のエンジンには届かないが、つながらない声が FAIL になり、終了コードを見る
          ほかのテストが、見たいことと関係なく赤くなる。
     """
     monkeypatch.setattr(preflight, "_make_voice", lambda character: 700)
+    monkeypatch.setattr(preflight, "_running_irodori", lambda: "")
 
 
 @pytest.fixture
@@ -1931,6 +1933,53 @@ class TestStaticFindings:
         preflight._check_tts_config(report, [character])
         assert _status(report, "tts-config/mimi").status == "FAIL"
 
+    @staticmethod
+    def _write_v5_voice(folder: Path, **entry) -> None:
+        """voices.json の隣に、mimi だけの voices-v5.json を置く。"""
+        (folder / "voices-v5.json").write_text(json.dumps({"voices": {"mimi": entry}}), encoding="utf-8")
+
+    def _mimi_row(self) -> list[tuple[str, str]]:
+        """mimi の声の設定を点検して、出た行を [(状態, 中身)] で返す。"""
+        report = preflight.Report()
+        preflight._check_tts_config(report, [SimpleNamespace(slug="mimi", tts_provider="irodori_vd", tts_voice="mimi")])
+        return [(check.status, check.detail) for check in report.checks]
+
+    @pytest.mark.parametrize("with_vd", [True, False])
+    def test_v5_voice_settings_are_enough(self, isolated, voices, with_vd):
+        """新しい版の設定だけでも、両方あっても、話せるので行を出さない。"""
+        os.environ["L2_USE_REAL_TTS"] = "true"
+        (isolated / "a.wav").write_bytes(b"x")
+        self._write_v5_voice(isolated, ref_wav="a.wav", style="上品に。", tags="[warm]{}", pose_map={
+            "happy": {"tags": "[chuckle][warm, amused]{}"}, "special_sulky": {"style": "拗ねて。"}, "x": {"tags": "<soft>{}</soft>"},
+        })
+        if not with_vd:
+            voices.unlink()
+        assert self._mimi_row() == []
+
+    @pytest.mark.parametrize("entry,words", [
+        ({"ref_wav": "no-such.wav"}, ("参照音声がありません", "voices-v5.json")),
+        ({"tags": "[warm]"}, ("タグの型", "いつもの話し方")),
+        ({"tags": "[warm{}]"}, ("タグの型", "いつもの話し方")),  # 台詞が指示の中に入り、無音になる
+        ({"tags": "［warm{}］"}, ("タグの型", "いつもの話し方")),  # 全角でも同じ
+        ({"pose_map": {"happy": {"tags": "[warm]{}{}"}}}, ("タグの型", "happy")),
+        ({"pose_map": {"happy": {"tags": "<soft{}"}}}, ("タグの型", "happy")),
+        ({"pose_map": {"happy": {"style": 3}}}, ("話し方の説明", "happy")),
+        ({"pose_map": {"happy": "x"}}, ("設定を読めません", "AttributeError")),
+    ])
+    def test_a_broken_v5_voice_is_named(self, isolated, voices, entry, words):
+        os.environ["L2_USE_REAL_TTS"] = "true"
+        self._write_v5_voice(isolated, **entry)
+        [(status, detail)] = self._mimi_row()
+        assert status == "FAIL" and detail.startswith("voice=mimi: ")
+        assert all(word in detail for word in words)
+
+    def test_an_unreadable_v5_file_is_fail_even_with_the_old_settings(self, isolated, voices):
+        """本番も同じファイルを読んで例外になり、全員の声が止まる。"""
+        os.environ["L2_USE_REAL_TTS"] = "true"
+        (isolated / "voices-v5.json").write_text("{", encoding="utf-8")
+        [(status, detail)] = self._mimi_row()
+        assert status == "FAIL" and "JSONDecodeError" in detail
+
     def test_missing_voicepeak_of_non_required_does_not_fail_the_run(self, isolated):
         """必須でないキャラの VOICEPEAK が無くても、点検の全体は落とさない。
 
@@ -2407,6 +2456,51 @@ class TestVoiceSynthesis:
         os.environ["L2_USE_REAL_TTS"] = "false"
         assert self._run(isolated) == {}
         assert engines.calls == []
+
+    def _version_row(self, root) -> list[tuple[str, str]]:
+        report = preflight.Report()
+        preflight.run_static(report, root, "dev", get_all_characters(), set())
+        return [(check.status, check.detail) for check in report.checks if check.name == "tts-engine/irodori"]
+
+    def test_the_running_version_is_shown(self, isolated, engines, voices, monkeypatch):
+        """新しい版と前の版のどちらの声で配信に出るのかを、起動前に見られるようにする。"""
+        monkeypatch.setattr(preflight, "_running_irodori", lambda: "vd")
+        assert self._version_row(isolated) == [("INFO", "vd")]
+        monkeypatch.setattr(preflight, "_running_irodori", lambda: "")
+        assert self._version_row(isolated) == []
+
+    def test_a_version_without_settings_is_told_apart_from_a_broken_voice(self, isolated, engines, voices, monkeypatch):
+        """サイドカーだけ先に新しい版へ替えたとき。設定のある人だけ声を作り、無い人には直し方を出す。"""
+        monkeypatch.setattr(preflight, "_running_irodori", lambda: "v5")
+        (isolated / "voices-v5.json").write_text(json.dumps({"voices": {"sakura": {}, "aruka": {}}}), encoding="utf-8")
+        checks = self._run(isolated)
+        assert {slug: check.status for slug, check in checks.items()} == {
+            "mimi": "FAIL", "chisame": "FAIL", "sakura": "PASS", "octamaid": "PASS", "aruka": "PASS",
+        }
+        assert "動いている irodori サイドカーは v5" in checks["mimi"].detail and "-Models" in checks["mimi"].detail
+        assert sorted(slug for slug, *_ in engines.calls) == ["aruka", "octamaid", "sakura"]
+        assert self._exit_code(checks) == preflight.EXIT_FAILED
+
+    @pytest.mark.parametrize("answer,version", [
+        (b'{"status": "ok", "models": ["v5"], "version": {"code": "c", "weights": "w"}}', "v5"),
+        (b'{"status": "ok", "models": ["vd"]}', "vd"),
+        (b'{"status": "ok", "models": []}', ""),
+        (b"ok", ""),
+        (None, ""),
+    ])
+    def test_reading_the_running_version(self, isolated, monkeypatch, answer, version):
+        asked = []
+
+        def urlopen(url, timeout):
+            asked.append(url)
+            if answer is None:
+                raise ConnectionRefusedError
+            return io.BytesIO(answer)
+
+        os.environ["L2_TTS_IRODORI_URL"] = "http://irodori.example:1/"
+        monkeypatch.setattr(preflight.urllib.request, "urlopen", urlopen)
+        assert _REAL_RUNNING_IRODORI() == version
+        assert asked == ["http://irodori.example:1/health"]
 
     def test_voices_that_are_not_watched_are_left_out(self, isolated, engines):
         edge = dataclasses.replace(get_character("aruka"), tts_provider="edge_tts", tts_voice="x")
@@ -6945,8 +7039,7 @@ class TestSilentAudio:
         response.read.return_value = buffer.getvalue()
         with patch("urllib.request.urlopen", return_value=response):
             duration, _ = _generate_irodori_single_file(
-                "x", caption="c", ref_wav=None, duration_scale=1.0, num_steps=1, t_schedule_mode="sway",
-                cfg_scale_speaker=1.0, seed=None, filepath=tmp_path / "a.wav", url="http://127.0.0.1:1/x",
+                {"mode": "vd", "text": "x"}, filepath=tmp_path / "a.wav", url="http://127.0.0.1:1/x",
             )
         assert duration == 0
 
@@ -7932,10 +8025,7 @@ def _leak_irodori_failure(raised, url="http://gpu-box.invalid:18080/synthesize")
     from lab_lounge import tts
 
     with patch("urllib.request.urlopen", side_effect=raised), pytest.raises(RuntimeError) as caught:
-        tts._generate_irodori_single_file(
-            _LEAK_LONG_BODY, caption="c", ref_wav=None, duration_scale=1.0, num_steps=1, t_schedule_mode="sway",
-            cfg_scale_speaker=1.0, seed=None, filepath=Path("x.wav"), url=url,
-        )
+        tts._generate_irodori_single_file({"mode": "vd", "text": _LEAK_LONG_BODY}, filepath=Path("x.wav"), url=url)
     return caught.value
 
 
@@ -9327,9 +9417,21 @@ class TestSetupOfTheScripts:
         """既定の場所は作者の環境のものなので、上書きの変数が読めないと第三者は動かせない。"""
         head = _read_public("sidecar/README.md").split("## 前提")[1].split("## 起動")[0]
         script = _read_public("scripts/run_irodori_sidecar.ps1")
-        for name in ("L2_IRODORI_REPO", "L2_IRODORI_HF_HOME"):
+        for name in ("L2_IRODORI_V5_REPO", "L2_IRODORI_REPO", "L2_IRODORI_HF_HOME"):
             assert name in head
             assert f"$env:{name}" in script
+
+    def test_readme_example_of_the_v5_voices_works(self, tmp_path, monkeypatch):
+        """声の設定は公開していないので、第三者が頼れるのは README の見本だけ。写して動く形に保つ。"""
+        from lab_lounge import tts
+
+        example = _read_public("README.md").split("`voices-v5.json` の形:")[1].split("```json")[1].split("```")[0]
+        (tmp_path / "voices-v5.json").write_text(example, encoding="utf-8")
+        (tmp_path / "mimi_ref.wav").write_bytes(b"x")
+        monkeypatch.setenv("L2_IRODORI_VOICES_V5_JSON", str(tmp_path / "voices-v5.json"))
+        voice = tts._resolve_v5_voice("mimi")
+        assert preflight._irodori_voice_problem(None, voice) is None
+        assert set(voice["pose_map"]) == {"happy", "special_sulky"}
 
     def test_sidecar_readme_has_no_stale_download_row(self):
         """offline が既定なので、毎回取り直すことはもう起きない。"""

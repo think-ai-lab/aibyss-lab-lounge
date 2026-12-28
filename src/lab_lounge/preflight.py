@@ -64,6 +64,7 @@ import sys
 import tempfile
 import time
 import tomllib
+import unicodedata
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Iterable, Iterator
@@ -1386,6 +1387,34 @@ def _check_personas(report: Report, characters: list[Any]) -> None:
             report.add(name, "WARN", f"{character.system_prompt_file} がなくサンプルで代替します")
 
 
+def _irodori_voice_problem(vd: dict | None, v5: dict | None) -> str | None:
+    """irodori の声の設定の、合成しなくても分かる誤りを 1 つ返す。無ければ None。
+
+    Args:
+        vd: voices.json の声（ひとつ前の版の設定。tts._resolve_irodori_voice の答え）。無ければ None
+        v5: voices-v5.json の声（新しい版の設定。tts._resolve_v5_voice の答え）。無ければ None
+
+    Raises:
+        Exception: 項目の形がおかしくて、確かめられない
+    """
+    for entry, file_name in ((vd, "voices.json"), (v5, "voices-v5.json")):
+        if entry and entry["ref_wav"] and not Path(entry["ref_wav"]).is_file():
+            return f"参照音声がありません ({file_name})"
+    if v5 is None:
+        return None
+    # v5 のタグの型 ("[warm]{}")。{} が [ ] の中にあると、合成は成功するのに、台詞が指示とみなされて無音になる。
+    # 全角のかっこも数える (v5 の本体は、全角を半角にそろえてから読む)。
+    poses = {"いつもの話し方": v5, **v5["pose_map"]}
+    for pose, control in poses.items():
+        before, mark, after = unicodedata.normalize("NFKC", control.get("tags", "{}")).partition("{}")
+        closed = all(part.count("[") == part.count("]") and part.count("<") == part.count(">") for part in (before, after))
+        if not mark or "{}" in after or not closed:
+            return f"タグの型には、かっこの外に {{}} が 1 つ要ります (voices-v5.json の {pose})"
+        if not isinstance(control.get("style", ""), str):
+            return f"話し方の説明が文字列ではありません (voices-v5.json の {pose})"
+    return None
+
+
 def _check_tts_config(
     report: Report, characters: list[Any], capture: _LogCapture | None = None, *, with_pipeline: bool = True,
 ) -> None:
@@ -1399,29 +1428,27 @@ def _check_tts_config(
     """
     if not _is_truthy(os.environ.get("L2_USE_REAL_TTS")):
         return
-    from .tts import _resolve_irodori_voice
+    from .tts import _resolve_irodori_voice, _resolve_v5_voice, irodori_versions
 
     for character in characters:
         name = f"tts-config/{character.slug}"
         required = character.slug in REQUIRED_CHARACTERS and with_pipeline
         if character.tts_provider == "irodori_vd":
             try:
-                voice = _resolve_irodori_voice(character.tts_voice)
+                v5 = _resolve_v5_voice(character.tts_voice)
+                # どちらのファイルにも声が無ければ、_resolve_irodori_voice が、理由の分かる例外を出す。
+                vd = None if irodori_versions(character.tts_voice) == ["v5"] else _resolve_irodori_voice(character.tts_voice)
+                problem = _irodori_voice_problem(vd, v5)
+            except FileNotFoundError as exc:
+                if capture is not None:
+                    capture.note_exception(name, exc)
+                problem = "声の設定がありません。L2_IRODORI_VOICES_V5_JSON か L2_IRODORI_VOICES_JSON を確かめてください"
             except Exception as exc:  # noqa: BLE001 - 壊れた JSON や形の違う JSON も、このキャラの行に留める
                 if capture is not None:
                     capture.note_exception(name, exc)
-                if isinstance(exc, FileNotFoundError):
-                    report.add(name, "FAIL", "voices.json がありません。L2_IRODORI_VOICES_JSON を確かめてください", required=required)
-                else:
-                    report.add(
-                        name, "FAIL",
-                        f"voice={character.tts_voice} を voices.json から読めません ({type(exc).__name__})",
-                        required=required,
-                    )
-                continue
-            ref_wav = voice.get("ref_wav")
-            if ref_wav and not Path(ref_wav).is_file():
-                report.add(name, "FAIL", f"voice={character.tts_voice} の参照音声がありません", required=required)
+                problem = f"設定を読めません ({type(exc).__name__})"
+            if problem is not None:
+                report.add(name, "FAIL", f"voice={character.tts_voice}: {problem}", required=required)
         elif character.tts_provider == "voicepeak":
             if shutil.which(os.environ.get("L2_TTS_VOICEPEAK_PATH", "voicepeak")) is None:
                 report.add(name, "FAIL", "voicepeak の実行ファイルがありません", required=required)
@@ -1520,8 +1547,23 @@ def _make_voice(character: Any) -> int:
         ).duration_ms
 
 
+def _running_irodori() -> str:
+    """動いている irodori サイドカーの版 ("v5" / "vd") を返す。分からなければ空文字。
+
+    つながらないときも空文字にする。つながらないことは、声を作る行 (tts-synth) が知らせる。
+    """
+    url = os.environ.get("L2_TTS_IRODORI_URL", "http://127.0.0.1:18080").rstrip("/")
+    try:
+        with urllib.request.urlopen(f"{url}/health", timeout=2.0) as response:  # noqa: S310 - 設定された URL のみ
+            return str(json.load(response)["models"][0])
+    except Exception:  # noqa: BLE001 - 届かない理由も、答えの形のちがいも問わない
+        return ""
+
+
 def _check_tts_synth(report: Report, characters: list[Any], capture: _LogCapture | None = None) -> None:
     """声の道を見張っているキャラの声を、1 人 1 回ずつ実際に作る。課金はなく、音は鳴らさない。
+
+    irodori は、動いている版も INFO で知らせる。その版の設定がない声は、作らずに FAIL にする。
 
     Args:
         report:     結果の記録先
@@ -1533,10 +1575,12 @@ def _check_tts_synth(report: Report, characters: list[Any], capture: _LogCapture
          1 回目を点検が引き受けるので、配信の最初の発話も待たされにくい。
     """
     from . import voice_paths
+    from .tts import irodori_versions
 
     if not _is_truthy(os.environ.get("L2_USE_REAL_TTS")):
         return
     misconfigured = {check.name for check in report.checks if check.status == "FAIL"}
+    running: str | None = None  # 動いている irodori の版。irodori の声を作る、最初の人のところで聞く
     # つながらないか、時間切れになった provider → 残りの人の行に出す理由。残りの人は試さない。
     # WHY 時間切れも: エンジンが固まっていると、1 人ずつ上限まで待ち、起動が 10 分以上待たされる。
     given_up: dict[str, str] = {}
@@ -1548,7 +1592,17 @@ def _check_tts_synth(report: Report, characters: list[Any], capture: _LogCapture
             if f"tts-config/{character.slug}" in misconfigured:
                 continue  # 作れない理由は、もう設定の行に出ている
             name = f"tts-synth/{character.slug}"
+            if provider == "irodori_vd" and running is None:
+                running = _running_irodori()
+                if running:
+                    report.add("tts-engine/irodori", "INFO", running)
             problem = given_up.get(provider)
+            # WHY ここで見る: サイドカーは 400 で断るが、画面の行には応答の本文を出さないので、理由が分からない。
+            if problem is None and provider == "irodori_vd" and running and running not in irodori_versions(character.tts_voice):
+                problem = (
+                    f"動いている irodori サイドカーは {running} ですが、voice={character.tts_voice} の {running} 用の設定がありません。"
+                    "設定を足すか、run_irodori_sidecar.ps1 の -Models で立て直してください"
+                )
             if problem is None:
                 started = time.monotonic()
                 try:

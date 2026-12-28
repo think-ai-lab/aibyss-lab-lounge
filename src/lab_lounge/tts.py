@@ -1125,25 +1125,29 @@ def _call_voicepeak(
     )
 
 
-# ─── irodori-TTS adapter (VoiceDesign / HTTP サイドカー経由) ──────────
+# ─── irodori-TTS adapter (HTTP サイドカー経由) ────────────────────────
 #
 # irodori-tts は torch + CUDA を要する重い ML スタックのため L2 本体には取り込まず、
 # 別プロセスの HTTP サイドカー (sidecar/irodori_server.py) として起動する。ここは
 # その stdlib HTTP クライアント (VOICEVOX adapter と同じく urllib のみで実装し、
-# L2 に新規依存を増やさない)。
+# L2 に新規依存を増やさない)。サイドカーは generic な合成エンドポイントに保つ
+# (他ツールからも再利用可)。
 #
-# provider "irodori_vd": VoiceDesign。声は固定 (self-ref アンカー + caption + seed)。
-# 表現は pose (→ 本文末の正規絵文字 + caption 末尾サフィックス) と speed (→ ds) のみ。
-# irodori は emotion 強度入力を持たないため emotion dict は使わない (pose-only)。
+# 声は固定 (見本の声 + seed)。表現は pose と speed のみ。irodori は emotion 強度入力を
+# 持たないため emotion dict は使わない (pose-only)。
 #
-# キャラ別設定 (caption / アンカー / seed / cfg / pose_map) は voices.json を
-# データ駆動で実行時ロードする (単一の真実源)。正典:
-# T:\irodori-tts\reference_voices\voices.json (L2_IRODORI_VOICES_JSON で上書き可)。
-# サイドカーは generic な合成エンドポイントに保つ (他ツールからも再利用可)。
+# サイドカーが動かす版は 2 つあり、頼み方がちがう:
+#   v5 … 話し方の説明 (style) と、読む文の中の英語のタグ。設定は voices-v5.json
+#   vd … ひとつ前の版。声と話し方の説明 (caption) と、本文末の絵文字。設定は voices.json
+# 1 つの依頼に、設定のある版の頼み方をすべて入れて送り、サイドカーが自分の版の分だけを使う。
+# WHY: どちらの版で話すかが「どちらのサイドカーを立てたか」だけで決まる。版を戻すときに L2 の
+#      設定も再起動も要らず、版のちがう頼み方を送ってしまう事故も起きない。
+#
+# provider の名前 "irodori_vd" は、どちらの版でも同じ (声の道の判定や帯、ログの名前として使っているため)。
 
 
 def _voices_json_path() -> Path:
-    """irodori 確定設定の正典 voices.json のパス (L2_IRODORI_VOICES_JSON で上書き可)。"""
+    """vd 用の声の設定 voices.json のパス (L2_IRODORI_VOICES_JSON で上書き可)。"""
     return Path(
         os.environ.get(
             "L2_IRODORI_VOICES_JSON",
@@ -1152,20 +1156,32 @@ def _voices_json_path() -> Path:
     )
 
 
-# voices.json は解決済みパスごとにキャッシュ (テストで別 fixture を指しても汚染しない)。
-# 実行中に voices.json を編集した場合は L2 再起動で反映される (= .env と同様の扱い)。
+def _voices_v5_json_path() -> Path:
+    """v5 用の声の設定 voices-v5.json のパス (L2_IRODORI_VOICES_V5_JSON で上書き可)。
+
+    既定は voices.json と同じフォルダ。見本の声は両方の版で同じ物を使うので、並べて置く。
+    """
+    override = os.environ.get("L2_IRODORI_VOICES_V5_JSON")
+    return Path(override) if override else _voices_json_path().with_name("voices-v5.json")
+
+
+# 声の設定は解決済みパスごとにキャッシュ (テストで別 fixture を指しても汚染しない)。
+# 実行中に編集した場合は L2 再起動で反映される (= .env と同様の扱い)。
 _voices_cache: dict[str, dict] = {}
 
 
 def _load_voices(path: Path | None = None) -> dict:
-    """voices.json を読み込んで返す (パスでキャッシュ)。
+    """声の設定ファイルを読み込んで返す (パスでキャッシュ)。
+
+    Args:
+        path: 省くと voices.json (vd)。v5 は _voices_v5_json_path() を渡す
 
     Returns:
-        raw dict ({"common": {...}, "voices": {slug: {caption, ref_wav, seed, pose_map, ...}}})。
-        ref_wav の絶対パス化は _resolve_irodori_voice 側で行う。
+        raw dict ({"common": {...}, "voices": {slug: {ref_wav, seed, pose_map, ...}}})。
+        ref_wav の絶対パス化は _resolve_irodori_voice / _resolve_v5_voice で行う。
 
     Raises:
-        FileNotFoundError: voices.json が存在しない (irodori_vd には必須)
+        FileNotFoundError: ファイルが存在しない
     """
     import json as _json
 
@@ -1333,20 +1349,26 @@ def _irodori_url() -> str:
     return f"{base}/synthesize"
 
 
-def _speed_to_duration_scale(speed: int | None) -> float:
+# 早口で長さを縮める倍率の下限。これより縮めると、言葉が入りきらない。
+# vd: ds<~0.7 は拡散が内容を詰め込めず後半が崩壊する (PoC ASR 実証: ds0.645 sim0.83 → ds0.85 sim0.98)。
+# v5: 0.85 倍では、早口の声 44 個中 4 個で、途中の言葉が抜けるか最後が切れた。0.9 倍以上では 72 個中 0 個。
+#     早口の話し方では、v5 の 0.95 倍が vd の 0.85 倍と同じ速さ (1 秒に 11.5 拍) になる。
+_VD_MIN_SCALE = 0.85
+_V5_MIN_SCALE = 0.95
+
+
+def _speed_to_duration_scale(speed: int | None, minimum: float = _VD_MIN_SCALE) -> float:
     """VOICEPEAK 互換の speed (既定 100) を irodori の duration_scale に変換する。
 
-    duration_scale = max(0.85, 100/speed)。speed が大きい (速い) ほど短く (=<1)、
-    小さいほど長く (=>1)。**0.85 を下限にクランプする**: ds<~0.7 は拡散が内容を詰め込めず
-    後半が崩壊する (PoC ASR 実証: ds0.645 sim0.83 → ds0.85 sim0.98)。早口は ds≈0.85+caption。
-    speed 未指定 / 不正は 1.0 (等倍)。
+    duration_scale = max(minimum, 100/speed)。speed が大きい (速い) ほど短く (=<1)、
+    小さいほど長く (=>1)。speed 未指定 / 不正は 1.0 (等倍)。
     """
     if not speed or speed <= 0:
         return 1.0
-    return round(max(0.85, 100.0 / float(speed)), 3)
+    return round(max(minimum, 100.0 / float(speed)), 3)
 
 
-# 短文の末尾幻聴 (= 尺の過剰予測) 抑制パラメータ。すべて env で上書き可。
+# vd だけの決まり: 短文の末尾幻聴 (= 尺の過剰予測) 抑制パラメータ。すべて env で上書き可。
 # WHY: irodori の duration predictor は短文の尺を過剰予測し (~3.4s floor)、余尺を
 # 「それっぽい発話」(語尾の癖の反復) で埋める = 末尾幻聴。duration_scale では取り戻せない
 # (実測 probe3: ds0.85 でも どうも/橋 は幻聴)。そこで短文だけ manual duration
@@ -1354,6 +1376,7 @@ def _speed_to_duration_scale(speed: int | None) -> float:
 # (実測 probe4: len×0.27s で どうも/橋 も完全クリーン、内容欠落なし)。
 # 漢字密集の極短文は char 数が実モーラを過小評価し早口になりうるが、内容は保持され
 # 幻聴の garble よりはるかに軽微 (ルカ判断で char ベース採用)。rate/閾値は実走で微調整。
+# v5 では、短い文でも余分な声が出ない (作った文 480 個で 0 個) ので、この決まりは使わない。
 _IRODORI_SHORT_CHARS = int(os.environ.get("L2_TTS_IRODORI_SHORT_CHARS", "12"))
 _IRODORI_SEC_PER_CHAR = float(os.environ.get("L2_TTS_IRODORI_SEC_PER_CHAR", "0.26"))
 _IRODORI_MIN_SEC = float(os.environ.get("L2_TTS_IRODORI_MIN_SEC", "0.6"))
@@ -1377,7 +1400,7 @@ def _short_text_seconds(spoken_text: str) -> float | None:
 
 
 def _resolve_irodori_voice(voice: str) -> dict:
-    """voice キーを voices.json から解決する (ref_wav は絶対パス化)。
+    """voice キーを voices.json (vd) から解決する (ref_wav は絶対パス化)。
 
     Returns:
         {"ref_wav": <abs path|None>, "caption": str, "seed": int|None,
@@ -1411,8 +1434,45 @@ def _resolve_irodori_voice(voice: str) -> dict:
     }
 
 
+def _resolve_v5_voice(voice: str) -> dict | None:
+    """voice キーを voices-v5.json から解決する (ref_wav は絶対パス化)。
+
+    Returns:
+        {"ref_wav": <abs path|None>, "seed": int|None, "style": str, "tags": str, "pose_map": dict,
+         "num_steps": int, "t_schedule_mode": str}。
+        ファイルが無いか、voice が未登録なら None (vd だけを使う環境では、これがふつう)
+    """
+    path = _voices_v5_json_path()
+    data = _load_voices(path) if path.is_file() else {}
+    entry = data.get("voices", {}).get(voice)
+    if entry is None:
+        return None
+    common = data.get("common", {})
+    ref_wav = entry.get("ref_wav")
+    return {
+        # ref_wav は、設定ファイルのあるフォルダ基準で解決する
+        "ref_wav": str(path.resolve().parent / ref_wav) if ref_wav else None,
+        "seed": entry.get("seed"),
+        "style": entry.get("style", ""),
+        "tags": entry.get("tags", "{}"),
+        "pose_map": entry.get("pose_map", {}),
+        "num_steps": int(common.get("num_steps", 24)),
+        "t_schedule_mode": str(common.get("t_schedule_mode", "nonuniform")),
+    }
+
+
+def irodori_versions(voice: str) -> list[str]:
+    """voice の設定がある irodori の版を返す (["vd", "v5"] / ["vd"] / ["v5"] / [])。
+
+    依頼に入れる頼み方を決めるのに使う。起動前の点検も、動いているサイドカーの版と比べるのに使う。
+    """
+    path = _voices_json_path()
+    versions = ["vd"] if path.is_file() and voice in _load_voices(path).get("voices", {}) else []
+    return versions + (["v5"] if _resolve_v5_voice(voice) is not None else [])
+
+
 def _irodori_control(voice: str, pose: str | None) -> tuple[str, str]:
-    """キャラの pose を (本文末絵文字, caption サフィックス) に変換する (pose-only)。
+    """キャラの pose を、vd 用の (本文末絵文字, caption サフィックス) に変換する (pose-only)。
 
     voices.json の pose_map[voice][pose] を引く。未対応 pose は ("", "") = neutral 扱い。
     emoji は ALLOWED_ANNOTATION_EMOJIS のみ (voices.json 側で担保)。
@@ -1433,28 +1493,100 @@ def _irodori_control(voice: str, pose: str | None) -> tuple[str, str]:
     return ctrl.get("emoji", ""), ctrl.get("caption_suffix", "")
 
 
-def _generate_irodori_single_file(
-    chunk_text: str,
-    *,
-    caption: str,
-    ref_wav: str | None,
-    duration_scale: float,
-    num_steps: int,
-    t_schedule_mode: str,
-    cfg_scale_speaker: float,
-    seed: int | None,
-    filepath: Path,
-    url: str,
-    seconds: float | None = None,
-) -> tuple[int, int]:
-    """1 チャンク分を irodori サイドカー (VoiceDesign) に合成依頼し WAV を保存する。
+def _irodori_spoken_text(chunk_text: str, voice: str) -> str:
+    """喋る文に直す (どちらの版でも同じ)。読み辞書 → 単位 → 小数 → 大きな数 ("5.5 m" → "5てんごメートル")。
+
+    WHY この順: 小数や大きな数を先に直すと、単位の前が数字でなくなり、単位を見つけられない。大きな数を
+    小数より先に直すと、"12,345.6" の小数点の前が数字でなくなり、小数を見つけられない。
+    """
+    return _spell_big_numbers(_normalize_decimals(_spell_units(_apply_readings(chunk_text, voice))))
+
+
+def _vd_form(spoken_text: str, voice: str, pose: str | None, speed: int | None) -> dict:
+    """vd (ひとつ前の版) への頼み方を作る。項目は sidecar/engine_vd.py。
+
+    pose は本文末の正規絵文字と caption 末尾の文に、speed は duration_scale に直す。
+
+    Raises:
+        ValueError / FileNotFoundError: voices.json に声が無い、voices.json が無い
+    """
+    entry = _resolve_irodori_voice(voice)
+    emoji, suffix = _irodori_control(voice, pose)
+    # num_steps / schedule / seed は voices.json 由来。env で全キャラまとめて上書きできる (この版だけ)。
+    seed_env = os.environ.get("L2_TTS_IRODORI_SEED", "")
+    seed = int(seed_env) if seed_env.strip() else entry["seed"]
+    # 短文は manual duration で predictor をバイパス (末尾幻聴抑制)。ただし pose 絵文字が
+    # 付く場合は predictor に任せる: 絵文字は笑い声等の発声を生むため、spoken_text 基準の
+    # 短い尺だとその発声が途中で切れる (実測 probe23: 笑いが詰まる)。絵文字付きは予測器が
+    # 発声分も含めて尺を取り、笑いが完走する (過剰予測=幻聴も出ない)。
+    seconds = None if emoji else _short_text_seconds(spoken_text)
+    form = {
+        "text": f"{spoken_text}{emoji}",
+        "caption": f"{entry['caption']}{suffix}",
+        "duration_scale": _speed_to_duration_scale(speed, _VD_MIN_SCALE),
+        "num_steps": int(os.environ.get("L2_TTS_IRODORI_NUM_STEPS", str(entry["num_steps"]))),
+        "t_schedule_mode": os.environ.get("L2_TTS_IRODORI_SCHEDULE", entry["t_schedule_mode"]),
+        "cfg_scale_speaker": entry["cfg_scale_speaker"],
+        "ref_wav": entry["ref_wav"],
+        "seed": seed,
+        "seconds": seconds,
+    }
+    return {key: value for key, value in form.items() if value is not None}
+
+
+# v5 は [ ] と < > で囲んだ所を「話し方の指示」と受け取り、声にしない ("参考[1]を見て" の [1] が消える)。
+# 答えの文にあるかっこは、読み上げを変えない（ ）に直してから渡す。全角も直すのは、v5 の本体が全角を半角に
+# そろえてから読むため。
+_V5_TAG_MARKS = str.maketrans({"[": "（", "［": "（", "<": "（", "＜": "（", "]": "）", "］": "）", ">": "）", "＞": "）"})
+
+
+def _v5_form(spoken_text: str, voice: str, pose: str | None, speed: int | None) -> dict:
+    """v5 への頼み方を作る。項目は sidecar/engine_v5.py。voices-v5.json に声があるときだけ呼ぶ。
+
+    話し方の説明は「いつもの話し方 + その pose の文」。タグは、その pose の物があれば置きかえる。
+    タグの型の {} に、喋る文が入る ("[warm]{}" → "[warm]こんばんは。")。
+    """
+    entry = _resolve_v5_voice(voice)
+    control = entry["pose_map"].get(pose or "", {})
+    form = {
+        "text": control.get("tags", entry["tags"]).replace("{}", spoken_text.translate(_V5_TAG_MARKS)),
+        "style": entry["style"] + control.get("style", ""),
+        "duration_scale": _speed_to_duration_scale(speed, _V5_MIN_SCALE),
+        "num_steps": entry["num_steps"],
+        "t_schedule_mode": entry["t_schedule_mode"],
+        "ref_wav": entry["ref_wav"],
+        "seed": entry["seed"],
+    }
+    return {key: value for key, value in form.items() if value is not None}
+
+
+def _irodori_payload(spoken_text: str, voice: str, pose: str | None, speed: int | None) -> dict:
+    """サイドカーへ送る依頼を作る。設定のある版の頼み方を、すべて入れる。
+
+    Returns:
+        両方あれば {"mode": "vd", …vd の項目…, "v5": {…v5 の項目…}}、片方だけなら {"mode": <版>, …項目…}
+
+    Raises:
+        ValueError / FileNotFoundError: どちらの版の設定にも、声が無い
+    """
+    versions = irodori_versions(voice)
+    if versions == ["v5"]:
+        return {"mode": "v5", **_v5_form(spoken_text, voice, pose, speed)}
+    # どちらの版の設定も無いときは、ここで、足りない物の分かる例外になる
+    payload = {"mode": "vd", **_vd_form(spoken_text, voice, pose, speed)}
+    if "v5" in versions:
+        payload["v5"] = _v5_form(spoken_text, voice, pose, speed)
+    return payload
+
+
+def _generate_irodori_single_file(payload: dict, *, filepath: Path, url: str) -> tuple[int, int]:
+    """1 チャンク分を irodori サイドカーに合成依頼し WAV を保存する。
 
     サイドカーは PCM16 WAV を返すので、VOICEVOX 経路と同様に stdlib `wave` で
     duration / sample_rate を読む。
 
     Args:
-        seconds: 手動 duration (秒)。指定すると irodori の duration predictor を
-            バイパスして尺を直接決める (短文の末尾幻聴抑制用)。None なら predictor。
+        payload: 依頼の中身 (_irodori_payload が作る)
 
     Returns:
         (duration_ms, sample_rate)
@@ -1464,23 +1596,6 @@ def _generate_irodori_single_file(
     import urllib.error
     import urllib.request
     import wave
-
-    payload: dict = {
-        "mode": "vd",
-        "text": chunk_text,
-        "caption": caption,
-        "duration_scale": duration_scale,
-        "num_steps": num_steps,
-        "t_schedule_mode": t_schedule_mode,
-        "cfg_scale_speaker": cfg_scale_speaker,
-    }
-    if ref_wav:
-        payload["ref_wav"] = ref_wav
-    if seed is not None:
-        payload["seed"] = seed
-    if seconds is not None:
-        # 手動 duration: 短文の尺過剰予測 (末尾幻聴) を回避する。predictor をバイパス。
-        payload["seconds"] = seconds
 
     timeout = float(os.environ.get("L2_TTS_IRODORI_TIMEOUT_SEC", "120"))
     body = _json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -1524,7 +1639,7 @@ def _call_irodori(
     on_chunk_ready=None,
     **kwargs,
 ) -> TTSResult:
-    """irodori-TTS サイドカー (VoiceDesign) 経由で音声合成する (pose-only)。
+    """irodori-TTS サイドカー経由で音声合成する (pose-only)。
 
     VOICEPEAK / VOICEVOX と同じく:
       - JSON 応答 (_parse_voicepeak_json) から say_text / speed / pose を抽出
@@ -1532,13 +1647,10 @@ def _call_irodori(
       - 140 字でチャンク分割し、各チャンクを個別合成 + on_chunk_ready 通知
       - 結合 WAV は作らず chunk_audio_urls で全チャンクを返す
 
-    pose-only モデル (PoC 確定):
-      - voice → voices.json (caption / self-ref アンカー / seed / cfg / num_steps / schedule)
-      - pose → 本文末の正規絵文字 + caption 末尾サフィックス
-      - speed → duration_scale = max(0.85, 100/speed)
+    声と話し方の指示は、サイドカーの版ごとに作って 1 つの依頼に入れる (_irodori_payload)。
 
     Args:
-        voice:  irodori voice キー (voices.json の voices.<key>、例 "mimi")
+        voice:  irodori voice キー (voices.json / voices-v5.json の voices.<key>、例 "mimi")
     """
     out_dir = Path(output_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1546,65 +1658,28 @@ def _call_irodori(
     # JSON 応答から本文 / speed / pose を分離 (emotion は irodori では未使用)。
     say_text, _json_emotion, json_speed, json_pose = _parse_voicepeak_json(text)
     effective_speed = json_speed if json_speed is not None else speed
-    duration_scale = _speed_to_duration_scale(effective_speed)
-
-    entry = _resolve_irodori_voice(voice)
-    base_caption = entry["caption"]
-    ref_wav = entry["ref_wav"]
-    cfg_scale_speaker = entry["cfg_scale_speaker"]
-
     url = _irodori_url()
-    # num_steps / schedule は voices.json (common.realtime) 由来。env で上書き可。
-    num_steps = int(os.environ.get("L2_TTS_IRODORI_NUM_STEPS", str(entry["num_steps"])))
-    t_schedule_mode = os.environ.get("L2_TTS_IRODORI_SCHEDULE", entry["t_schedule_mode"])
-    # seed はキャラ毎固定 (voices.json)。env L2_TTS_IRODORI_SEED があれば全キャラ上書き。
-    seed_env = os.environ.get("L2_TTS_IRODORI_SEED", "")
-    seed = int(seed_env) if seed_env.strip() else entry["seed"]
-
-    # pose → emoji (本文末) + caption サフィックス (pose-only。emotion は使わない)。
-    # ターン単位で 1 回作り全チャンクに適用する。
-    emoji, suffix = _irodori_control(voice, json_pose)
-    caption_for_request = f"{base_caption}{suffix}" if suffix else base_caption
 
     chunks = _split_text_for_voicepeak(say_text)
+    # 喋る文の直しと声の指示は、依頼の中だけ。画面の文 (on_chunk_ready に渡す chunk_text) は元のまま。
+    payloads = [
+        _irodori_payload(_irodori_spoken_text(chunk, voice), voice, json_pose, effective_speed) for chunk in chunks
+    ]
+    # ds と emoji は vd の値、v5_ds は v5 の値 (v5 の設定が無ければ None)。
     logger.info(
-        "irodori チャンク分割: speaker=%s %d 個 (元 %d 文字) ds=%.3f pose=%s emoji=%r",
-        speaker or "(unknown)", len(chunks), len(say_text), duration_scale,
-        json_pose, emoji,
+        "irodori チャンク分割: speaker=%s %d 個 (元 %d 文字) ds=%.3f pose=%s emoji=%r v5_ds=%s",
+        speaker or "(unknown)", len(chunks), len(say_text), _speed_to_duration_scale(effective_speed),
+        json_pose, _irodori_control(voice, json_pose)[0],
+        _speed_to_duration_scale(effective_speed, _V5_MIN_SCALE) if "v5" in irodori_versions(voice) else None,
     )
 
     chunk_paths: list[Path] = []
     chunk_durations: list[int] = []
     sample_rate = 48000
 
-    for i, chunk_text in enumerate(chunks):
-        # 喋るテキストにだけ読み補正を適用 (HUD は元 chunk_text のまま)。
-        # 読み辞書 → 単位 → 小数正規化 → 大きな数 → 末尾に pose 絵文字、の順で request_text を組む。
-        # WHY この順: 小数や大きな数を先に直すと、単位の前が数字でなくなり、単位を見つけられない。大きな数を
-        # 小数より先に直すと、"12,345.6" の小数点の前が数字でなくなり、小数を見つけられない。
-        spoken_text = _spell_units(_apply_readings(chunk_text, voice))
-        spoken_text = _normalize_decimals(spoken_text)  # "5.5" → "5てんご"
-        spoken_text = _spell_big_numbers(spoken_text)  # "10,935" → "一万九百三十五"
-        request_text = f"{spoken_text}{emoji}" if emoji else spoken_text
-        # 短文は manual duration で predictor をバイパス (末尾幻聴抑制)。ただし pose 絵文字が
-        # 付く場合は predictor に任せる (seconds=None): 絵文字は笑い声等の発声を生むため、
-        # spoken_text 基準の短い尺だとその発声が途中で切れる (実測 probe23: 笑いが詰まる)。
-        # 絵文字付きは予測器が発声分も含めて尺を取り、笑いが完走する (過剰予測=幻聴も出ない)。
-        seconds = None if emoji else _short_text_seconds(spoken_text)
+    for i, (chunk_text, payload) in enumerate(zip(chunks, payloads)):
         filepath = out_dir / f"{uuid.uuid4()}.wav"
-        dur, sr = _generate_irodori_single_file(
-            request_text,
-            caption=caption_for_request,
-            ref_wav=ref_wav,
-            duration_scale=duration_scale,
-            num_steps=num_steps,
-            t_schedule_mode=t_schedule_mode,
-            cfg_scale_speaker=cfg_scale_speaker,
-            seed=seed,
-            filepath=filepath,
-            url=url,
-            seconds=seconds,
-        )
+        dur, sr = _generate_irodori_single_file(payload, filepath=filepath, url=url)
         chunk_paths.append(filepath)
         chunk_durations.append(dur)
         sample_rate = sr

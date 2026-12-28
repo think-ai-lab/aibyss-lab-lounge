@@ -86,10 +86,10 @@ CHARACTER_REGISTRY: dict[str, CharacterConfig] = {
         display_name="ミミ・オクタヴィア",
         nickname="ミミ",
         wake_word="ミミ様",
-        # TTS: irodori VoiceDesign（確定版）。サイドカー起動が前提
-        #   （aibyss.ps1 start -Irodori）。VOICEPEAK に戻すには
+        # TTS: irodori。サイドカー起動が前提（aibyss.ps1 start -Irodori）。VOICEPEAK に戻すには
         #   tts_provider="voicepeak" / tts_voice="Asumi Ririse"。
-        #   tts_voice は reference_voices/voices.json の voices.<key>（例 "mimi"）。
+        #   tts_voice は、声の設定（reference_voices/ の voices-v5.json と voices.json）の
+        #   voices.<key>（例 "mimi"）。"irodori_vd" という名前は、どちらの版の声でも使う。
         tts_provider="irodori_vd",
         tts_voice="mimi",
         system_prompt_file="system_mimi.txt",
@@ -116,7 +116,7 @@ CHARACTER_REGISTRY: dict[str, CharacterConfig] = {
         display_name="波心ちさめ",
         nickname="ちさめ",
         wake_word="ちさめさん",
-        # TTS: irodori VoiceDesign（確定版）。VOICEPEAK に戻すには
+        # TTS: irodori。VOICEPEAK に戻すには
         #   tts_provider="voicepeak" / tts_voice="Miyamai Moca"。
         tts_provider="irodori_vd",
         tts_voice="chisame",
@@ -145,7 +145,7 @@ CHARACTER_REGISTRY: dict[str, CharacterConfig] = {
         display_name="八重笠さくら",
         nickname="さくら",
         wake_word="さくらさん",
-        # TTS: irodori VoiceDesign（確定版）。VOICEPEAK に戻すには
+        # TTS: irodori。VOICEPEAK に戻すには
         #   tts_provider="voicepeak" / tts_voice="Haruno Sora"。
         tts_provider="irodori_vd",
         tts_voice="sakura",
@@ -192,10 +192,10 @@ CHARACTER_REGISTRY: dict[str, CharacterConfig] = {
         display_name="坂東ルカ",
         nickname="ルカ",
         wake_word=None,
-        # TTS: ほかのキャラと同じ irodori VoiceDesign にそろえる。ただし声はまだ無い
-        #   (reference_voices/voices.json に ruka の項目が無い)。ruka は配信者本人のキャラで、
+        # TTS: ほかのキャラと同じ irodori にそろえる。ただし声はまだ無い
+        #   (reference_voices/ の声の設定に ruka の項目が無い)。ruka は配信者本人のキャラで、
         #   呼びかけと挙手の振り分けからは router で外している。協働の相手からも speaks=False で外す。
-        #   機械的に話す必要が出たら、ルカ本人の声をサンプルに irodori で声を作り、voices.json に
+        #   機械的に話す必要が出たら、ルカ本人の声をサンプルに irodori で声を作り、声の設定に
         #   ruka を足してから speaks を True にする。以前の暫定の声 (VOICEPEAK の Frimomen) は
         #   破棄した (収録録画では、ルカの代わりにアルカが出演するため)。
         tts_provider="irodori_vd",
@@ -213,7 +213,7 @@ CHARACTER_REGISTRY: dict[str, CharacterConfig] = {
         # 暫定 wake word。.ppn 未整備のため Porcupine 検知は porcupine_model=None で当面オフ
         # （ルーティングは name/aliases のテキスト一致で可能）。
         wake_word="アルカさん",
-        # TTS: irodori VoiceDesign（確定版、AI ホスト）。VOICEVOX に戻すなら
+        # TTS: irodori（AI ホストの声）。VOICEVOX に戻すなら
         #   tts_provider="voicevox" / tts_voice=<冥鳴ひまりの style id>。
         tts_provider="irodori_vd",
         tts_voice="aruka",

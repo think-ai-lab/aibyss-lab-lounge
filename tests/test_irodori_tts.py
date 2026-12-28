@@ -1,16 +1,17 @@
 """
-test_irodori_tts.py — irodori-TTS adapter (VoiceDesign / pose-only / voices.json データ駆動) テスト
+test_irodori_tts.py — irodori-TTS adapter (pose-only / 声の設定ファイルのデータ駆動) テスト
 
 外部 HTTP サイドカー / GPU / 実モデルは一切呼ばない。
-  - 設定は自己完結の voices.json fixture (tmp に書き L2_IRODORI_VOICES_JSON で指す)
+  - 設定は自己完結の voices.json / voices-v5.json fixture (tmp に書き L2_IRODORI_VOICES_JSON で指す)
   - チャンク生成 (_generate_irodori_single_file) をモックして HTTP を回避
   - HTTP クライアント自体は urllib.request.urlopen をモックして検証
 全て決定性 (記憶: pytest 全 mock 方針)。CI / 無 GPU でも通る。
 
 確定設計 (pose-only):
-  - 声は固定 (anchor + caption + seed)。表現は pose (→正規絵文字 + caption サフィックス) と
-    speed (→ds=max(0.85,100/speed)) のみ。emotion は使わない。
-  - キャラ別設定は voices.json をデータ駆動で実行時ロード (単一の真実源)。
+  - 声は固定 (見本の声 + seed)。表現は pose と speed のみ。emotion は使わない。
+  - 頼み方はサイドカーの版ごとにちがい、設定のある版の分をすべて 1 つの依頼に入れる:
+      vd (voices.json)     … caption + 正規絵文字 + caption サフィックス、ds=max(0.85,100/speed)
+      v5 (voices-v5.json)  … 話し方の説明 + 英語のタグ、ds=max(0.95,100/speed)
 """
 
 import io
@@ -203,14 +204,8 @@ class _CapturingGen:
         self.sample_rate = sample_rate
         self.duration_ms = duration_ms
 
-    def __call__(self, chunk_text, *, caption, ref_wav, duration_scale, num_steps,
-                 t_schedule_mode, cfg_scale_speaker, seed, filepath, url, seconds=None):
-        self.calls.append({
-            "text": chunk_text, "caption": caption, "ref_wav": ref_wav,
-            "duration_scale": duration_scale, "num_steps": num_steps,
-            "t_schedule_mode": t_schedule_mode, "cfg_scale_speaker": cfg_scale_speaker,
-            "seed": seed, "url": url, "seconds": seconds,
-        })
+    def __call__(self, payload, *, filepath, url):
+        self.calls.append({"url": url, "seconds": None, **payload})  # seconds は、付かないこともある項目
         filepath.write_bytes(b"RIFF\x00\x00\x00\x00WAVE")
         return (self.duration_ms, self.sample_rate)
 
@@ -317,7 +312,9 @@ class _FakeResp:
 
 
 class TestGenerateIrodoriSingleFile:
-    def test_posts_vd_payload_and_writes_wav(self, tmp_path, monkeypatch):
+    _URL = "http://127.0.0.1:18080/synthesize"
+
+    def test_posts_the_payload_as_is_and_writes_wav(self, tmp_path, monkeypatch):
         captured = {}
 
         def fake_urlopen(req, timeout=None):
@@ -327,19 +324,11 @@ class TestGenerateIrodoriSingleFile:
 
         monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
         out = tmp_path / "c.wav"
-        dur, sr = tts_mod._generate_irodori_single_file(
-            "こんにちは", caption="やわらかい声。", ref_wav="R:/a.wav",
-            duration_scale=0.9, num_steps=24, t_schedule_mode="sway",
-            cfg_scale_speaker=5.0, seed=3, filepath=out, url="http://127.0.0.1:18080/synthesize",
-        )
-        assert sr == 48000 and dur == 1000 and out.is_file()
-        body = json.loads(captured["body"].decode("utf-8"))
+        payload = {"mode": "vd", "text": "こんにちは", "caption": "やわらかい声。", "v5": {"text": "[warm]こんにちは"}}
+        dur, sr = tts_mod._generate_irodori_single_file(payload, filepath=out, url=self._URL)
+        assert sr == 48000 and dur == 1000 and out.read_bytes() == _make_wav_bytes()
         assert captured["method"] == "POST"
-        assert body == {
-            "mode": "vd", "text": "こんにちは", "caption": "やわらかい声。",
-            "duration_scale": 0.9, "num_steps": 24, "t_schedule_mode": "sway",
-            "cfg_scale_speaker": 5.0, "ref_wav": "R:/a.wav", "seed": 3,
-        }
+        assert json.loads(captured["body"].decode("utf-8")) == payload
 
     def test_http_error_becomes_runtime_error(self, tmp_path, monkeypatch):
         import urllib.error
@@ -349,11 +338,7 @@ class TestGenerateIrodoriSingleFile:
 
         monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
         with pytest.raises(RuntimeError, match="boom"):
-            tts_mod._generate_irodori_single_file(
-                "x", caption="c", ref_wav="r.wav", duration_scale=1.0, num_steps=24,
-                t_schedule_mode="sway", cfg_scale_speaker=5.0, seed=None,
-                filepath=tmp_path / "e.wav", url="http://127.0.0.1:18080/synthesize",
-            )
+            tts_mod._generate_irodori_single_file({"mode": "vd"}, filepath=tmp_path / "e.wav", url=self._URL)
 
     def test_connection_error_becomes_runtime_error(self, tmp_path, monkeypatch):
         import urllib.error
@@ -362,11 +347,7 @@ class TestGenerateIrodoriSingleFile:
             lambda req, timeout=None: (_ for _ in ()).throw(urllib.error.URLError("refused")),
         )
         with pytest.raises(RuntimeError, match="接続できません"):
-            tts_mod._generate_irodori_single_file(
-                "x", caption="c", ref_wav="r.wav", duration_scale=1.0, num_steps=24,
-                t_schedule_mode="sway", cfg_scale_speaker=5.0, seed=None,
-                filepath=tmp_path / "e.wav", url="http://127.0.0.1:18080/synthesize",
-            )
+            tts_mod._generate_irodori_single_file({"mode": "vd"}, filepath=tmp_path / "e.wav", url=self._URL)
 
 
 # ─── provider 登録 + synthesize + characters ────────────────────────
@@ -615,38 +596,166 @@ class TestNormalizeDecimals:
         assert tts_mod._normalize_decimals("３.１４と2.5") == "３.１４と2てんご"
 
 
-class TestGenerateSecondsPayload:
-    def test_posts_seconds_when_given(self, tmp_path, monkeypatch):
-        captured = {}
+class TestVdRequestShape:
+    """ひとつ前の版への依頼の形。前の版のサイドカーや、同じ口を使う道具と約束した形なので、項目を変えない。"""
+
+    @staticmethod
+    def _sent(tmp_path, monkeypatch, text: str) -> dict:
+        """合成を頼み、サイドカーへ実際に届く JSON を返す。"""
+        bodies = []
 
         def fake_urlopen(req, timeout=None):
-            captured["body"] = req.data
+            bodies.append(json.loads(req.data.decode("utf-8")))
             return _FakeResp(_make_wav_bytes())
 
         monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
-        tts_mod._generate_irodori_single_file(
-            "やあ", caption="c", ref_wav="r.wav", duration_scale=1.0, num_steps=24,
-            t_schedule_mode="sway", cfg_scale_speaker=5.0, seed=3,
-            filepath=tmp_path / "s.wav", url="http://x/synthesize", seconds=2.08,
+        tts_mod._call_irodori(text, voice="mimi", output_dir=str(tmp_path))
+        [body] = bodies
+        return body
+
+    def test_the_whole_body(self, tmp_path, monkeypatch):
+        text = '{"response": "これは十二文字を超える長い本文です。", "pose": "special_sulky", "speed": 110}'
+        assert self._sent(tmp_path, monkeypatch, text) == {
+            "mode": "vd", "text": "これは十二文字を超える長い本文です。😏", "caption": "テスト用ミミの声。 拗ねてみせる演技。",
+            "duration_scale": 0.909, "num_steps": 24, "t_schedule_mode": "sway", "cfg_scale_speaker": 5.0,
+            "ref_wav": str(tmp_path / "mimi_ref.wav"), "seed": 3,
+        }
+
+    def test_seconds_only_for_a_short_text(self, tmp_path, monkeypatch):
+        assert self._sent(tmp_path, monkeypatch, "橋を渡りますわ。")["seconds"] == 2.08  # 8 字 × 0.26
+        assert "seconds" not in self._sent(tmp_path, monkeypatch, "これは十二文字を超える長い本文です。")
+
+
+# ─── 新しい版 (v5) への頼み方 ────────────────────────────────────────
+
+_V5_FIXTURE = {
+    "common": {"num_steps": 20, "t_schedule_mode": "nonuniform"},
+    "voices": {
+        "mimi": {
+            "ref_wav": "mimi_ref.wav", "seed": 7, "style": "上品な話し方。", "tags": "[warm]{}",
+            "pose_map": {
+                "happy": {"tags": "[chuckle][warm, amused]{}"},
+                "special_sulky": {"style": "拗ねてみせる演技で。", "tags": "[playfully sulky]{}"},
+            },
+        },
+        "chisame": {
+            "ref_wav": "chisame_ref.wav", "seed": 2, "style": "落ち着いた話し方。",
+            "pose_map": {"special_overdrive": {"style": "早口で。"}},
+        },
+    },
+}
+
+
+@pytest.fixture
+def v5_voices(tmp_path):
+    """voices.json の隣に voices-v5.json を置く。"""
+    path = tmp_path / "voices-v5.json"
+    path.write_text(json.dumps(_V5_FIXTURE, ensure_ascii=False), encoding="utf-8")
+    return path
+
+
+class TestV5Request:
+    @staticmethod
+    def _payload(text: str, voice: str = "mimi", pose: str | None = None, speed: int | None = None) -> dict:
+        return tts_mod._irodori_payload(tts_mod._irodori_spoken_text(text, voice), voice, pose, speed)
+
+    def test_both_forms_go_in_one_request(self, tmp_path, v5_voices):
+        """vd の項目は、v5 の設定を置く前と 1 つも変わらない。v5 の項目は、別の段に入る。"""
+        both = self._payload("こんばんは、アビスメイト。", pose="happy", speed=110)
+        v5 = both.pop("v5")
+        v5_voices.unlink()
+        assert both == self._payload("こんばんは、アビスメイト。", pose="happy", speed=110)
+        assert v5 == {
+            "text": "[chuckle][warm, amused]こんばんは、アビスメイト。", "style": "上品な話し方。",
+            "duration_scale": 0.95, "num_steps": 20, "t_schedule_mode": "nonuniform",
+            "ref_wav": str(tmp_path / "mimi_ref.wav"), "seed": 7,
+        }
+
+    def test_only_the_v5_file(self, monkeypatch, tmp_path, v5_voices):
+        """新しい版だけを用意した環境でも話せる。"""
+        monkeypatch.setenv("L2_IRODORI_VOICES_V5_JSON", str(v5_voices))
+        monkeypatch.setenv("L2_IRODORI_VOICES_JSON", str(tmp_path / "nope.json"))
+        payload = self._payload("こんばんは。")
+        assert payload["mode"] == "v5" and payload["text"] == "[warm]こんばんは。"
+        assert "caption" not in payload and "v5" not in payload
+
+    def test_a_voice_without_v5_settings_sends_only_the_old_form(self, v5_voices):
+        payload = self._payload("整えますね", voice="aruka")
+        assert payload["mode"] == "vd" and "v5" not in payload
+
+    def test_which_versions_a_voice_has(self, tmp_path, v5_voices):
+        """起動前の点検が、動いているサイドカーの版と比べる。"""
+        assert [tts_mod.irodori_versions(voice) for voice in ("mimi", "aruka", "nobody")] == [["vd", "v5"], ["vd"], []]
+        (tmp_path / "voices.json").unlink()
+        assert [tts_mod.irodori_versions(voice) for voice in ("mimi", "aruka")] == [["v5"], []]
+
+    def test_a_voice_only_in_the_v5_file(self, tmp_path, v5_voices):
+        table = json.loads((tmp_path / "voices.json").read_text(encoding="utf-8"))
+        del table["voices"]["mimi"]
+        (tmp_path / "voices.json").write_text(json.dumps(table), encoding="utf-8")
+        assert self._payload("こんばんは。")["mode"] == "v5"
+
+    def test_no_settings_at_all_raises(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("L2_IRODORI_VOICES_JSON", str(tmp_path / "nope.json"))
+        with pytest.raises(FileNotFoundError, match="nope.json"):
+            self._payload("こんばんは。")
+
+    @pytest.mark.parametrize("voice,pose,style,text", [
+        ("mimi", None, "上品な話し方。", "[warm]はい。"),
+        ("mimi", "neutral", "上品な話し方。", "[warm]はい。"),
+        ("mimi", "no-such-pose", "上品な話し方。", "[warm]はい。"),
+        ("mimi", "happy", "上品な話し方。", "[chuckle][warm, amused]はい。"),                       # タグだけ替わる
+        ("mimi", "special_sulky", "上品な話し方。拗ねてみせる演技で。", "[playfully sulky]はい。"),  # 文は足し、タグは替える
+        ("chisame", "special_overdrive", "落ち着いた話し方。早口で。", "はい。"),                  # タグを使わない人
+    ])
+    def test_pose_changes_style_and_tags(self, v5_voices, voice, pose, style, text):
+        v5 = self._payload("はい。", voice=voice, pose=pose)["v5"]
+        assert (v5["style"], v5["text"]) == (style, text)
+
+    def test_no_emoji_and_no_seconds(self, v5_voices):
+        """絵文字と、短い文の秒数の決まりは、ひとつ前の版だけの物。"""
+        payload = self._payload("うふふ", pose="happy")
+        assert payload["text"].endswith("🤭") and "🤭" not in payload["v5"]["text"]
+        assert "seconds" in self._payload("うふふ") and "seconds" not in self._payload("うふふ")["v5"]
+
+    @pytest.mark.parametrize("speed,vd,v5", [(150, 0.85, 0.95), (104, 0.962, 0.962), (100, 1.0, 1.0), (80, 1.25, 1.25)])
+    def test_fast_speech_is_shortened_less(self, v5_voices, speed, vd, v5):
+        """新しい版は、0.95 倍より縮めると言葉が抜ける。ゆっくりの側は同じ。"""
+        payload = self._payload("今日は、深海の話をします。", speed=speed)
+        assert (payload["duration_scale"], payload["v5"]["duration_scale"]) == (vd, v5)
+
+    @pytest.mark.parametrize("text,spoken", [
+        ("参考[1]を見て。", "参考（1）を見て。"),
+        ("参考［1］を見て。", "参考（1）を見て。"),        # 本体が全角を半角にそろえるので、全角も指示と読まれる
+        ("値は<b>三</b>です。", "値は（b）三（/b）です。"),
+        ("＜重要＞です。", "（重要）です。"),
+        ("「はい」（たぶん）", "「はい」（たぶん）"),
+    ])
+    def test_brackets_in_the_answer_are_not_instructions(self, v5_voices, text, spoken):
+        payload = self._payload(text)
+        assert payload["v5"]["text"] == f"[warm]{spoken}"  # 設定のタグは、そのまま残る
+        assert payload["text"] == text                      # ひとつ前の版には、いままでどおり
+
+    def test_experiment_variables_change_only_the_old_form(self, monkeypatch, v5_voices):
+        for name, value in (("NUM_STEPS", "32"), ("SCHEDULE", "linear"), ("SEED", "99")):
+            monkeypatch.setenv(f"L2_TTS_IRODORI_{name}", value)
+        payload = self._payload("こんばんは。")
+        assert [payload[key] for key in ("num_steps", "t_schedule_mode", "seed")] == [32, "linear", 99]
+        assert [payload["v5"][key] for key in ("num_steps", "t_schedule_mode", "seed")] == [20, "nonuniform", 7]
+
+    def test_path_defaults_to_the_folder_of_voices_json(self, monkeypatch, tmp_path):
+        assert tts_mod._voices_v5_json_path() == tmp_path / "voices-v5.json"
+        monkeypatch.setenv("L2_IRODORI_VOICES_V5_JSON", str(tmp_path / "elsewhere" / "v5.json"))
+        assert tts_mod._voices_v5_json_path() == tmp_path / "elsewhere" / "v5.json"
+
+    def test_hud_gets_the_original_text(self, tmp_path, cap_gen, v5_voices):
+        shown = []
+        text = '{"response": "深さは 5.5 m[1]です。", "pose": "happy"}'
+        tts_mod._call_irodori(
+            text, voice="mimi", output_dir=str(tmp_path), on_chunk_ready=lambda url, t, last, sp: shown.append(t),
         )
-        body = json.loads(captured["body"].decode("utf-8"))
-        assert body["seconds"] == 2.08
-
-    def test_no_seconds_key_when_none(self, tmp_path, monkeypatch):
-        captured = {}
-
-        def fake_urlopen(req, timeout=None):
-            captured["body"] = req.data
-            return _FakeResp(_make_wav_bytes())
-
-        monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
-        tts_mod._generate_irodori_single_file(
-            "やあ", caption="c", ref_wav="r.wav", duration_scale=1.0, num_steps=24,
-            t_schedule_mode="sway", cfg_scale_speaker=5.0, seed=3,
-            filepath=tmp_path / "s.wav", url="http://x/synthesize",
-        )
-        body = json.loads(captured["body"].decode("utf-8"))
-        assert "seconds" not in body
+        assert shown == ["深さは 5.5 m[1]です。"]
+        assert cap_gen.calls[0]["v5"]["text"] == "[chuckle][warm, amused]深さは 5てんごメートル（1）です。"
 
 
 # ─── 単位の読み ──────────────────────────────────────────────────────

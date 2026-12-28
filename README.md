@@ -117,11 +117,12 @@ uv sync --extra llm --extra llm-google --extra llm-anthropic `
 > （`docker run -d --name aibyss-voicevox -p 127.0.0.1:15021:50021 voicevox/voicevox_engine:cpu-0.26.0`）。
 > ホスト側を 15021 にするのは、既定の 50021 が Windows の永続除外レンジに入り bind できないため。
 >
-> **irodori-TTS（ニューラル音声クローン / VoiceDesign）について**: torch + CUDA を使うため
+> **irodori-TTS（ニューラル音声クローン）について**: torch + CUDA を使うため
 > 別プロセスの HTTP サイドカーとして動かす（[`sidecar/README.md`](sidecar/README.md)）。起動は
 > `aibyss-workspace/scripts/aibyss.ps1 start -Irodori` か `scripts/run_irodori_sidecar.ps1`（weights が未取得なら初回だけ `-AllowDownload` を付けて後者を流す）。
-> provider は `irodori_vd`（VoiceDesign）。確定版は self-ref アンカー + caption + seed + sway24。
-> どのキャラがどの provider を使うかは `characters.py` で定義する（確定版は ミミ/ちさめ/さくら/アルカ）。
+> 版は 2 つあり、既定は新しいほう（`v5`）。声をひとつ前の版（`vd`）へ戻すときは、サイドカーを止めて `-Models vd` で起動し直す。
+> provider の名前は、どちらの版でも `irodori_vd`。
+> どのキャラがどの provider を使うかは `characters.py` で定義する（irodori は ミミ/ちさめ/さくら/アルカ）。
 
 ### 環境変数
 
@@ -150,7 +151,9 @@ cp .env.example .env   # 既定値のまま動作する。秘匿値（API キー
 | `L2_VOICE_NOTICE_TIMEOUT_SEC` | `8` | 声の不調の知らせを LLM で作るときの時間切れ（秒）。再試行はしない |
 | `L2_VOICE_STUDIO_REPEAT_NOTICE` | `true` | スタジオのマイクの不調を一度知らせた後も、話し手の声が届かないたびに、オクタメイドが「まだ届いていません」と話の要点を伝える。`false` なら、続きは帯とカードだけで見せる |
 | `L2_PREFLIGHT_SYNTH_TIMEOUT_SEC` | `180` | `preflight --static` が、1 人の声を作るのを待つ上限（秒）。点検の間だけ、irodori と VOICEVOX の時間切れをこの値にする（起動直後の最初の合成は長くかかりうるため） |
-| `L2_IRODORI_VOICES_JSON` / `L2_IRODORI_READINGS_JSON` | `reference_voices/voices.json` / `…/readings.json` | irodori 設定の正典 / 読み辞書（読みが欠損でも動作） |
+| `L2_IRODORI_VOICES_JSON` | `reference_voices/voices.json` | irodori の声の設定（ひとつ前の版 `vd` の分） |
+| `L2_IRODORI_VOICES_V5_JSON` | `voices.json` と同じフォルダの `voices-v5.json` | irodori の声の設定（新しい版 `v5` の分。形は「[キャラクター](#キャラクター)」） |
+| `L2_IRODORI_READINGS_JSON` | `reference_voices/readings.json` | irodori の読み辞書（無くても動く） |
 | `L2_USE_REAL_STT` | `false` | `true` で real STT を呼ぶ |
 | `L2_STT_PROVIDER` | `faster-whisper` | STT プロバイダ（`openai` / `faster-whisper`） |
 | `L2_DEFAULT_SPEAKER` | `octamaid` | 既定キャラ slug（wake hint / 文字列一致なし時） |
@@ -175,14 +178,14 @@ cp .env.example .env   # 既定値のまま動作する。秘匿値（API キー
 
 | slug | 表示名 | ウェイクワード | LLM | TTS（ボイス） |
 |------|--------|--------------|-----|--------------|
-| `mimi` | ミミ・オクタヴィア | ミミ様 | OpenAI `gpt-6.2-sol` | irodori VoiceDesign（mimi） |
-| `chisame` | 波心ちさめ | ちさめさん | Google `gemini-helium` | irodori VoiceDesign（chisame） |
-| `sakura` | 八重笠さくら | さくらさん | Anthropic `claude-sonnet-5-6` | irodori VoiceDesign（sakura） |
+| `mimi` | ミミ・オクタヴィア | ミミ様 | OpenAI `gpt-6.2-sol` | irodori（mimi） |
+| `chisame` | 波心ちさめ | ちさめさん | Google `gemini-helium` | irodori（chisame） |
+| `sakura` | 八重笠さくら | さくらさん | Anthropic `claude-sonnet-5-6` | irodori（sakura） |
 | `octamaid` | オクタメイド | オクタメイド | 既定（OpenAI） | VOICEVOX（89 / Voidoll） |
-| `ruka` | 坂東ルカ | *(なし)* | 既定（OpenAI） | irodori VoiceDesign（ruka。声はまだ無い） |
-| `aruka` | アルカ（AIホスト） | アルカさん | Anthropic `claude-sonnet-5-6` | irodori VoiceDesign（aruka） |
+| `ruka` | 坂東ルカ | *(なし)* | 既定（OpenAI） | irodori（ruka。声はまだ無い） |
+| `aruka` | アルカ（AIホスト） | アルカさん | Anthropic `claude-sonnet-5-6` | irodori（aruka） |
 
-`ruka` は配信者本人のキャラで、声で話す経路を持たない（`characters.py` の `speaks=False`）。呼びかけと挙手の振り分け、協働の相手（`ask_character`）、`preflight` の既定の点検、定型句の WAV づくりから外れている。機械的に話す必要が出たら、本人の声をサンプルに irodori で声を作り、`reference_voices/voices.json` に `ruka` を足してから `speaks` を `True` にする。
+`ruka` は配信者本人のキャラで、声で話す経路を持たない（`characters.py` の `speaks=False`）。呼びかけと挙手の振り分け、協働の相手（`ask_character`）、`preflight` の既定の点検、定型句の WAV づくりから外れている。機械的に話す必要が出たら、本人の声をサンプルに irodori で声を作り、声の設定（`voices-v5.json` と `voices.json`）に `ruka` を足してから `speaks` を `True` にする。
 
 VOICEPEAK に戻すには `characters.py` の該当キャラの `tts_provider="voicepeak"` ＋ `tts_voice`（Asumi Ririse / Miyamai Moca / Haruno Sora）を編集する。
 
@@ -192,10 +195,47 @@ VOICEPEAK に戻すには `characters.py` の該当キャラの `tts_provider="v
 お手本を直すときは、問いも答えも本番で送る形（答えは次の JSON を 1 行で）のまま書く（`tests/test_characters.py` が形を見る）。
 
 irodori_vd キャラ（ミミ/ちさめ/さくら/アルカ）は **pose-only**：LLM 出力は `{speed, pose, response}` で、
-pose → 本文末の正規絵文字 + caption 末尾サフィックス、speed → duration_scale に変換される
-（声質は self-ref アンカー + caption + seed で固定。emotion は使わない）。
-設定の正典は `reference_voices/voices.json`（`L2_IRODORI_VOICES_JSON`）でデータ駆動。
+pose が話し方に、speed が長さの倍率（duration_scale）に変換される（声の質は、見本の声と seed で固定。emotion は使わない）。
 将来 VOICEPEAK を採用するキャラは `voicepeak_emotion_keys` を持ち emotion を出力する（機構は温存）。
+
+声の設定は、サイドカーの版ごとに 1 ファイルで、`reference_voices/` に見本の声と一緒に置く（公開はしていない）。
+L2 は、ある設定をすべて 1 つの依頼に入れて送り、動いているサイドカーが自分の版の分だけを使う。
+声をひとつ前へ戻すときは、サイドカーを `-Models vd` で起動し直す（L2 は触らない）。作り置きの声（つなぎ、挙手の一声、
+失敗のときの定型句）は WAV のまま残るので、版を替えたら `uv run --frozen --all-extras --no-sync python scripts/generate_filler_cache.py --force`
+で作り直す（作り直すまでは、作り置きの声だけが前の版のまま鳴る）。
+
+| ファイル | 版 | pose の表し方 | 長さの倍率の下限 |
+|---|---|---|---|
+| `voices-v5.json` | `v5` | 話し方の説明（日本語）の続き ＋ 台詞の前のタグ（英語） | 0.95 |
+| `voices.json` | `vd`（ひとつ前） | 声と話し方の説明の続き ＋ 台詞の後ろの絵文字 | 0.85 |
+
+`voices-v5.json` の形:
+
+```json
+{
+  "common": { "num_steps": 24, "t_schedule_mode": "nonuniform" },
+  "voices": {
+    "mimi": {
+      "ref_wav": "mimi_ref.wav",
+      "seed": 3,
+      "style": "落ち着いた知性と余裕がにじむ、上品で優雅な話し方。",
+      "tags": "[refined, composed, warm]{}",
+      "pose_map": {
+        "happy": { "tags": "[soft breathy chuckle][warm, warmly amused]{}" },
+        "special_sulky": { "style": "拗ねてみせる演技で、本気の不機嫌ではない。", "tags": "[playfully sulky]{}" }
+      }
+    }
+  }
+}
+```
+
+- `ref_wav`: 見本の声。相対パスは、この JSON のあるフォルダから探す。声の質（高さや年齢の感じ）は、ここから取る
+- `style`: 話し方の説明。声の質は書かない。`pose_map` の `style` は、いつもの説明の後ろに続ける
+- `tags`: 話し方のタグ。`{}` の所に台詞が入る。省くと、タグなし。`pose_map` の `tags` は、いつものタグの代わりになる。
+  言葉は irodori-TTS の [`docs/tags.csv`](https://github.com/Aratako/Irodori-TTS/blob/main/docs/tags.csv) から選ぶ
+- 書かれていない pose は、いつもの話し方で話す
+- 避ける書き方: 笑い（`[soft breathy chuckle]` など）を台詞の後ろに置くと、文の終わりが切れることがある。`<fast>` で台詞を
+  囲み、早口の説明と短い倍率も重ねると、声がつぶれることがある
 
 ### 読み辞書（readings）
 
@@ -230,9 +270,10 @@ irodori はエンジン側に読み上げ辞書 / g2p を**持たない**ため�
 > **5 桁以上の数**: irodori は、数字だけで書いた 5 桁以上の数を読みまちがえる（`20,500` →「にまんせんごひゃく」）。
 > 喋るテキストだけ漢数字に直す（`10,935` →「一万九百三十五」）。4 桁までと、`3万8000` のような書き方は、そのままで読める。
 
-> **短文の末尾幻聴**: irodori は短文の尺を過剰予測し、余尺を「それっぽい発話」で埋めることがある
+> **短文の末尾幻聴（`vd` だけ）**: ひとつ前の版は短文の尺を過剰予測し、余尺を「それっぽい発話」で埋めることがある
 > （「○○ですわ」のような語尾の反復）。L2 は短文（既定 ≤12 字）に **manual duration** を与えて
 > 尺予測器をバイパスし抑制する。`L2_TTS_IRODORI_SHORT_CHARS` / `_SEC_PER_CHAR` / `_MIN_SEC` で調整可。
+> `v5` では、作った文で試した範囲で余分な声が出なかったので、長さは版に任せる。
 
 ---
 
@@ -389,7 +430,7 @@ uv run --frozen --all-extras --no-sync python -m lab_lounge.preflight --paid --p
 
 引数の省略形（`--all` や `--pa`）は受け付けない。`--all` が `--allow-prod` として通ると、本番ストリームの拒否が外れてしまうため。
 
-**`--static` が作る声（`tts-synth/<キャラ>`）**: `L2_USE_REAL_TTS` が真なら、irodori と VOICEVOX を使うキャラの声を、本番と同じ関数で短い決まった文から 1 回ずつ作る。手元のエンジンなので課金はなく、音声は一時フォルダに作って捨てる。行は `[PASS ] tts-synth/mimi: 2.1 秒` のように出る。設定の形が正しいこと（`tts-config/<キャラ>`）と、声が実際に出ることは別なので、行も別にしている。起動直後の遅い 1 回目を点検が引き受けるので、配信の最初の発話も待たされにくい。`run_dev.ps1` と `run_prod.ps1` もこの点検を流すので、irodori サイドカーと VOICEVOX は先に起動しておく。`--paid` では流さない（1 ターンを通しで流すときに声を作るため）。
+**`--static` が作る声（`tts-synth/<キャラ>`）**: `L2_USE_REAL_TTS` が真なら、irodori と VOICEVOX を使うキャラの声を、本番と同じ関数で短い決まった文から 1 回ずつ作る。手元のエンジンなので課金はなく、音声は一時フォルダに作って捨てる。行は `[PASS ] tts-synth/mimi: 2.1 秒` のように出る。irodori は、動いている版も `[INFO ] tts-engine/irodori: v5` のように知らせ、その版の設定がない声は、作らずに FAIL にする。設定の形が正しいこと（`tts-config/<キャラ>`）と、声が実際に出ることは別なので、行も別にしている。起動直後の遅い 1 回目を点検が引き受けるので、配信の最初の発話も待たされにくい。`run_dev.ps1` と `run_prod.ps1` もこの点検を流すので、irodori サイドカーと VOICEVOX は先に起動しておく。`--paid` では流さない（1 ターンを通しで流すときに声を作るため）。
 
 **`--paid` の前提**: Redis、`L2_ENABLE_TOOLS` と `L2_ENABLE_RAG` と `L2_USE_C2_RETRIEVER` がすべて有効なら C2（`GET /health` が 200 を返すこと。ポートが開いているだけでは足りない）、必須キャラの TTS エンジン（irodori を使うキャラがいれば `aibyss.ps1 start -Irodori`、VOICEVOX）。`L2_USE_REAL_LLM` と `L2_USE_REAL_TTS` が真でないと、課金する前に止まる。`--no-pipeline` は Redis と TTS を前提にしないので、`L2_USE_REAL_TTS` を問わず、`tts/*` と `tts-config/*` の行は記録だけで合否に数えない。
 
@@ -401,7 +442,7 @@ uv run --frozen --all-extras --no-sync python -m lab_lounge.preflight --paid --p
 
 Redis と TTS エンジンは要らない（`tts/octamaid` はエンジンがなければ `[FAIL*]` になるが、合否に数えない）。既定の設定なら、router、意図判定、filler、本応答を 1 回ずつ呼ぶだけで済む（`L2_ENABLE_TOOLS` や `L2_ENABLE_RAG` を有効にしていれば Tavily や埋め込みも 1 回ずつ流れる）。`.env` で `L2_USE_REAL_LLM=true` にし、`OPENAI_API_KEY`（本応答と filler）と `ANTHROPIC_API_KEY`（router と意図判定）を入れる。`L2_USE_LLM_ROUTER`、`L2_USE_INTENT_GATE`、`L2_USE_HANDRAISE` をすべて `false` にすれば、OpenAI のキーだけで流せる。`L2_ENABLE_TOOLS` も有効にして C2 を求める設定なら、上の前提のとおり C2 も要る（なければ `.env.dev` の `L2_USE_C2_RETRIEVER` を `false` にする）。必須キャラを外し、TTS も通さないので、配信前の合格には使えない。
 
-TTS まで通すときは `--no-pipeline` を外す。irodori のアンカー音声（`voices.json` と参照音声）は公開していないので、第三者は VOICEVOX を使う `octamaid` で試せる（本応答と filler は OpenAI、TTS は VOICEVOX。router と意図判定の既定は Anthropic）。
+TTS まで通すときは `--no-pipeline` を外す。irodori の声（`voices-v5.json` と `voices.json`、見本の声）は公開していないので、第三者は VOICEVOX を使う `octamaid` で試せる（本応答と filler は OpenAI、TTS は VOICEVOX。router と意図判定の既定は Anthropic）。
 
 **`--paid` が流さない経路**: 本応答が FAIL のキャラは `pipeline` を `SKIP` にします。同じ Agent を通すので情報が増えず、壊れた応答が続くと待ち時間と課金だけが増えるためです。呼び出し側の本応答が FAIL なら、その組の協働も同じ理由で `SKIP` にします。`L2_ENABLE_TOOLS` が無効なら本番は `ask_character` を使わないので、協働も `SKIP` にし、`tools` の WARN で配信前の合格に使えないと知らせます。同じく本番は `retrieve_memory` も使わないので、`embeddings`、`c2`、`memory` も `SKIP` にして課金しません（`L2_ENABLE_RAG` だけが真なら `--static` が「RAG は効きません」と `WARN` で知らせます）。ほかに、名前を指定して流した `pipeline/ruka`（ルーティングの対象外）は常に `SKIP`、別枠のキャラの TTS エンジンが落ちていれば `pipeline` を `SKIP`、無効なフラグの経路（router、filler、Tavily、埋め込み、C2）も `SKIP` です。
 
@@ -435,8 +476,8 @@ PASS 36 / FAIL 1 / WARN 2 / SKIP 1 / 本応答の tokens in=52310 out=840
 
 **トラブルシュート**:
 - `deps/uv.lock` が FAIL: extra を選んだ `uv sync` や素の `uv sync` で、残りの extras が消えている。`uv sync --frozen --all-extras` で直る
-- `tts-config/<キャラ>` が FAIL: `L2_IRODORI_VOICES_JSON` の `voices.json` がないか、voice が未登録か、参照音声がないか、JSON の形が違う。既定の場所と `.env.example` の値は作者の環境のものなので、自分の `voices.json` を指す。全文は `logs/preflight/` に残る。LLM の経路だけ確かめるなら `--no-pipeline` で流せる
-- `tts-synth/<キャラ>` が FAIL: 声を実際に作れなかった。「つながりません」なら、エンジンを先に起動する（irodori は `aibyss-workspace/scripts/aibyss.ps1 start -Irodori`、VOICEVOX は `docker start aibyss-voicevox`）。同じエンジンを使う残りの人は、試さずに FAIL になる（時間切れのときも同じ）。「HTTP 500」のように 1 人だけが落ちるなら、その声の参照音声や `voices.json` の中身を疑う。「秒以内に声を作れませんでした」なら、エンジンが固まっていないかを見て、重いだけなら `L2_PREFLIGHT_SYNTH_TIMEOUT_SEC` を延ばす。全文は `logs/preflight/` に残る。アルカだけは `[FAIL*]` で合否に数えないが、オクタメイドの送り出しが不調になったときに、声で知らせる役が欠ける
+- `tts-config/<キャラ>` が FAIL: 声の設定（`voices-v5.json` か `voices.json`）がないか、voice が未登録か、参照音声がないか、JSON やタグの型の形が違う。既定の場所と `.env.example` の値は作者の環境のものなので、`L2_IRODORI_VOICES_JSON` で自分の `voices.json` を指す（`voices-v5.json` は同じフォルダから探す。別の場所なら `L2_IRODORI_VOICES_V5_JSON`）。全文は `logs/preflight/` に残る。LLM の経路だけ確かめるなら `--no-pipeline` で流せる
+- `tts-synth/<キャラ>` が FAIL: 声を実際に作れなかった。「つながりません」なら、エンジンを先に起動する（irodori は `aibyss-workspace/scripts/aibyss.ps1 start -Irodori`、VOICEVOX は `docker start aibyss-voicevox`）。同じエンジンを使う残りの人は、試さずに FAIL になる（時間切れのときも同じ）。「HTTP 500」のように 1 人だけが落ちるなら、その声の参照音声や設定の中身を疑う。「動いている irodori サイドカーは v5 ですが」と出たら、その版の設定に、そのキャラを足す（急ぐときは、設定のある版でサイドカーを起動し直す）。「秒以内に声を作れませんでした」なら、エンジンが固まっていないかを見て、重いだけなら `L2_PREFLIGHT_SYNTH_TIMEOUT_SEC` を延ばす。全文は `logs/preflight/` に残る。アルカだけは `[FAIL*]` で合否に数えないが、オクタメイドの送り出しが不調になったときに、声で知らせる役が欠ける
 - 終了コード 2 で `aibyss:events へ書き込むので止めました`: `--profile dev` なら `.env.dev` がないか `REDIS_STREAM_KEY` の誤り。`--allow-prod` は本番の正史へ書くので、dev の点検で付けない
 - `stream_context` が FAIL: `current.md` が UTF-8 以外で書かれている（PowerShell 5 の `>` など）。本番も起動時に同じ理由で落ちるので、UTF-8 で書き直す
 - `obs` が WARN で「形が不正です」: `L2_OBS_WS_URL` の形が不正（port が数字でないなど）。本番は OBS 連携を無効にして起動を続ける（立ち絵が動かず、V2 の `/status` に「OBS 未接続」の帯が出る）。`ws://host:port` の形に直す
