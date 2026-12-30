@@ -84,6 +84,10 @@ DEFAULT_ASSUMED_MAX_OUTPUT = 8192
 #     どちらでも bytes/2 は実際より多い側に出るので、上限の判定が甘くならない。
 _BYTES_PER_TOKEN_ESTIMATE = 2
 
+# Azure が、断っても料金を取る HTTP の番号。400 は内容の検査で止めたとき、408 は時間切れ。どちらも、送った文を読んだ分が
+# かかる（公式の FAQ、2026-12-30 に確認: https://learn.microsoft.com/en-us/azure/foundry-classic/openai/faq ）。
+_AZURE_CHARGED_ERRORS = (400, 408)
+
 # 2xx の応答がこの回数続いて、usage を 1 件も拾えていなければ、次を送る前に止める。
 _ZERO_USAGE_LIMIT = 3
 
@@ -715,12 +719,16 @@ class MeterStats:
 
 @dataclass
 class _Call:
-    """送る前に決めた、1 呼び出しの情報。本文は持たない。"""
+    """送る前に決めた、1 呼び出しの情報。本文は持たない。
+
+    refused_usd は、宛先が断っても料金を取るとき（Azure）の、読む分の多めの見積もり。取らない宛先なら 0。
+    """
 
     provider: str
     model: str
     price: Price | None
     reserved: float
+    refused_usd: float = 0.0
     selftest_key: str | None = None
     settled: bool = False
     lock: threading.Lock = field(default_factory=threading.Lock)
@@ -828,7 +836,8 @@ class UsageMeter:
         - 2xx が続いたのに usage を 1 件も拾えていなければ UsageCaptureLost
     受けた後:
         - usage を読めたら、その金額で記録する
-        - 2xx 以外で usage が無ければ 0 円（各社とも失敗した要求は課金しない）
+        - 2xx 以外で usage が無ければ 0 円（各社とも失敗した要求は課金しない）。ただし Azure の 400 と 408 は、読む分が
+          かかるので、入力だけの見積もりで記録する（tokens の数は返らない）
         - 2xx で usage を読めない、送信の例外、stream を最後まで読まずに閉じた、は見積もりの金額で記録する
           （WHY: 実際に課金されたかが分からないので、多い側で数えて上限を甘くしない）
 
@@ -1035,7 +1044,8 @@ class UsageMeter:
             self._pending += estimate
             self.stats.sent += 1
             self.stats.bump(provider, "sent")
-            call = _Call(provider, model, price, estimate)
+            refused = estimate_usd(price, size, 0) if llm_routes.is_azure_host(request.url.host or "") else 0.0
+            call = _Call(provider, model, price, estimate, refused_usd=refused)
             self._inflight[id(call)] = call
         return call
 
@@ -1057,7 +1067,8 @@ class UsageMeter:
             status, usd = "usage", cost_usd(call.price, usage)
         elif status in ("response", "stream_unfinished") and http_status is not None \
                 and not 200 <= http_status < 300:
-            status, usd = "http_error", 0.0
+            # WHY 形の誤りの 400 も同じに数える: 本文を読んで見分けるより、上限の側では多めに出るほうが安全。
+            status, usd = "http_error", call.refused_usd if http_status in _AZURE_CHARGED_ERRORS else 0.0
         else:
             status = "no_usage" if status == "response" else status
             usd = call.reserved

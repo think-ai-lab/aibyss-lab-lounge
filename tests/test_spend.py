@@ -340,6 +340,33 @@ class TestMeter:
         assert call["model"] == "gemini-3.1-flash-lite"
         assert call["tokens"]["input"] == 40
 
+    @pytest.mark.parametrize(("status", "charged"), [(400, True), (408, True), (401, False), (429, False)])
+    def test_refusal_by_azure_costs_the_prompt(self, ledger, tmp_path, status, charged):
+        """Azure は、内容の検査で断った要求（400）と時間切れ（408）にも、読んだ分の料金を取る。
+
+        WHY: 0 円と数えると、断られ続けたときに、上限を超えても止まらない。鍵の誤り（401）と混雑（429）は取られない。
+        """
+        body = _body(model="gpt-6.2-sol")
+        reply = {"error": {"code": "content_filter", "message": _SENTINEL}}
+        with spend.UsageMeter(ledger, "unit", max_usd=1.0) as meter, \
+                _client(lambda r: httpx.Response(status, json=reply)) as client:
+            sent = client.post("https://example.openai.azure.com/openai/v1/responses", json=body).request
+        expected = spend.estimate_usd(spend.PRICES["gpt-6.2-sol"], len(sent.content), 0) if charged else 0
+        assert ledger.total_usd == pytest.approx(expected) and (expected > 0) == charged
+        assert (meter.stats.http_errors, meter.stats.uncounted) == (1, 0)
+        assert [(c["status"], c["http_status"], c["tokens"]) for c in _calls(tmp_path)] == [("http_error", status, None)]
+        _assert_no_text(tmp_path)
+
+    def test_refusals_by_azure_reach_the_cap(self, ledger):
+        """断られ続けても、読む分が積み上がって、上限で止まる。"""
+        one = spend.estimate_usd(spend.PRICES["gpt-6.2-sol"], 4000, 20)
+        with spend.UsageMeter(ledger, "unit", max_usd=one * 3) as meter, \
+                _client(lambda r: httpx.Response(400, json={"error": {"code": "content_filter"}})) as client, \
+                pytest.raises(spend.BudgetExceeded):
+            for _ in range(20):
+                client.post("https://example.openai.azure.com/openai/v1/responses", json=_body(model="gpt-6.2-sol", pad="x" * 3800))
+        assert 1 <= meter.stats.sent < 20
+
     def test_http_error_costs_nothing(self, ledger, tmp_path):
         reply = {"type": "error", "error": {"message": _SENTINEL}}
         with spend.UsageMeter(ledger, "unit", max_usd=1.0) as meter, \
@@ -575,7 +602,7 @@ class TestStream:
         assert meter.stats.uncounted == 1
 
     def test_error_stream_closed_before_reading_costs_nothing(self, ledger, tmp_path):
-        """2xx 以外は各社とも課金しないので、読まずに閉じても 0 円の http_error にする。"""
+        """2xx 以外は（Azure の 400 と 408 を除いて）課金されないので、読まずに閉じても 0 円の http_error にする。"""
         stream = _Chunks(json.dumps({"error": {"message": _SENTINEL}}).encode())
 
         def handler(request):

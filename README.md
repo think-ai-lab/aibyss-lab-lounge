@@ -187,7 +187,7 @@ GPT を、OpenAI へ直接つなぐ代わりに、自分の Azure（Microsoft Fo
 - 一覧に書いていない GPT と、音声の書き起こし（`L2_STT_PROVIDER=openai`）、記憶の検索の埋め込みは、OpenAI へ直接つなぐ。`OPENAI_API_KEY` は残しておく
 - キャラのモデルを替えたら、一覧も書き替える。忘れると、そのモデルは OpenAI への直接の接続に戻る（声は出るが、請求先が変わる）
 - Azure が止まっても、OpenAI へ自動では切り替えない。ほかの LLM の失敗と同じに、定型句で会話を続ける
-- Azure は、送る文と答えに内容の検査（コンテンツ フィルター）をかける。直接のときには通る文が、HTTP 400（`content_filter`）で断られることがある
+- Azure は、送る文と答えに内容の検査（コンテンツ フィルター）をかける。直接のときには通る文が、HTTP 400（`content_filter`）で断られることがある。断られた要求にも、送った文を読む分の料金がかかる（[公式の FAQ](https://learn.microsoft.com/en-us/azure/foundry-classic/openai/faq)）
 
 ---
 
