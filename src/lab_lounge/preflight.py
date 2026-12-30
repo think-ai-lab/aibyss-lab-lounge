@@ -1397,15 +1397,16 @@ def _irodori_voice_problem(vd: dict | None, v5: dict | None) -> str | None:
     Raises:
         Exception: 項目の形がおかしくて、確かめられない
     """
-    for entry, file_name in ((vd, "voices.json"), (v5, "voices-v5.json")):
-        if entry and entry["ref_wav"] and not Path(entry["ref_wav"]).is_file():
-            return f"参照音声がありません ({file_name})"
+    if vd and vd["ref_wav"] and not Path(vd["ref_wav"]).is_file():
+        return "参照音声がありません (voices.json)"
     if v5 is None:
         return None
     # v5 のタグの型 ("[warm]{}")。{} が [ ] の中にあると、合成は成功するのに、台詞が指示とみなされて無音になる。
     # 全角のかっこも数える (v5 の本体は、全角を半角にそろえてから読む)。
     poses = {"いつもの話し方": v5, **v5["pose_map"]}
     for pose, control in poses.items():
+        if control.get("ref_wav") and not Path(control["ref_wav"]).is_file():
+            return f"参照音声がありません (voices-v5.json の {pose})"
         before, mark, after = unicodedata.normalize("NFKC", control.get("tags", "{}")).partition("{}")
         closed = all(part.count("[") == part.count("]") and part.count("<") == part.count(">") for part in (before, after))
         if not mark or "{}" in after or not closed:

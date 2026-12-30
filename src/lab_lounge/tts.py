@@ -1440,6 +1440,7 @@ def _resolve_v5_voice(voice: str) -> dict | None:
     Returns:
         {"ref_wav": <abs path|None>, "seed": int|None, "style": str, "tags": str, "pose_map": dict,
          "num_steps": int, "t_schedule_mode": str}。
+        pose_map の中の ref_wav (その pose だけの見本の声。無ければ None) も、絶対パスにしてある。
         ファイルが無いか、voice が未登録なら None (vd だけを使う環境では、これがふつう)
     """
     path = _voices_v5_json_path()
@@ -1448,14 +1449,19 @@ def _resolve_v5_voice(voice: str) -> dict | None:
     if entry is None:
         return None
     common = data.get("common", {})
-    ref_wav = entry.get("ref_wav")
+    folder = path.resolve().parent  # 見本の声は、設定ファイルのあるフォルダ基準で探す
+
+    def with_reference(settings: dict) -> dict:
+        """ref_wav を絶対パスにした写しを返す (書いていなければ None)。"""
+        ref_wav = settings.get("ref_wav")
+        return {**settings, "ref_wav": str(folder / ref_wav) if ref_wav else None}
+
     return {
-        # ref_wav は、設定ファイルのあるフォルダ基準で解決する
-        "ref_wav": str(path.resolve().parent / ref_wav) if ref_wav else None,
+        "ref_wav": with_reference(entry)["ref_wav"],
         "seed": entry.get("seed"),
         "style": entry.get("style", ""),
         "tags": entry.get("tags", "{}"),
-        "pose_map": entry.get("pose_map", {}),
+        "pose_map": {pose: with_reference(control) for pose, control in entry.get("pose_map", {}).items()},
         "num_steps": int(common.get("num_steps", 24)),
         "t_schedule_mode": str(common.get("t_schedule_mode", "nonuniform")),
     }
@@ -1549,6 +1555,10 @@ def _v5_form(spoken_text: str, voice: str, pose: str | None, speed: int | None) 
     base_style が false の pose では、いつもの話し方を付けず、その pose の文だけを使う。
     WHY: ささやきのように、ふだんと大きくちがう話し方は、いつもの説明 (「語尾をふんわりと伸ばす」など) が一緒に
          あると打ち消し合い、ほとんど変わらない (作った文で、息だけの声にならず、小声のままだった)。
+
+    ref_wav のある pose では、いつもの見本の声の代わりに、その見本を渡す。
+    WHY: この版は、見本の声の話し方まで写す。ぼそぼそやささやきは、説明やタグの言葉を変えるより、その話し方の声を
+         見本にするほうが、はっきり変わる (作った文で、言葉だけの 8 通りずつとくらべた)。
     """
     entry = _resolve_v5_voice(voice)
     control = entry["pose_map"].get(pose or "", {})
@@ -1558,7 +1568,7 @@ def _v5_form(spoken_text: str, voice: str, pose: str | None, speed: int | None) 
         "duration_scale": _speed_to_duration_scale(speed, _V5_MIN_SCALE),
         "num_steps": entry["num_steps"],
         "t_schedule_mode": entry["t_schedule_mode"],
-        "ref_wav": entry["ref_wav"],
+        "ref_wav": control.get("ref_wav") or entry["ref_wav"],
         "seed": entry["seed"],
         "lift_db": control.get("lift_db"),  # ささやきなど、小さすぎる話し方だけに書いてある
     }

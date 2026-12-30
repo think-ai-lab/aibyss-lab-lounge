@@ -1951,14 +1951,15 @@ class TestStaticFindings:
         (isolated / "a.wav").write_bytes(b"x")
         self._write_v5_voice(isolated, ref_wav="a.wav", style="上品に。", tags="[warm]{}", pose_map={
             "happy": {"tags": "[warm, amused]{}ふふふ。"}, "special_sulky": {"style": "拗ねて。"}, "x": {"tags": "<soft>{}</soft>"},
-            "whisper": {"style": "ささやく。", "base_style": False, "lift_db": 12.5},
+            "whisper": {"ref_wav": "a.wav", "style": "ささやく。", "base_style": False, "lift_db": 12.5},
         })
         if not with_vd:
             voices.unlink()
         assert self._mimi_row() == []
 
     @pytest.mark.parametrize("entry,words", [
-        ({"ref_wav": "no-such.wav"}, ("参照音声がありません", "voices-v5.json")),
+        ({"ref_wav": "no-such.wav"}, ("参照音声がありません", "voices-v5.json", "いつもの話し方")),
+        ({"pose_map": {"happy": {"ref_wav": "no-such.wav"}}}, ("参照音声がありません", "voices-v5.json", "happy")),
         ({"tags": "[warm]"}, ("タグの型", "いつもの話し方")),
         ({"tags": "[warm{}]"}, ("タグの型", "いつもの話し方")),  # 台詞が指示の中に入り、無音になる
         ({"tags": "［warm{}］"}, ("タグの型", "いつもの話し方")),  # 全角でも同じ
@@ -9436,6 +9437,25 @@ class TestSetupOfTheScripts:
         voice = tts._resolve_v5_voice("mimi")
         assert preflight._irodori_voice_problem(None, voice) is None
         assert set(voice["pose_map"]) == {"happy", "special_sulky"}
+
+    def test_readme_example_of_a_pose_with_its_own_reference_works(self, tmp_path, monkeypatch):
+        """ささやきの見本も、写して動く形に保つ。"""
+        from lab_lounge import tts
+
+        [example] = re.findall(r'^  `("special_whisper": .*)`$', _read_public("README.md"), re.MULTILINE)
+        voices = {"sakura": {"ref_wav": "sakura_ref.wav", "pose_map": json.loads("{" + example + "}")}}
+        (tmp_path / "voices-v5.json").write_text(json.dumps({"voices": voices}), encoding="utf-8")
+        monkeypatch.setenv("L2_IRODORI_VOICES_V5_JSON", str(tmp_path / "voices-v5.json"))
+        for name in ("sakura_ref.wav", "sakura_whisper_ref.wav"):
+            assert "参照音声がありません" in preflight._irodori_voice_problem(None, tts._resolve_v5_voice("sakura"))
+            (tmp_path / name).write_bytes(b"x")
+        assert preflight._irodori_voice_problem(None, tts._resolve_v5_voice("sakura")) is None
+        assert tts._v5_form("はい。", "sakura", "special_whisper", 85) == {
+            "text": "<soft>[soothing half-whisper]はい。</soft>",
+            "style": "やわらかな声のまま、耳元で、息まじりにそっと話す。声は消さず、小さく、ゆっくりと。",
+            "duration_scale": 1.176, "num_steps": 24, "t_schedule_mode": "nonuniform",
+            "ref_wav": str(tmp_path / "sakura_whisper_ref.wav"), "lift_db": 6,
+        }
 
     def test_sidecar_readme_has_no_stale_download_row(self):
         """offline が既定なので、毎回取り直すことはもう起きない。"""

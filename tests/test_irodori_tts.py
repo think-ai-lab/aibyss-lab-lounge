@@ -642,7 +642,9 @@ _V5_FIXTURE = {
             "ref_wav": "chisame_ref.wav", "seed": 2, "style": "落ち着いた話し方。",
             "pose_map": {
                 "special_overdrive": {"style": "早口で。"},
-                "special_bosoboso": {"style": "ぼそぼそと。", "base_style": False, "lift_db": 6},
+                "special_bosoboso": {
+                    "ref_wav": "chisame_bosoboso_ref.wav", "style": "ぼそぼそと。", "base_style": False, "lift_db": 6,
+                },
             },
         },
     },
@@ -720,6 +722,18 @@ class TestV5Request:
         """小さい所を持ち上げるのは、そう書いた話し方だけ。ほかの頼み方には、項目そのものが入らない。"""
         assert self._payload("はい。", voice="chisame", pose="special_bosoboso")["v5"]["lift_db"] == 6
         assert "lift_db" not in self._payload("はい。", voice="chisame", pose="special_overdrive")["v5"]
+
+    @pytest.mark.parametrize("pose,ref_wav", [
+        ("special_bosoboso", "chisame_bosoboso_ref.wav"),
+        ("special_overdrive", "chisame_ref.wav"),
+        (None, "chisame_ref.wav"),
+        ("no-such-pose", "chisame_ref.wav"),
+    ])
+    def test_a_pose_can_have_its_own_reference_voice(self, tmp_path, v5_voices, pose, ref_wav):
+        """見本の声が替わるのは、そう書いた話し方の、新しい版への頼み方だけ。"""
+        payload = self._payload("はい。", voice="chisame", pose=pose)
+        assert payload["v5"]["ref_wav"] == str(tmp_path / ref_wav)
+        assert payload["ref_wav"] == str(tmp_path / "chisame_ref.wav")  # ひとつ前の版には、いままでどおり
 
     def test_no_emoji_and_no_seconds(self, v5_voices):
         """絵文字と、短い文の秒数の決まりは、ひとつ前の版だけの物。"""
