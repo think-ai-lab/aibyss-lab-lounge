@@ -62,6 +62,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, NoReturn
 
+from . import llm_routes
+
 # ─── 定数 ─────────────────────────────────────────────────────────
 
 EXIT_OK = 0
@@ -205,6 +207,9 @@ _GEMINI_CACHE_WRITE_NOTE = (
 )
 
 # 公式の価格表で確かめた単価（標準の層、グローバルの経路）。確かめられない値は入れない。
+# Azure から呼ぶ GPT（llm_routes.py）も、この単価で数える。デプロイの種類が Global Standard なら、OpenAI へ直接つなぐ
+# ときと同じ額（2026-12-30 に、Azure の公開の価格の API で gpt-6.2-sol、gpt-6.1-terra、gpt-6-luna、gpt-5.4-mini、
+# gpt-5.4-nano を確かめた）。Data Zone は 1〜2 割高いが、要求からは種類が分からないので、少なめに出る。
 # 表にないモデルは流さない（UnpricedModel）。一時的な上書きは --price で渡し、支出の記録に残す。
 # WHY 支出の上限はこの表に依る: 表がずれると上限の判定もずれる。実際の請求は、各社の管理画面で確かめる。
 PRICES: dict[str, Price] = {
@@ -772,13 +777,13 @@ def last_call() -> dict[str, Any] | None:
 
 
 def _classify(request: Any) -> tuple[str, str | None, bool] | None:
-    """要求が 3 社の生成の API かどうかを見る。
+    """要求が 3 社の生成の API かどうかを見る。GPT を Azure から呼ぶ要求も、OpenAI と同じ道の終わりで見分ける。
 
     Returns:
         (provider, 道から読んだモデル名, stream を頼んだか)。生成の API でなければ None
 
     Raises:
-        UnpricedModel: 3 社のホストへの、知らない道の POST（数えられないので送らない）
+        UnpricedModel: 3 社と Azure のホストへの、知らない道の POST（数えられないので送らない）
     """
     if str(request.method).upper() != "POST":
         return None
@@ -791,8 +796,9 @@ def _classify(request: Any) -> tuple[str, str | None, bool] | None:
     if path.endswith("/chat/completions") or path.endswith("/responses"):
         return "openai", None, False
     host = (request.url.host or "").lower()
-    if host in _PROVIDER_HOSTS:
-        raise UnpricedModel(f"{_PROVIDER_HOSTS[host]} の、数え方を知らない道へは送りません")
+    provider = "Azure" if llm_routes.is_azure_host(host) else _PROVIDER_HOSTS.get(host)
+    if provider:
+        raise UnpricedModel(f"{provider} の、数え方を知らない道へは送りません")
     return None
 
 

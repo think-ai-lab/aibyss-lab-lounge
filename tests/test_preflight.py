@@ -1213,7 +1213,7 @@ class TestSecrets:
         os.environ["OPENAI_API_KEY"] = SECRET
 
         def boom():
-            raise RuntimeError(f"401 bad key {SECRET} and sk-abcdefghijkl and AIzaSyABCDEFG")
+            raise RuntimeError(f"401 bad key {SECRET} and sk-abcdefghijkl and AIzaSyABCDEFG and AQ.Ab1cdefghij")
 
         report = preflight.Report()
         preflight._check_raw_llm(report, capture, "router", "m", boom)
@@ -1221,6 +1221,7 @@ class TestSecrets:
         assert SECRET not in out
         assert "sk-abcdefghijkl" not in out
         assert "AIzaSyABCDEFG" not in out
+        assert "AQ.Ab1cdefghij" not in out
         assert "[REDACTED]" in out
 
     def test_api_error_body_is_not_shown(self, isolated, capsys, capture):
@@ -4446,6 +4447,98 @@ class TestImportsAndModelsScope:
             preflight._check_models(report, [character])
         detail = _status(report, "model/x").detail
         assert all(word in detail for word in ("openai", "gpt-main", "claude-filler"))
+
+
+class TestGptOnAzure:
+    """GPT を Azure から呼ぶ設定（L2_AZURE_MODELS）の点検。どのモデルがどこへ行くかと、足りない設定を知らせる。"""
+
+    @pytest.fixture(autouse=True)
+    def _settings(self, isolated):
+        """router と意図判定を切り、正しい宛先と鍵を入れる。モデルの一覧は、それぞれのテストで入れる。"""
+        os.environ.update(
+            _RAW_LLM_OFF, L2_FILLER_ENABLED="true", L2_USE_REAL_LLM="true", L2_STT_PROVIDER="faster-whisper",
+            AZURE_ACCESS_POINT="https://secret-name.openai.azure.com/", AZURE_API_KEY="dummy",
+        )
+
+    def _check(self, *slugs: str) -> tuple[preflight.Report, set[str]]:
+        report = preflight.Report()
+        return report, preflight._check_models(report, [get_character(slug) for slug in slugs])
+
+    def test_nothing_is_said_without_the_list(self):
+        """鍵と宛先があっても、一覧が空なら、これまでと同じ行だけが出る。"""
+        report, providers = self._check("mimi")
+        assert providers == {"openai"}
+        assert "azure" not in " ".join(f"{c.name} {c.detail}" for c in report.checks).lower()
+
+    def test_rows_show_which_models_go_to_azure(self):
+        """本応答は Azure、つなぎは直接、が 1 行で読める。"""
+        os.environ["L2_AZURE_MODELS"] = "gpt-6.2-sol"
+        report, providers = self._check("mimi")
+        assert providers == {"azure", "openai"}
+        assert _status(report, "model/mimi").detail == "main=azure:gpt-6.2-sol filler=gpt-5.4-mini"
+        assert _status(report, "url/azure").status == "PASS"
+        assert not [c for c in report.checks if c.name == "flag/L2_AZURE_MODELS"]
+
+    def test_every_place_that_calls_gpt_is_looked_at(self):
+        """router と、協働先の上書きの行にも azure: が付く。つなぎを切っていても、導入セリフのモデルを見落とさない。"""
+        os.environ.update(
+            L2_AZURE_MODELS="gpt-5.4-mini", L2_FILLER_ENABLED="false", L2_ENABLE_TOOLS="true", L2_ENABLE_RAG="false",
+        )
+        report, providers = self._check("mimi")  # GPT-5.4 mini を使うのは、導入セリフだけ
+        assert "azure" in providers and _status(report, "url/azure").status == "PASS"
+
+        os.environ.update(
+            L2_USE_LLM_ROUTER="true", L2_LLM_ROUTER_MODEL="gpt-5.4-mini", L2_ASK_CHARACTER_MODEL_OVERRIDE="gpt-5.4-mini",
+        )
+        report, _ = self._check("mimi")
+        assert _status(report, "model/router").detail.startswith("azure:gpt-5.4-mini ")
+        assert "azure:gpt-5.4-mini" in _status(report, "model/collab-override").detail
+
+    @pytest.mark.parametrize("providers", [{"azure"}, {"azure", "openai"}])
+    def test_the_openai_sdk_is_imported_once(self, providers):
+        """Azure も OpenAI の SDK で呼ぶので、Azure だけの設定でも読み込みを見る。"""
+        imported = []
+        with patch("importlib.import_module", imported.append):
+            preflight._check_imports(preflight.Report(), providers)
+        assert imported == ["openai", "langchain_openai"]
+
+    def test_only_the_needed_keys_are_required(self):
+        """GPT が全部 Azure なら、要るのは Azure の鍵だけ。書き起こしが OpenAI のときは、OpenAI の鍵も要る。"""
+        os.environ["L2_AZURE_MODELS"] = "gpt-6.2-sol,gpt-5.4-mini"
+        os.environ.pop("AZURE_API_KEY")
+        report, providers = self._check("mimi")
+        assert providers == {"azure"}
+        preflight._check_keys(report, providers, set())
+        assert _status(report, "key/azure").status == "FAIL"
+
+        os.environ["L2_STT_PROVIDER"] = "openai"
+        assert self._check("mimi")[1] == {"azure", "openai"}
+
+    @pytest.mark.parametrize("real_llm, status", [("true", "FAIL"), ("false", "WARN")])
+    def test_a_wrong_address_is_reported_without_echo(self, real_llm, status):
+        os.environ.update(
+            L2_AZURE_MODELS="gpt-6.2-sol", AZURE_ACCESS_POINT="https://secret-name.example.com/", L2_USE_REAL_LLM=real_llm,
+        )
+        row = _status(self._check("mimi")[0], "url/azure")
+        assert row.status == status
+        assert "AZURE_ACCESS_POINT" in row.detail and "secret-name" not in row.detail
+
+    @pytest.mark.parametrize("listed, words", [
+        ("gpt-6.2-sool,gpt-6.2-sol", "gpt-6.2-sool は"),  # 打ち間違い
+        ("claude-sonnet-5-6", "claude-sonnet-5-6 は"),  # GPT ではない
+        ("gpt-6-luna,gpt-6.1-terra", "どのモデルも使っていません"),  # 使っていないモデルだけ
+    ])
+    def test_a_list_that_does_nothing_is_a_warning(self, listed, words):
+        """声は出続けるので、点検で知らせないと、請求を見るまで気づけない。"""
+        os.environ["L2_AZURE_MODELS"] = listed
+        row = _status(self._check("mimi", "sakura")[0], "flag/L2_AZURE_MODELS")
+        assert row.status == "WARN" and words in row.detail
+
+    @pytest.mark.parametrize("slugs", [("mimi",), ("sakura",)])
+    def test_extra_deployed_models_are_fine(self, slugs):
+        """まだ使っていないモデルが混ざっていても、--characters でミミ様を外していても、知らせない。"""
+        os.environ["L2_AZURE_MODELS"] = "gpt-6.2-sol,gpt-6-luna"
+        assert not [c for c in self._check(*slugs)[0].checks if c.name == "flag/L2_AZURE_MODELS"]
 
 
 def _model_rows(report: preflight.Report) -> list[preflight.Check]:
@@ -7995,11 +8088,17 @@ class TestLeakConfiguredHost:
 
     @pytest.mark.parametrize("name", [
         "REDIS_URL", "L2_C2_URL", "L2_C2_URL_READONLY", "L2_TTS_VOICEVOX_URL", "L2_TTS_IRODORI_URL", "L2_OBS_WS_URL",
+        "AZURE_ACCESS_POINT",
     ])
     def test_each_endpoint_is_hidden_by_value(self, isolated, name):
         """定数をループすると、一覧から消えた名前はテストからも消える。名前は直書きする。"""
         os.environ[name] = "http://Some-Host.invalid:1"
         assert "some-host" not in preflight._one_line("to some-host.invalid:1 and SOME-HOST.invalid").lower()
+
+    def test_a_host_without_a_scheme_is_hidden(self, isolated):
+        """AZURE_ACCESS_POINT は、https:// を省いた形でも受け付ける。"""
+        os.environ["AZURE_ACCESS_POINT"] = "secret-name.openai.azure.com/ "
+        assert "secret-name" not in preflight._one_line("to https://secret-name.openai.azure.com/openai/v1/")
 
     @pytest.mark.parametrize("value,text", [
         ("redis://198.51.100.7:6379", "Error 10060 connecting to 198.51.100.7:6379."),
@@ -8021,7 +8120,8 @@ class TestLeakConfiguredHost:
         for path in Path(tts.__file__).parent.rglob("*.py"):
             if path.name != "preflight.py":
                 read.update(re.findall(r"""environ\.get\(\s*["']([A-Z0-9_]*_URL[A-Z0-9_]*)["']""", path.read_text(encoding="utf-8")))
-        assert read == set(preflight._ENDPOINT_ENV_NAMES)
+        # Azure の宛先は名前に _URL を含まないので、上の探し方では見つからない。
+        assert read | {"AZURE_ACCESS_POINT"} == set(preflight._ENDPOINT_ENV_NAMES)
 
     def test_dot_in_a_host_is_not_a_wildcard(self, isolated):
         os.environ["REDIS_URL"] = "redis://gpu.box:6379"

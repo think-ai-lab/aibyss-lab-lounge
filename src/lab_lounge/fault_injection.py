@@ -29,6 +29,7 @@ fault_injection.py — 故障注入（配信前の確かめ用）
   - 無効にした提供元の鍵は、そのプロセスのすべての呼び出しで無効になる。openai なら、本応答に加えて、
     filler、導入セリフ、埋め込み（記憶の検索）も失敗する。STT が openai なら文字起こしも失敗する。
   - google は GOOGLE_API_KEY と GEMINI_API_KEY の両方を差し替える（SDK がどちらを先に読むかに依らず無効にするため）。
+  - openai は Azure の鍵も一緒に差し替える（GPT を Azure から呼ぶ設定でも、失敗を起こすため）。
 """
 
 from __future__ import annotations
@@ -38,11 +39,13 @@ import os
 from collections.abc import MutableMapping
 from urllib.parse import urlsplit
 
+from .llm_routes import AZURE_KEY_ENV
+
 logger = logging.getLogger(__name__)
 
-# 受け付ける提供元と、その SDK が API キーを読む環境変数。
+# 受け付ける提供元と、そのモデルを呼ぶときに使う API キーの環境変数。
 PROVIDER_KEY_ENV: dict[str, tuple[str, ...]] = {
-    "openai": ("OPENAI_API_KEY",),
+    "openai": ("OPENAI_API_KEY", AZURE_KEY_ENV),
     "anthropic": ("ANTHROPIC_API_KEY",),
     "google": ("GOOGLE_API_KEY", "GEMINI_API_KEY"),
 }

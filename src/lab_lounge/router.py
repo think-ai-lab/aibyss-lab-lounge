@@ -263,7 +263,7 @@ def _call_router_llm(
             )
 
         else:
-            with open_openai(timeout=_timeout, max_retries=_max_retries) as client:
+            with open_openai(model=model, timeout=_timeout, max_retries=_max_retries) as client:
                 resp = client.chat.completions.create(
                     model=model,
                     messages=messages,

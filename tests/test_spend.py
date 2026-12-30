@@ -314,6 +314,14 @@ class TestMeter:
             client.post("https://api.anthropic.com/v1/messages/batches", json=_body())
         assert seen == []
 
+    def test_unknown_route_on_azure_is_not_sent(self, ledger):
+        """Azure の宛先は、リソースの名前が人によって違う。host の終わりで見分ける。"""
+        seen = []
+        with spend.UsageMeter(ledger, "unit", max_usd=1.0), _client(lambda r: seen.append(r)) as client, \
+                pytest.raises(spend.UnpricedModel, match="Azure"):
+            client.post("https://example.openai.azure.com/openai/v1/batches", json=_body(model="gpt-6.2-sol"))
+        assert seen == []
+
     def test_unpriced_model_is_not_sent(self, ledger):
         seen = []
         with spend.UsageMeter(ledger, "unit", max_usd=1.0), _client(lambda r: seen.append(r)) as client, \

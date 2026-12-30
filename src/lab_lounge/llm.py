@@ -11,6 +11,7 @@ llm.py — LLM アダプタ
   - モデルごとの送信の設定の表（get_model_settings）を持つ。Agent、つなぎ、ルーターも同じ表を読む
   - Anthropic と OpenAI へ送る HTTP クライアントを作る（open_anthropic、open_openai と、LangChain に渡す
     shared_anthropic_http_client、shared_openai_http_client）。混雑のときに提供元が求める長い待ち時間に、従わないため
+  - GPT を Azure から呼ぶ設定（llm_routes.py）なら、つなぐ先と鍵をそちらに替える
 
 【応答の読み方】
   - 本文: extract_text で、content の text のブロックだけをつなぐ（thinking などは読まない。None は空文字）
@@ -25,7 +26,7 @@ llm.py — LLM アダプタ
 
 【前提パッケージ (real mode)】
   provider ごとの extras が必要: uv sync --extra llm（openai）/ --extra llm-google / --extra llm-anthropic。
-  API キーは OPENAI_API_KEY / GOOGLE_API_KEY / ANTHROPIC_API_KEY。
+  API キーは OPENAI_API_KEY / GOOGLE_API_KEY / ANTHROPIC_API_KEY（Azure から呼ぶ GPT は AZURE_API_KEY）。
 """
 
 import email.utils
@@ -36,6 +37,8 @@ import os
 import time
 from dataclasses import dataclass
 from typing import Any
+
+from . import llm_routes
 
 logger = logging.getLogger(__name__)
 
@@ -201,18 +204,31 @@ def _drop_long_retry_after(provider: str, response: Any) -> None:
         )
 
 
+def _drop_openai_ids(request: Any) -> None:
+    """OpenAI の組織とプロジェクトの番号を、要求から消す（Azure へ送る HTTP クライアントの、要求のフック）。
+
+    WHY: SDK は OPENAI_ORG_ID と OPENAI_PROJECT_ID があれば読んで、どの宛先への要求にも付ける。Azure は使わないので、
+         別の会社へは渡さない。
+    """
+    for name in ("OpenAI-Organization", "OpenAI-Project"):
+        request.headers.pop(name, None)
+
+
 def _new_http_client(sdk: Any, provider: str) -> Any:
-    """SDK の既定の HTTP クライアントに、_drop_long_retry_after だけを足したものを作る。
+    """SDK の既定の HTTP クライアントに、_drop_long_retry_after を足したものを作る（Azure には _drop_openai_ids も）。
 
     Args:
         sdk:      anthropic か openai のモジュール。どちらも、同じ名前（DefaultHttpxClient）で既定のクライアントを
                   公開している（中で使う通信の部品は、SDK の版で httpx だったり httpx2 だったりする）
-        provider: ログに出す提供元の名前
+        provider: つなぐ先の名前（"Anthropic"、"OpenAI"、"Azure"）。ログにも出す
 
     NOTE: プロキシは HTTPS_PROXY で指定する。LangChain だけが読む OPENAI_PROXY と ANTHROPIC_PROXY は、HTTP クライアントを
           渡すと一緒に使えない（ChatOpenAI と ChatAnthropic が ValueError で知らせる）。
     """
-    return sdk.DefaultHttpxClient(event_hooks={"response": [functools.partial(_drop_long_retry_after, provider)]})
+    return sdk.DefaultHttpxClient(event_hooks={
+        "request": [_drop_openai_ids] if provider == "Azure" else [],
+        "response": [functools.partial(_drop_long_retry_after, provider)],
+    })
 
 
 def open_anthropic(*, timeout: float, max_retries: int) -> Any:
@@ -236,19 +252,24 @@ def open_anthropic(*, timeout: float, max_retries: int) -> Any:
     )
 
 
-def open_openai(**options: Any) -> Any:
+def open_openai(*, model: str | None = None, **options: Any) -> Any:
     """SDK を直接呼ぶ所（ルーター、つなぎ、書き起こし、記憶の検索の埋め込み）のための OpenAI のクライアントを作る。
 
     呼び出しごとに作り、``with`` で囲んで閉じる（使い回さない理由は open_anthropic と同じ）。
 
     Args:
+        model:     呼ぶ GPT。Azure から呼ぶ設定（llm_routes）なら、Azure へつなぐ。書き起こしと埋め込みでは渡さない
+                   （いつも OpenAI へ直接つなぐ）
         **options: openai.OpenAI に渡す設定（timeout、max_retries）。渡さない項目は SDK の既定（600 秒、2 回）になる
 
     Raises:
-        ImportError: openai のパッケージが入っていない
+        ImportError:       openai のパッケージが入っていない
+        RouteSettingError: Azure から呼ぶ設定なのに、鍵か宛先が無いか、宛先の形がおかしい
     """
     import openai
 
+    if model and llm_routes.uses_azure(model):
+        return openai.OpenAI(http_client=_new_http_client(openai, "Azure"), **_azure_target(model), **options)
     return openai.OpenAI(http_client=_new_http_client(openai, "OpenAI"), **options)
 
 
@@ -264,9 +285,12 @@ def shared_anthropic_http_client() -> Any:
     return _new_http_client(anthropic, "Anthropic")
 
 
-@functools.lru_cache(maxsize=1)
-def shared_openai_http_client() -> Any:
-    """ChatOpenAI に渡す、プロセスに 1 つの HTTP クライアント。閉じずに使い続ける（理由は Anthropic と同じ）。
+@functools.lru_cache(maxsize=None)
+def shared_openai_http_client(place: str = "OpenAI") -> Any:
+    """ChatOpenAI に渡す HTTP クライアント。つなぐ先ごとにプロセスに 1 つで、閉じずに使い続ける（理由は Anthropic と同じ）。
+
+    Args:
+        place: つなぐ先の名前（"OpenAI" か "Azure"）。混雑の知らせのログに、どちらが混んでいるのかを正しく出すために分ける
 
     WHY LangChain の既定を使わない: 応答のフックを足す口が無い。既定のクライアントにだけある、途切れた接続に気づく設定
          （TCP keepalive。60 秒の沈黙から動く）は無くなるが、L2 の要求はその前に時間切れになる（既定は 40 秒の沈黙）。
@@ -276,7 +300,44 @@ def shared_openai_http_client() -> Any:
     """
     import openai
 
-    return _new_http_client(openai, "OpenAI")
+    return _new_http_client(openai, place)
+
+
+# ─── GPT を Azure から呼ぶ（選び方は llm_routes.py）──────────────────
+
+@functools.lru_cache(maxsize=None)
+def _note_azure(model: str) -> None:
+    """Azure から呼ぶことを、モデルごとに 1 回だけログに出す（どこから請求が来るかを、後から読めるように）。"""
+    logger.info("%s は Azure から呼びます", model)
+
+
+def _azure_target(model: str) -> dict[str, Any]:
+    """OpenAI のクライアントを Azure へ向ける引数（宛先と鍵）を返す。openai.OpenAI にも ChatOpenAI にも渡せる。
+
+    WHY AzureOpenAI を使わない: Azure の新しい口（/openai/v1/）は、普通の OpenAI のクライアントで呼べる。API の版を
+         日付で書かずに済み、直接つなぐときと同じ部品を通る。
+
+    Raises:
+        RouteSettingError: 鍵か宛先が無いか、宛先の形がおかしい
+    """
+    target = {"base_url": llm_routes.azure_base_url(), "api_key": llm_routes.azure_key()}
+    _note_azure(model)
+    return target
+
+
+def openai_connection(model: str) -> dict[str, Any]:
+    """ChatOpenAI に渡す、つなぐ先の引数を返す。Azure から呼ぶ設定なら、宛先と鍵を足す。
+
+    http_socket_options を一緒に渡す理由は、shared_openai_http_client の NOTE にある。
+
+    Raises:
+        RouteSettingError: Azure から呼ぶ設定なのに、鍵か宛先が無いか、宛先の形がおかしい
+    """
+    if llm_routes.uses_azure(model):
+        return {
+            "http_client": shared_openai_http_client("Azure"), "http_socket_options": (), **_azure_target(model),
+        }
+    return {"http_client": shared_openai_http_client(), "http_socket_options": ()}
 
 
 # ─── モデルごとの送信の設定 ───────────────────────────────────────
@@ -637,7 +698,7 @@ def _call_openai(
     ChatOpenAI (langchain-openai) を使って LLM を呼び出す。
 
     langchain-openai が未インストールの場合は ImportError を送出する。
-    OPENAI_API_KEY 環境変数が必要。
+    OPENAI_API_KEY 環境変数が必要（Azure から呼ぶモデルでは AZURE_API_KEY と AZURE_ACCESS_POINT）。
 
     Args:
         text:          ユーザー発話テキスト
@@ -671,7 +732,7 @@ def _call_openai(
     _effort = get_model_settings(model).effort or get_llm_reasoning_effort()
     if _effort is not None:
         kwargs.setdefault("reasoning_effort", _effort)
-    llm = ChatOpenAI(model=model, http_client=shared_openai_http_client(), http_socket_options=(), **kwargs)
+    llm = ChatOpenAI(model=model, **openai_connection(model), **kwargs)
 
     # SystemMessage の組み立て: system_prompt + RAG context を結合
     parts: list[str] = []

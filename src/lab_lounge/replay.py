@@ -87,7 +87,7 @@ DEFAULT_WORKERS = 4
 
 # 判定に効く環境変数。meta に値を残し、再開のときに同じであることを確かめる。
 _ENV_IN_META = ("L2_LLM_ROUTER_MODEL", "L2_INTENT_GATE_MODEL", "L2_USE_LLM_ROUTER", "L2_USE_INTENT_GATE",
-                "L2_ROUTER_LLM_TIMEOUT_SEC", "L2_LLM_MAX_RETRIES")
+                "L2_ROUTER_LLM_TIMEOUT_SEC", "L2_LLM_MAX_RETRIES", "L2_AZURE_MODELS")
 _SDKS = ("anthropic", "openai", "google-genai", "httpx", "httpx2")
 
 # 再開のときに一致を求める meta の鍵。

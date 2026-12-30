@@ -78,7 +78,7 @@ from uuid import uuid4
 
 from dotenv import dotenv_values
 
-from . import degradation, voice_paths
+from . import degradation, llm_routes, voice_paths
 
 EXIT_OK = 0
 EXIT_FAILED = 1
@@ -136,6 +136,7 @@ _SECRET_ENV_NAMES = (
     "LANGSMITH_API_KEY",
     "LANGCHAIN_API_KEY",
     "VOYAGE_API_KEY",
+    llm_routes.AZURE_KEY_ENV,
     "L2_PORCUPINE_ACCESS_KEY",
     "L2_OBS_WS_PASSWORD",
 )
@@ -146,6 +147,7 @@ _SECRET_PATTERNS = (
     re.compile(r"\bghp_[A-Za-z0-9]{6,}"),
     re.compile(r"\beyJ[A-Za-z0-9_\-]{8,}(?:\.[A-Za-z0-9_\-]+)*"),
     re.compile(r"AIza[0-9A-Za-z_\-]{6,}"),
+    re.compile(r"\bAQ\.[0-9A-Za-z_\-]{6,}"),  # Google の新しい形の鍵
     re.compile(r"tvly-[A-Za-z0-9_\-]{6,}"),
     re.compile(r"lsv2_[A-Za-z0-9_\-]{6,}"),
     re.compile(r"pa-[A-Za-z0-9_\-]{16,}"),
@@ -165,6 +167,8 @@ _ENDPOINT_ENV_NAMES = (
     "L2_TTS_VOICEVOX_URL",
     "L2_TTS_IRODORI_URL",
     "L2_OBS_WS_URL",
+    # Azure のリソースの名前が host に入る。
+    llm_routes.AZURE_ENDPOINT_ENV,
 )
 
 # 値を表示してよい設定の許可リスト。秘匿値が混ざらないよう、名前を明示して絞る。
@@ -190,6 +194,7 @@ _OTHER_FLAGS = (
     "L2_LLM_REASONING_EFFORT",
     "L2_LLM_MAX_OUTPUT_TOKENS",
     "L2_PROMPT_CACHE_TTL",
+    llm_routes.AZURE_MODELS_ENV,
 )
 
 # 配信の経路が int() / float() でそのまま読む設定。壊れていると、読む経路が例外で止まる。
@@ -275,6 +280,7 @@ _PROVIDER_KEYS = {
     "openai": ("OPENAI_API_KEY",),
     "anthropic": ("ANTHROPIC_API_KEY",),
     "google": ("GOOGLE_API_KEY", "GEMINI_API_KEY"),
+    "azure": (llm_routes.AZURE_KEY_ENV,),
     "tavily": ("TAVILY_API_KEY",),
 }
 
@@ -453,7 +459,9 @@ def _endpoint_hosts() -> list[str]:
 
     WHY: box と box.lan を設定していて短い方を先に置き換えると、[HOST].lan と host の一部が残る。
     """
-    values = (os.environ.get(name, "") for name in _ENDPOINT_ENV_NAMES)
+    values = (os.environ.get(name, "").strip() for name in _ENDPOINT_ENV_NAMES)
+    # https:// を省いた形（AZURE_ACCESS_POINT は受け付ける）からも、host を読む。
+    values = (value if "://" in value else f"//{value}" for value in values)
     hosts = {location[0] for value in values if (location := _url_location(value)) and not _is_loopback_url(value)}
     return sorted(hosts, key=len, reverse=True)
 
@@ -966,7 +974,9 @@ def _check_imports(report: Report, providers: set[str], capture: _LogCapture | N
     modules = {"openai": ("openai", "langchain_openai"),
                "anthropic": ("anthropic", "langchain_anthropic"),
                "google": ("google.genai", "langchain_google_genai")}
-    targets = [name for provider in sorted(providers) for name in modules.get(provider, ())]
+    # Azure も OpenAI の SDK で呼ぶ。両方を使う設定でも、1 回だけ読み込む。
+    modules["azure"] = modules["openai"]
+    targets = list(dict.fromkeys(name for provider in sorted(providers) for name in modules.get(provider, ())))
     if _is_truthy(os.environ.get("L2_ENABLE_TOOLS")):
         targets.extend(("langchain.agents", "langchain_tavily", "lab_lounge.agent_middleware"))
 
@@ -995,10 +1005,22 @@ def _intent_route_enabled() -> bool:
     return is_intent_gate_enabled() or _handraise_enabled()
 
 
+def _target_of(provider: str, model: str) -> str:
+    """モデルをつなぐ先の名前を返す。Azure から呼ぶ GPT（llm_routes.py）は azure、ほかはプロバイダの名前。"""
+    return "azure" if provider == "openai" and llm_routes.uses_azure(model) else provider
+
+
+def _shown(model: str) -> str:
+    """点検の行に出すモデル名。Azure から呼ぶ GPT にだけ、azure: を付ける。"""
+    from .filler import _detect_provider
+
+    return f"azure:{model}" if _target_of(_detect_provider(model), model) == "azure" else model
+
+
 def _check_models(report: Report, characters: list[Any], *, today: date | None = None) -> set[str]:
     """経路ごとの実効モデルを表示し、使うプロバイダの集合を返す。
 
-    終了日が近いモデルと、価格表にないモデル名は WARN で知らせる。
+    終了日が近いモデルと、価格表にないモデル名は WARN で知らせる。GPT を Azure から呼ぶ設定も、ここで見る。
 
     Args:
         report:     結果の記録先
@@ -1006,7 +1028,7 @@ def _check_models(report: Report, characters: list[Any], *, today: date | None =
         today:      終了日までの日数を数える基準の日。None なら今日（テストで日付を固定するための口）
 
     Returns:
-        使うプロバイダの名前の集合
+        使うプロバイダの名前の集合。Azure から呼ぶ GPT は、openai の代わりに azure で入る（要る鍵が違うため）
     """
     from .filler import _detect_provider, is_filler_enabled
     from .pipeline import _get_llm_mode
@@ -1018,43 +1040,104 @@ def _check_models(report: Report, characters: list[Any], *, today: date | None =
     for character in characters:
         _, provider, model = _get_llm_mode(character)
         filler = effective_filler_model(character)
-        providers.add(provider)
+        providers.add(_target_of(provider, model))
         uses.setdefault(model, []).append(f"{character.slug} の本応答")
         # 無効なら呼ばれないので、使わない経路のキーがないだけで --paid を止めない。
         if is_filler_enabled():
-            providers.add(_detect_provider(filler))
+            providers.add(_target_of(_detect_provider(filler), filler))
             uses.setdefault(filler, []).append(f"{character.slug} のつなぎ")
         # ほかのキャラに聞く前の導入セリフは、つなぎを無効にしていても filler_model で作る。
         if tools_on:
             from .mcp_servers.ask_character import DEFAULT_INTRO_MODEL
 
             uses.setdefault(character.filler_model or DEFAULT_INTRO_MODEL, []).append(f"{character.slug} の導入セリフ")
-        report.add(f"model/{character.slug}", "INFO", f"main={provider}:{model} filler={filler}")
+        shown = f"main={_target_of(provider, model)}:{model} filler={_shown(filler)}"
+        report.add(f"model/{character.slug}", "INFO", shown)
 
     # ask_character.py はこれがあるとキャラの設定を無視し、全員の協働先を L2_LLM_PROVIDER のこのモデルにする。
     # ツールが無効なら読まれないので、使わない経路のキーがないだけで止めない。
     override = os.environ.get("L2_ASK_CHARACTER_MODEL_OVERRIDE", "")
     if override and tools_on:
         override_provider = os.environ.get("L2_LLM_PROVIDER", "openai")
-        providers.add(override_provider)
+        providers.add(_target_of(override_provider, override))
         uses.setdefault(override, []).append("協働先の上書き")
-        report.add("model/collab-override", "WARN", f"協働先は全員 {override_provider}:{override} を使います")
+        shown = f"{_target_of(override_provider, override)}:{override}"
+        report.add("model/collab-override", "WARN", f"協働先は全員 {shown} を使います")
 
     router_model = os.environ.get("L2_LLM_ROUTER_MODEL", _LLM_ROUTER_MODEL)
     intent_model = os.environ.get("L2_INTENT_GATE_MODEL", _INTENT_GATE_MODEL)
-    report.add("model/router", "INFO", f"{router_model} enabled={_is_llm_router_enabled()}")
-    report.add("model/intent", "INFO", f"{intent_model} enabled={_intent_route_enabled()}")
+    report.add("model/router", "INFO", f"{_shown(router_model)} enabled={_is_llm_router_enabled()}")
+    report.add("model/intent", "INFO", f"{_shown(intent_model)} enabled={_intent_route_enabled()}")
     if _is_llm_router_enabled():
-        providers.add(_detect_provider(router_model))
+        providers.add(_target_of(_detect_provider(router_model), router_model))
         uses.setdefault(router_model, []).append("router")
     if _intent_route_enabled():
-        providers.add(_detect_provider(intent_model))
+        providers.add(_target_of(_detect_provider(intent_model), intent_model))
         uses.setdefault(intent_model, []).append("intent")
     # 埋め込みは OpenAI 固定（retriever._embed）なので、--characters で OpenAI のキャラを外しても要る。
     if _memory_tool_enabled():
         providers.add("openai")
+    # 導入セリフのモデルは、上では providers に入らないので、使うモデルの一覧から見る。
+    if any(_target_of(_detect_provider(model), model) == "azure" for model in uses):
+        providers.add("azure")
+        _check_azure_address(report)
+        # 書き起こしは、いつも OpenAI へ直接つなぐ。GPT を全部 Azure へ移したときに、要る鍵を見落とさない。
+        # L2_USE_REAL_STT は見ない（run_loop が、その値によらず書き起こすため）。
+        if os.environ.get("L2_STT_PROVIDER", "openai") == "openai":
+            providers.add("openai")
+    _warn_idle_azure_models(report, uses)
     _warn_model_lifetimes(report, uses, today or date.today())
     return providers
+
+
+def _check_azure_address(report: Report) -> None:
+    """Azure の宛先（AZURE_ACCESS_POINT）の形を確かめる。通信はせず、宛先も表示しない。"""
+    try:
+        llm_routes.azure_base_url()
+    except llm_routes.RouteSettingError as exc:
+        broken = "FAIL" if _is_truthy(os.environ.get("L2_USE_REAL_LLM")) else "WARN"
+        report.add("url/azure", broken, str(exc))
+    else:
+        report.add("url/azure", "PASS", "Azure の宛先の形。モデル名と同じ名前のデプロイがあるかは、--paid で分かります")
+
+
+def _warn_idle_azure_models(report: Report, uses: dict[str, list[str]]) -> None:
+    """Azure から呼ぶモデルの一覧（L2_AZURE_MODELS）が、どこにも効いていないときに知らせる。
+
+    WHY: 書き間違いや、キャラのモデルを替えた後の直し忘れがあっても、GPT は OpenAI へ直接つないで声が出続ける。
+         請求を見るまで気づけない。デプロイしただけで、まだ使っていないモデルを書いておくのは構わないので、
+         知っている GPT の名前が 1 つでも効いていれば知らせない。
+
+    Args:
+        report: 結果の記録先
+        uses:   実際に使われるモデル名 → 使う所の一覧
+    """
+    listed = llm_routes.azure_models()
+    if not listed:
+        return
+
+    from .characters import get_all_characters
+    from .filler import _detect_provider
+    from .pipeline import _get_llm_mode
+    from .spend import UnpricedModel, provider_of
+
+    def is_known_gpt(name: str) -> bool:
+        try:
+            return provider_of(name) == "openai"
+        except UnpricedModel:
+            return False
+
+    # --characters で外したキャラのモデルを、使っていない名前に数えない。
+    models = {*uses, *(name for c in get_all_characters() for name in (_get_llm_mode(c)[2], effective_filler_model(c)))}
+    gpt_in_use = {name.lower() for name in models if _detect_provider(name) == "openai"}
+    idle = [name for name in listed if name not in gpt_in_use]
+    if odd := [name for name in idle if not is_known_gpt(name)]:
+        detail = f"{', '.join(odd)} は、知っている GPT の名前ではないので、どこにも効きません"
+    elif len(idle) == len(listed):
+        detail = "どのモデルも使っていません。GPT は、すべて OpenAI へ直接つなぎます"
+    else:
+        return
+    report.add(f"flag/{llm_routes.AZURE_MODELS_ENV}", "WARN", detail)
 
 
 def _warn_model_lifetimes(report: Report, uses: dict[str, list[str]], today: date) -> None:
