@@ -1412,6 +1412,12 @@ def _irodori_voice_problem(vd: dict | None, v5: dict | None) -> str | None:
             return f"タグの型には、かっこの外に {{}} が 1 つ要ります (voices-v5.json の {pose})"
         if not isinstance(control.get("style", ""), str):
             return f"話し方の説明が文字列ではありません (voices-v5.json の {pose})"
+        if not isinstance(control.get("base_style", True), bool):
+            return f"base_style は true か false です (voices-v5.json の {pose})"
+        lift = control.get("lift_db", 0)
+        # 上限 20 は、桁のまちがい (16 のつもりで 160) に気づくため。20 dB で 10 倍になる
+        if isinstance(lift, bool) or not isinstance(lift, (int, float)) or not 0 <= lift <= 20:
+            return f"lift_db は 0〜20 の数です (voices-v5.json の {pose})"
     return None
 
 

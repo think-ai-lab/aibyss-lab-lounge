@@ -1951,6 +1951,7 @@ class TestStaticFindings:
         (isolated / "a.wav").write_bytes(b"x")
         self._write_v5_voice(isolated, ref_wav="a.wav", style="上品に。", tags="[warm]{}", pose_map={
             "happy": {"tags": "[warm, amused]{}ふふふ。"}, "special_sulky": {"style": "拗ねて。"}, "x": {"tags": "<soft>{}</soft>"},
+            "whisper": {"style": "ささやく。", "base_style": False, "lift_db": 12.5},
         })
         if not with_vd:
             voices.unlink()
@@ -1964,6 +1965,9 @@ class TestStaticFindings:
         ({"pose_map": {"happy": {"tags": "[warm]{}{}"}}}, ("タグの型", "happy")),
         ({"pose_map": {"happy": {"tags": "<soft{}"}}}, ("タグの型", "happy")),
         ({"pose_map": {"happy": {"style": 3}}}, ("話し方の説明", "happy")),
+        ({"pose_map": {"happy": {"base_style": "false"}}}, ("base_style", "happy")),  # 文字の "false" は、真とみなされる
+        ({"pose_map": {"happy": {"lift_db": 160}}}, ("lift_db", "happy")),
+        ({"pose_map": {"happy": {"lift_db": "16"}}}, ("lift_db", "happy")),
         ({"pose_map": {"happy": "x"}}, ("設定を読めません", "AttributeError")),
     ])
     def test_a_broken_v5_voice_is_named(self, isolated, voices, entry, words):

@@ -269,7 +269,7 @@ class TestStart:
 @pytest.fixture
 def fake_irodori(monkeypatch):
     """irodori の本体の代わり。頼まれた SamplingRequest と、重みの取り方を覚える。"""
-    seen = SimpleNamespace(requests=[], batches=[], downloads=[], keys=[], messages=[])
+    seen = SimpleNamespace(requests=[], batches=[], downloads=[], keys=[], messages=[], sound=None)
 
     class Audio:
         """torch のテンソルの代わり。to_numpy が使う分だけ。"""
@@ -289,8 +289,8 @@ def fake_irodori(monkeypatch):
             return self._samples
 
     def answer(request):
-        audio = Audio(np.full((1, len(request.text) * 480), 0.5, dtype=np.float32))
-        return SimpleNamespace(audio=audio, sample_rate=_SR, messages=list(seen.messages))
+        samples = np.full((1, len(request.text) * 480), 0.5, dtype=np.float32) if seen.sound is None else seen.sound
+        return SimpleNamespace(audio=Audio(samples), sample_rate=_SR, messages=list(seen.messages))
 
     class Runtime:
         @classmethod
@@ -358,6 +358,25 @@ class TestV5Engine:
         assert fake_irodori.batches == [["あ", "ううう"], ["いい", "ええええ"]]
         assert [len(voice) // 480 for voice in voices] == [1, 2, 3, 4] and sample_rate == _SR
 
+    def test_quiet_parts_are_lifted_only_when_asked(self, fake_irodori):
+        """1 件ずつでも、まとめてでも、lift_db のある依頼の声だけが変わる。"""
+        engine = engine_v5.V5Engine()
+        engine.load()
+        fake_irodori.sound = np.full((1, 4800), 0.1, dtype=np.float32)
+        forms = [{"text": "あ", "lift_db": 6}, {"text": "いい"}]
+        alone = [engine.synthesize(form)[0] for form in forms]
+        together, _ = engine.synthesize_batch(forms)
+        for voices in (alone, together):
+            assert [float(voice.max()) for voice in voices] == pytest.approx([0.1995, 0.1], abs=0.001)
+
+    def test_the_end_of_a_whisper_is_not_cut(self, fake_irodori):
+        """小さい言葉のあとの短い「す」は、離れて付いた音ではない。持ち上げてから見るので、切られない。"""
+        engine = engine_v5.V5Engine()
+        engine.load()
+        loud, quiet = np.full(2400, 0.8, dtype=np.float32), np.full(24000, 0.01, dtype=np.float32)
+        fake_irodori.sound = np.concatenate([loud, quiet, loud])[None, :]
+        assert len(engine.synthesize({"text": "ささやきです", "lift_db": 16})[0]) == 28800
+
     def test_only_warnings_of_the_body_are_logged(self, fake_irodori, caplog):
         engine = engine_v5.V5Engine()
         engine.load()
@@ -386,6 +405,33 @@ class TestVdEngine:
         engine = engine_vd.VdEngine()
         engine.load()
         assert engine.weights == "rev123"
+
+
+class TestLiftQuietParts:
+    def test_quiet_words_come_up_and_a_loud_breath_is_held(self):
+        """0.01 の大きさで話す間に、0.9 の「サ」が 0.1 秒はさまる。"""
+        audio = np.full(_SR, 0.01, dtype=np.float32)
+        audio[20000:24800] = 0.9
+        lifted = audio_out.lift_quiet_parts(audio, _SR, 16)
+        assert lifted[:17000] == pytest.approx(0.0631, abs=0.0001)  # 16 dB = 6.31 倍
+        assert lifted[20000:24800] == pytest.approx(0.5) and lifted.dtype == np.float32
+
+    def test_no_sound_goes_over_the_limit(self):
+        """大きさが急に変わる音でも、変わり目で上限を超えない。"""
+        rng = np.random.default_rng(1)
+        steps = np.repeat(rng.choice([0.001, 0.03, 0.4, 1.0], 400), rng.integers(20, 900, 400))
+        audio = (steps * rng.choice([-1.0, 1.0], len(steps))).astype(np.float32)
+        assert 0.49 < np.abs(audio_out.lift_quiet_parts(audio, _SR, 20)).max() <= 0.5 + 1e-6
+
+    def test_both_channels_change_together(self):
+        """左右で倍率がちがうと、声の位置が動いて聞こえる。"""
+        audio = np.stack([np.full(4800, 0.9), np.full(4800, 0.09)], axis=1).astype(np.float32)
+        assert audio_out.lift_quiet_parts(audio, _SR, 12)[2400] == pytest.approx([0.5, 0.05])
+
+    @pytest.mark.parametrize("samples,lift", [([0.5], 0), ([], 12)])
+    def test_nothing_to_lift(self, samples, lift):
+        audio = np.array(samples, dtype=np.float32)
+        assert audio_out.lift_quiet_parts(audio, _SR, lift) is audio
 
 
 class TestDropTrailingBlip:

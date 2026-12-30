@@ -17,7 +17,8 @@ HTTP の受け答えは irodori_server.py、WAV への変換は audio_out.py に
     "seed": 3,                          # 任意。省くと、頼むたびにちがう声になる
     "duration_scale": 1.0,              # 任意
     "num_steps": 24,                    # 任意
-    "t_schedule_mode": "nonuniform"     # 任意
+    "t_schedule_mode": "nonuniform",    # 任意
+    "lift_db": 16                       # 任意。声の小さい所を、この分だけ大きくする
   }
 
 【版の固定】
@@ -30,7 +31,7 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
-from audio_out import drop_trailing_blip, to_numpy
+from audio_out import drop_trailing_blip, lift_quiet_parts, to_numpy
 
 logger = logging.getLogger("irodori_server")
 
@@ -100,7 +101,7 @@ class V5Engine:
 
     def synthesize(self, form: dict):
         """1 件を声にして (numpy 配列, サンプルレート) を返す。"""
-        return self._finish(self._runtime.synthesize(build_request(form)))
+        return self._finish(self._runtime.synthesize(build_request(form)), form)
 
     def synthesize_batch(self, forms: list[dict]):
         """複数の依頼をまとめて声にし、(配列のリスト, サンプルレート) を、依頼の順で返す。
@@ -120,14 +121,19 @@ class V5Engine:
         for members in groups.values():
             results = self._runtime.synthesize_batch([requests[index] for index in members])
             for index, result in zip(members, results):
-                voices[index], sample_rate = self._finish(result)
+                voices[index], sample_rate = self._finish(result, forms[index])
         return voices, sample_rate
 
     @staticmethod
-    def _finish(result):
-        """本体の結果を numpy 配列に直し、最後に離れて付いた短い音を落とす。"""
+    def _finish(result, form: dict):
+        """本体の結果を numpy 配列に直し、頼まれたら小さい所を持ち上げ、最後に離れて付いた短い音を落とす。
+
+        WHY 先に持ち上げる: ささやきの小さい言葉は、そのままだと、短い音を落とす処理が無音とみなす。すると、文の
+             終わりの「す」などが「離れて付いた短い音」に見えて、切られることがある。
+        """
         for message in result.messages:
             if message.startswith("warning"):
                 logger.warning("irodori: %s", message)
         sample_rate = int(result.sample_rate)
-        return drop_trailing_blip(to_numpy(result.audio), sample_rate), sample_rate
+        audio = lift_quiet_parts(to_numpy(result.audio), sample_rate, float(form.get("lift_db") or 0))
+        return drop_trailing_blip(audio, sample_rate), sample_rate

@@ -14,6 +14,11 @@ _BLIP_MAX_SEC = 0.1      # これより短い音だけを落とす。ふつう�
 _BLIP_MIN_GAP_SEC = 0.3  # 前の声から、これ以上あいているときだけ落とす
 _KEEP_TAIL_SEC = 0.3     # 落としたあと、前の声の後ろに残す無音
 
+# 小さい所を持ち上げるとき (lift_quiet_parts) の決まり
+_LIFT_PEAK = 0.5         # 持ち上げたあとの、いちばん大きい所の上限。1.0 を超えると音が割れる
+_LIFT_STEP_SEC = 0.005   # 倍率を決める細かさ。秒
+_LIFT_SPREAD = 4         # 倍率の変わり目を、前後のこまにならす幅。急に変えると音が濁る
+
 
 def to_numpy(audio):
     """本体が返した torch のテンソル (チャンネル数, サンプル数) を、WAV に書ける numpy 配列へ直す。
@@ -39,6 +44,37 @@ def wav_bytes(audio, sample_rate: int) -> bytes:
     buf = io.BytesIO()
     sf.write(buf, audio, int(sample_rate), format="WAV", subtype="PCM_16")
     return buf.getvalue()
+
+
+def lift_quiet_parts(audio, sample_rate: int, lift_db: float):
+    """小さい所を lift_db (dB) だけ大きくし、大きい所は上限 (_LIFT_PEAK) までに抑える。
+
+    WHY: v5 のささやきは、「サ」「シ」の息の音だけが大きく、ほかの所はそれより 20 dB ほど小さい (作った文で計測)。
+         そのまま流すと、言葉がゲームの音や BGM に埋もれる。全体を同じだけ大きくすると、先に「サ」の音が割れる。
+
+    Args:
+        audio:       (サンプル数,) か (サンプル数, チャンネル数) の numpy 配列
+        sample_rate: 1 秒あたりのサンプル数
+        lift_db:     持ち上げる量。6 で約 2 倍、12 で約 4 倍。0 以下なら、受け取った配列をそのまま返す
+    """
+    import numpy as np
+
+    if lift_db <= 0 or len(audio) == 0:
+        return audio
+    size = np.abs(audio) if audio.ndim == 1 else np.abs(audio).max(axis=1)
+    hop = max(1, int(sample_rate * _LIFT_STEP_SEC))
+    peaks = np.maximum.reduceat(size, np.arange(0, len(size), hop))  # こまごとの、いちばん大きい所
+    gains = np.minimum(10 ** (lift_db / 20), _LIFT_PEAK / np.maximum(peaks, 1e-9))
+    # 前後のこまの、いちばん小さい倍率を取ってから、平均でならす。取る幅を、ならす幅より 1 こま広くしてあるので、
+    # ならしたあとも上限を超えない
+    reach = _LIFT_SPREAD + 1
+    lowest = np.lib.stride_tricks.sliding_window_view(
+        np.pad(gains, _LIFT_SPREAD + reach, mode="edge"), 2 * reach + 1,
+    ).min(axis=1)
+    width = 2 * _LIFT_SPREAD + 1
+    smooth = np.convolve(lowest, np.full(width, 1 / width), mode="valid")
+    curve = np.interp(np.arange(len(size)), (np.arange(len(gains)) + 0.5) * hop, smooth).astype(audio.dtype)
+    return audio * (curve if audio.ndim == 1 else curve[:, None])
 
 
 def drop_trailing_blip(audio, sample_rate: int):

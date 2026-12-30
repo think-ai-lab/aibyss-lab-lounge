@@ -1545,17 +1545,22 @@ def _v5_form(spoken_text: str, voice: str, pose: str | None, speed: int | None) 
 
     話し方の説明は「いつもの話し方 + その pose の文」。タグは、その pose の物があれば置きかえる。
     タグの型の {} に、喋る文が入る ("[warm]{}" → "[warm]こんばんは。")。
+
+    base_style が false の pose では、いつもの話し方を付けず、その pose の文だけを使う。
+    WHY: ささやきのように、ふだんと大きくちがう話し方は、いつもの説明 (「語尾をふんわりと伸ばす」など) が一緒に
+         あると打ち消し合い、ほとんど変わらない (作った文で、息だけの声にならず、小声のままだった)。
     """
     entry = _resolve_v5_voice(voice)
     control = entry["pose_map"].get(pose or "", {})
     form = {
         "text": control.get("tags", entry["tags"]).replace("{}", spoken_text.translate(_V5_TAG_MARKS)),
-        "style": entry["style"] + control.get("style", ""),
+        "style": (entry["style"] if control.get("base_style", True) else "") + control.get("style", ""),
         "duration_scale": _speed_to_duration_scale(speed, _V5_MIN_SCALE),
         "num_steps": entry["num_steps"],
         "t_schedule_mode": entry["t_schedule_mode"],
         "ref_wav": entry["ref_wav"],
         "seed": entry["seed"],
+        "lift_db": control.get("lift_db"),  # ささやきなど、小さすぎる話し方だけに書いてある
     }
     return {key: value for key, value in form.items() if value is not None}
 

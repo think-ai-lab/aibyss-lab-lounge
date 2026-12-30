@@ -640,7 +640,10 @@ _V5_FIXTURE = {
         },
         "chisame": {
             "ref_wav": "chisame_ref.wav", "seed": 2, "style": "落ち着いた話し方。",
-            "pose_map": {"special_overdrive": {"style": "早口で。"}},
+            "pose_map": {
+                "special_overdrive": {"style": "早口で。"},
+                "special_bosoboso": {"style": "ぼそぼそと。", "base_style": False, "lift_db": 6},
+            },
         },
     },
 }
@@ -707,10 +710,16 @@ class TestV5Request:
         ("mimi", "happy", "上品な話し方。", "[warm, amused]はい。ふふふ。"),                         # タグだけ替わる
         ("mimi", "special_sulky", "上品な話し方。拗ねてみせる演技で。", "[playfully sulky]はい。"),  # 文は足し、タグは替える
         ("chisame", "special_overdrive", "落ち着いた話し方。早口で。", "はい。"),                  # タグを使わない人
+        ("chisame", "special_bosoboso", "ぼそぼそと。", "はい。"),                                # いつもの説明を付けない
     ])
     def test_pose_changes_style_and_tags(self, v5_voices, voice, pose, style, text):
         v5 = self._payload("はい。", voice=voice, pose=pose)["v5"]
         assert (v5["style"], v5["text"]) == (style, text)
+
+    def test_only_a_pose_with_a_lift_asks_for_it(self, v5_voices):
+        """小さい所を持ち上げるのは、そう書いた話し方だけ。ほかの頼み方には、項目そのものが入らない。"""
+        assert self._payload("はい。", voice="chisame", pose="special_bosoboso")["v5"]["lift_db"] == 6
+        assert "lift_db" not in self._payload("はい。", voice="chisame", pose="special_overdrive")["v5"]
 
     def test_no_emoji_and_no_seconds(self, v5_voices):
         """絵文字と、短い文の秒数の決まりは、ひとつ前の版だけの物。"""
