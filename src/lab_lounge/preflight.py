@@ -460,7 +460,7 @@ def _endpoint_hosts() -> list[str]:
     WHY: box と box.lan を設定していて短い方を先に置き換えると、[HOST].lan と host の一部が残る。
     """
     values = (os.environ.get(name, "").strip() for name in _ENDPOINT_ENV_NAMES)
-    # https:// を省いた形（AZURE_ACCESS_POINT は受け付ける）からも、host を読む。
+    # https:// を省いた形（AZURE_FOUNDRY_OPENAI_ENDPOINT は受け付ける）からも、host を読む。
     values = (value if "://" in value else f"//{value}" for value in values)
     hosts = {location[0] for value in values if (location := _url_location(value)) and not _is_loopback_url(value)}
     return sorted(hosts, key=len, reverse=True)
@@ -1091,7 +1091,7 @@ def _check_models(report: Report, characters: list[Any], *, today: date | None =
 
 
 def _check_azure_address(report: Report) -> None:
-    """Azure の宛先（AZURE_ACCESS_POINT）の形を確かめる。通信はせず、宛先も表示しない。"""
+    """Azure の宛先（AZURE_FOUNDRY_OPENAI_ENDPOINT）の形を確かめる。通信はせず、宛先も表示しない。"""
     try:
         llm_routes.azure_base_url()
     except llm_routes.RouteSettingError as exc:

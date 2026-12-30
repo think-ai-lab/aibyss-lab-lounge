@@ -156,7 +156,7 @@ def test_hearing_and_memory_stay_on_openai(fake_llm, monkeypatch):
 
 
 @pytest.mark.parametrize("path", list(_PATHS))
-@pytest.mark.parametrize("missing", ["AZURE_API_KEY", "AZURE_ACCESS_POINT"])
+@pytest.mark.parametrize("missing", ["AZURE_FOUNDRY_API_KEY", "AZURE_FOUNDRY_OPENAI_ENDPOINT"])
 def test_missing_settings_fail_instead_of_going_direct(env, monkeypatch, caplog, missing, path):
     """鍵か宛先が足りないと、どの経路も 1 つも送らずに失敗する。何が足りないかはログか例外で分かる。"""
     monkeypatch.setenv("L2_AZURE_MODELS", "gpt-6.2-sol")

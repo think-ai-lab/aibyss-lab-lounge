@@ -26,7 +26,7 @@ llm.py — LLM アダプタ
 
 【前提パッケージ (real mode)】
   provider ごとの extras が必要: uv sync --extra llm（openai）/ --extra llm-google / --extra llm-anthropic。
-  API キーは OPENAI_API_KEY / GOOGLE_API_KEY / ANTHROPIC_API_KEY（Azure から呼ぶ GPT は AZURE_API_KEY）。
+  API キーは OPENAI_API_KEY / GOOGLE_API_KEY / ANTHROPIC_API_KEY（Azure から呼ぶ GPT は AZURE_FOUNDRY_API_KEY）。
 """
 
 import email.utils
@@ -698,7 +698,7 @@ def _call_openai(
     ChatOpenAI (langchain-openai) を使って LLM を呼び出す。
 
     langchain-openai が未インストールの場合は ImportError を送出する。
-    OPENAI_API_KEY 環境変数が必要（Azure から呼ぶモデルでは AZURE_API_KEY と AZURE_ACCESS_POINT）。
+    OPENAI_API_KEY 環境変数が必要（Azure から呼ぶモデルでは AZURE_FOUNDRY_API_KEY と AZURE_FOUNDRY_OPENAI_ENDPOINT）。
 
     Args:
         text:          ユーザー発話テキスト

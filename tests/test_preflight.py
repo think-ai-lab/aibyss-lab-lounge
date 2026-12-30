@@ -4457,7 +4457,7 @@ class TestGptOnAzure:
         """router と意図判定を切り、正しい宛先と鍵を入れる。モデルの一覧は、それぞれのテストで入れる。"""
         os.environ.update(
             _RAW_LLM_OFF, L2_FILLER_ENABLED="true", L2_USE_REAL_LLM="true", L2_STT_PROVIDER="faster-whisper",
-            AZURE_ACCESS_POINT="https://secret-name.openai.azure.com/", AZURE_API_KEY="dummy",
+            AZURE_FOUNDRY_OPENAI_ENDPOINT="https://secret-name.openai.azure.com/", AZURE_FOUNDRY_API_KEY="dummy",
         )
 
     def _check(self, *slugs: str) -> tuple[preflight.Report, set[str]]:
@@ -4505,7 +4505,7 @@ class TestGptOnAzure:
     def test_only_the_needed_keys_are_required(self):
         """GPT が全部 Azure なら、要るのは Azure の鍵だけ。書き起こしが OpenAI のときは、OpenAI の鍵も要る。"""
         os.environ["L2_AZURE_MODELS"] = "gpt-6.2-sol,gpt-5.4-mini"
-        os.environ.pop("AZURE_API_KEY")
+        os.environ.pop("AZURE_FOUNDRY_API_KEY")
         report, providers = self._check("mimi")
         assert providers == {"azure"}
         preflight._check_keys(report, providers, set())
@@ -4517,11 +4517,11 @@ class TestGptOnAzure:
     @pytest.mark.parametrize("real_llm, status", [("true", "FAIL"), ("false", "WARN")])
     def test_a_wrong_address_is_reported_without_echo(self, real_llm, status):
         os.environ.update(
-            L2_AZURE_MODELS="gpt-6.2-sol", AZURE_ACCESS_POINT="https://secret-name.example.com/", L2_USE_REAL_LLM=real_llm,
+            L2_AZURE_MODELS="gpt-6.2-sol", AZURE_FOUNDRY_OPENAI_ENDPOINT="https://secret-name.example.com/", L2_USE_REAL_LLM=real_llm,
         )
         row = _status(self._check("mimi")[0], "url/azure")
         assert row.status == status
-        assert "AZURE_ACCESS_POINT" in row.detail and "secret-name" not in row.detail
+        assert "AZURE_FOUNDRY_OPENAI_ENDPOINT" in row.detail and "secret-name" not in row.detail
 
     @pytest.mark.parametrize("listed, words", [
         ("gpt-6.2-sool,gpt-6.2-sol", "gpt-6.2-sool は"),  # 打ち間違い
@@ -8088,7 +8088,7 @@ class TestLeakConfiguredHost:
 
     @pytest.mark.parametrize("name", [
         "REDIS_URL", "L2_C2_URL", "L2_C2_URL_READONLY", "L2_TTS_VOICEVOX_URL", "L2_TTS_IRODORI_URL", "L2_OBS_WS_URL",
-        "AZURE_ACCESS_POINT",
+        "AZURE_FOUNDRY_OPENAI_ENDPOINT",
     ])
     def test_each_endpoint_is_hidden_by_value(self, isolated, name):
         """定数をループすると、一覧から消えた名前はテストからも消える。名前は直書きする。"""
@@ -8096,8 +8096,8 @@ class TestLeakConfiguredHost:
         assert "some-host" not in preflight._one_line("to some-host.invalid:1 and SOME-HOST.invalid").lower()
 
     def test_a_host_without_a_scheme_is_hidden(self, isolated):
-        """AZURE_ACCESS_POINT は、https:// を省いた形でも受け付ける。"""
-        os.environ["AZURE_ACCESS_POINT"] = "secret-name.openai.azure.com/ "
+        """AZURE_FOUNDRY_OPENAI_ENDPOINT は、https:// を省いた形でも受け付ける。"""
+        os.environ["AZURE_FOUNDRY_OPENAI_ENDPOINT"] = "secret-name.openai.azure.com/ "
         assert "secret-name" not in preflight._one_line("to https://secret-name.openai.azure.com/openai/v1/")
 
     @pytest.mark.parametrize("value,text", [
@@ -8121,7 +8121,7 @@ class TestLeakConfiguredHost:
             if path.name != "preflight.py":
                 read.update(re.findall(r"""environ\.get\(\s*["']([A-Z0-9_]*_URL[A-Z0-9_]*)["']""", path.read_text(encoding="utf-8")))
         # Azure の宛先は名前に _URL を含まないので、上の探し方では見つからない。
-        assert read | {"AZURE_ACCESS_POINT"} == set(preflight._ENDPOINT_ENV_NAMES)
+        assert read | {"AZURE_FOUNDRY_OPENAI_ENDPOINT"} == set(preflight._ENDPOINT_ENV_NAMES)
 
     def test_dot_in_a_host_is_not_a_wildcard(self, isolated):
         os.environ["REDIS_URL"] = "redis://gpu.box:6379"

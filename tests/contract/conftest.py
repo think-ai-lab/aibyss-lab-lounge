@@ -37,7 +37,7 @@ def fake_llm(monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeLLMServer]:
         - ANTHROPIC_BASE_URL:     anthropic.Anthropic と ChatAnthropic
         - OPENAI_BASE_URL:        openai.OpenAI と ChatOpenAI（値に /v1 を含める）
         - GOOGLE_GEMINI_BASE_URL: google.genai.Client と ChatGoogleGenerativeAI
-        - AZURE_ACCESS_POINT:     GPT を Azure から呼ぶときの宛先（L2 が読む）
+        - AZURE_FOUNDRY_OPENAI_ENDPOINT: GPT を Azure から呼ぶときの宛先（L2 が読む）
 
     Azure は、宛先と鍵だけを入れ、どのモデルを通すか（L2_AZURE_MODELS）は入れない。
     WHY: 鍵があるだけでは切り替わらないことを、ここを使うすべてのテストが確かめることになる。
@@ -74,8 +74,8 @@ def fake_llm(monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeLLMServer]:
         "ANTHROPIC_API_KEY": DUMMY_API_KEY,
         "OPENAI_API_KEY": DUMMY_API_KEY,
         "GOOGLE_API_KEY": DUMMY_API_KEY,
-        "AZURE_ACCESS_POINT": server.url,
-        "AZURE_API_KEY": DUMMY_AZURE_KEY,
+        "AZURE_FOUNDRY_OPENAI_ENDPOINT": server.url,
+        "AZURE_FOUNDRY_API_KEY": DUMMY_AZURE_KEY,
         # WHY 0: 400 や 5xx の場面で、SDK が待って再試行するぶんテストが遅くなる。
         #     google の adapter は 0 を「既定の回数」と読むので、L2 の側が 1 に直す（そのまま 1 回は再試行する）。
         "L2_LLM_MAX_RETRIES": "0",

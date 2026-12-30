@@ -3,7 +3,7 @@ llm_routes.py — GPT を、OpenAI へ直接つなぐか、Azure から呼ぶか
 
 責務:
   - 環境変数 L2_AZURE_MODELS に書いたモデルだけを、Azure から呼ぶ。書いていないモデルは、OpenAI へ直接つなぐ（既定）
-  - Azure の宛先（AZURE_ACCESS_POINT）と鍵（AZURE_API_KEY）を読む。クライアントを作るのは llm.py
+  - Azure の宛先（AZURE_FOUNDRY_OPENAI_ENDPOINT）と鍵（AZURE_FOUNDRY_API_KEY）を読む。クライアントを作るのは llm.py
   - SDK を読み込まず、通信もしない。点検（preflight）と支出の記録（spend）も、ここの規則を読む
 
 【WHY モデルごとに選ぶ】
@@ -26,8 +26,8 @@ import re
 from urllib.parse import urlsplit
 
 AZURE_MODELS_ENV = "L2_AZURE_MODELS"
-AZURE_KEY_ENV = "AZURE_API_KEY"
-AZURE_ENDPOINT_ENV = "AZURE_ACCESS_POINT"
+AZURE_KEY_ENV = "AZURE_FOUNDRY_API_KEY"
+AZURE_ENDPOINT_ENV = "AZURE_FOUNDRY_OPENAI_ENDPOINT"
 
 # 鍵を送ってよい、Azure の LLM の宛先の終わり。
 _AZURE_HOST_ENDS = (".openai.azure.com", ".services.ai.azure.com", ".cognitiveservices.azure.com")
@@ -67,10 +67,10 @@ def azure_key() -> str:
 
 
 def azure_base_url() -> str:
-    """Azure の宛先（AZURE_ACCESS_POINT）から、OpenAI の SDK に渡す base_url を作る。
+    """Azure の宛先（AZURE_FOUNDRY_OPENAI_ENDPOINT）から、OpenAI の SDK に渡す base_url を作る。
 
     読むのは scheme と host だけ。画面からコピーした長い URL（/openai/deployments/… や /api/projects/… まで付いたもの）でも、
-    host だけでもよい。
+    host だけでもよい。モデルを呼ぶだけなので、プロジェクトの名前は要らない。
 
     送るモデルの名前は、Azure で付けたデプロイの名前になる。L2 は、モデル名をそのまま送る。
     WHY 名前の対応表を持たない: デプロイは自分で名前を付けて作るので、モデル名と同じにすれば表が要らない。表があると、

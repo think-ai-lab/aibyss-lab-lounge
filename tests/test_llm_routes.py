@@ -20,8 +20,8 @@ from lab_lounge.llm_routes import RouteSettingError
 class TestWhichModels:
     def test_a_key_and_an_address_alone_change_nothing(self, monkeypatch):
         """鍵と宛先を .env に入れただけでは、切り替わらない。"""
-        monkeypatch.setenv("AZURE_API_KEY", "dummy")
-        monkeypatch.setenv("AZURE_ACCESS_POINT", "https://example.openai.azure.com/")
+        monkeypatch.setenv("AZURE_FOUNDRY_API_KEY", "dummy")
+        monkeypatch.setenv("AZURE_FOUNDRY_OPENAI_ENDPOINT", "https://example.openai.azure.com/")
 
         assert llm_routes.azure_models() == ()
         assert not llm_routes.uses_azure("gpt-6.2-sol")
@@ -46,11 +46,11 @@ class TestKey:
         """鍵が無いか空白だけなら、どの環境変数が足りないかを言う。"""
         for value in (None, "", "  "):
             if value is not None:
-                monkeypatch.setenv("AZURE_API_KEY", value)
-            with pytest.raises(RouteSettingError, match="AZURE_API_KEY"):
+                monkeypatch.setenv("AZURE_FOUNDRY_API_KEY", value)
+            with pytest.raises(RouteSettingError, match="AZURE_FOUNDRY_API_KEY"):
                 llm_routes.azure_key()
 
-        monkeypatch.setenv("AZURE_API_KEY", " dummy ")
+        monkeypatch.setenv("AZURE_FOUNDRY_API_KEY", " dummy ")
         assert llm_routes.azure_key() == "dummy"
 
 
@@ -60,12 +60,13 @@ class TestAddress:
         "https://example.openai.azure.com/",
         " https://Example.OpenAI.Azure.com/ ",
         "example.openai.azure.com",
+        "https://example.openai.azure.com/openai/v1",
         "https://example.openai.azure.com/openai/v1/",
         "https://example.openai.azure.com/openai/deployments/gpt-6.2-sol/chat/completions?api-version=2024-10-21",
     ])
     def test_any_copied_form_works(self, monkeypatch, value):
         """画面からコピーした、どの形の宛先でも同じ base_url になる。"""
-        monkeypatch.setenv("AZURE_ACCESS_POINT", value)
+        monkeypatch.setenv("AZURE_FOUNDRY_OPENAI_ENDPOINT", value)
 
         assert llm_routes.azure_base_url() == "https://example.openai.azure.com/openai/v1/"
 
@@ -77,7 +78,7 @@ class TestAddress:
     ])
     def test_other_hosts(self, monkeypatch, value, expected):
         """Microsoft のほかの宛先と、手元の試し（loopback）。"""
-        monkeypatch.setenv("AZURE_ACCESS_POINT", value)
+        monkeypatch.setenv("AZURE_FOUNDRY_OPENAI_ENDPOINT", value)
 
         assert llm_routes.azure_base_url() == expected
 
@@ -94,12 +95,12 @@ class TestAddress:
     ])
     def test_the_key_is_not_sent_to_an_unknown_place(self, monkeypatch, value):
         """Azure の宛先でなければ使わない（鍵を知らない相手へ送らない）。文言に宛先は出さない。"""
-        monkeypatch.setenv("AZURE_ACCESS_POINT", value)
+        monkeypatch.setenv("AZURE_FOUNDRY_OPENAI_ENDPOINT", value)
 
         with pytest.raises(RouteSettingError) as caught:
             llm_routes.azure_base_url()
 
-        assert "AZURE_ACCESS_POINT" in str(caught.value) and "secret-name" not in str(caught.value)
+        assert "AZURE_FOUNDRY_OPENAI_ENDPOINT" in str(caught.value) and "secret-name" not in str(caught.value)
 
 
 def test_the_module_does_not_load_any_sdk():
