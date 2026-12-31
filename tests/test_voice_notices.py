@@ -285,16 +285,14 @@ class TestOctamaidNotice:
         assert (result.speaker, result.source, result.reason, result.discarded) == ("octamaid", "llm", None, None)
         assert model.calls[0][0].endswith("ミミ様の発言: 金色がよい。")
 
-    def test_uses_the_same_model_as_her_usual_reply(self, model, providers, stage, monkeypatch):
-        from lab_lounge.pipeline import _get_llm_mode
-
-        monkeypatch.setenv("L2_LLM_PROVIDER", "google")
-        monkeypatch.setenv("L2_LLM_MODEL", "既定のモデル")
+    @pytest.mark.parametrize("provider,retries", [("openai", 0), ("google", 1)])  # google は 0 を「既定の回数」と読む
+    def test_uses_the_same_model_as_her_usual_reply(self, model, providers, stage, monkeypatch, provider, retries):
+        octamaid = dataclasses.replace(CHARACTER_REGISTRY["octamaid"], llm_provider=provider, llm_model="いつものモデル")
+        monkeypatch.setitem(CHARACTER_REGISTRY, "octamaid", octamaid)
         vn.tell_studio_remark("mimi", "はい。", stage.outlet)
         kwargs = model.calls[0][1]
-        assert (True, kwargs["provider"], kwargs["model"]) == _get_llm_mode(CHARACTER_REGISTRY["octamaid"])
-        assert kwargs["system_prompt"] == load_system_prompt(CHARACTER_REGISTRY["octamaid"])
-        assert kwargs["max_retries"] == 1  # google は 0 を「既定の回数だけ再試行」と読む
+        assert (kwargs["provider"], kwargs["model"], kwargs["max_retries"]) == (provider, "いつものモデル", retries)
+        assert kwargs["system_prompt"] == load_system_prompt(octamaid)
 
     @pytest.mark.parametrize("tell,instruction,line", [
         (lambda o: vn.tell_studio_remark("sakura", "はい。", o),

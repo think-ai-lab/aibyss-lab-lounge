@@ -81,9 +81,9 @@ def get_llm_reasoning_effort() -> str | None:
     深い推論は不要なので、reasoning_effort を下げて推論時間そのものを抑える
     (max_tokens は出力量しか抑えないため、推論時間ストールには効かない。本設定が補完する)。
 
-    対象は OpenAI provider のみ (anthropic/google は別機構)。今のキャラが使う gpt-5 系
-    (gpt-5.4-mini / gpt-5.4-nano) は、いずれも reasoning_effort に対応する。
-    モデルごとの設定の表 (get_model_settings) に行があるモデル (GPT-6 の世代) では、表の値を使う。
+    対象は OpenAI provider のみ (anthropic/google は別機構)。モデルごとの設定の表 (get_model_settings) に行がある
+    モデル (GPT-6 の世代) では、表の値を使う。この値が効くのは、表にない gpt-5 系だけ (L2_LLM_MODEL の既定の
+    gpt-5.4-mini など)。
 
     Returns:
         L2_LLM_REASONING_EFFORT の値 (既定 "low")。空文字 = 設定しない (None、モデル既定に従う)。
@@ -434,7 +434,7 @@ class ModelSettings:
 # WHY 書く: 書かないと、GPT-6 の Terra と Luna は medium、Gemini 4 の世代は high で考え、答えが遅くなる。
 #     考えた分も出力の上限に入るので、上限の小さいつなぎの言葉は、本文が出る前に切れうる。
 # WHY low の行は出力の上限に足す: 少なくても考えるので、上の Sonnet 5.6 と同じことが起きうる。
-# WHY Luna は考えない（none）: つなぎと導入セリフの候補なので、早さをとる。Sol と Astra は none を受け付けない。
+# WHY Luna は考えない（none）: つなぎや短い答えに使うので、早さをとる。Sol と Astra は none を受け付けない。
 # WHY GPT-6 の Agent は Responses API: 公式の案内が、道具の呼び出しをここに寄せている（Sol は、ほかの道では断る）。
 #     Luna は Chat Completions でも通るが、送り方と、終わり方の読み方が 2 通りにならないように、そろえる。
 # WHY GPT-6 の答えの型は構造化出力: 型を道具として渡し、道具を必ず使わせると（GPT-5.5 までの形）、答えを終えられない

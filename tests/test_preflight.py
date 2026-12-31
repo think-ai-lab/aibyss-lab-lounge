@@ -2147,18 +2147,21 @@ class TestFillerCacheRow:
 class TestVoiceNoticeProviders:
     """声の不調を知らせ合うアルカとオクタメイドの LLM は、提供元を分けておく。"""
 
-    def _report(self, *slugs):
+    def _report(self, *slugs, octamaid="openai"):
+        """octamaid は、オクタメイドの LLM の提供元。"""
+        characters = [get_character(slug) for slug in slugs]
         report = preflight.Report()
-        preflight._check_notice_providers(report, [get_character(slug) for slug in slugs])
+        preflight._check_notice_providers(
+            report, [dataclasses.replace(c, llm_provider=octamaid) if c.slug == "octamaid" else c for c in characters])
         return report
 
     def test_current_setting_is_split(self, isolated):
         os.environ["L2_USE_REAL_LLM"] = "true"
-        assert self._report("aruka", "octamaid").checks == []
+        assert self._report("aruka", "octamaid", octamaid=get_character("octamaid").llm_provider).checks == []
 
     def test_same_provider_only_warns(self, isolated):
-        os.environ.update({"L2_USE_REAL_LLM": "true", "L2_LLM_PROVIDER": "anthropic"})  # オクタメイドは既定に従う
-        report = self._report("mimi", "aruka", "octamaid")
+        os.environ["L2_USE_REAL_LLM"] = "true"
+        report = self._report("mimi", "aruka", "octamaid", octamaid="anthropic")
         check = _status(report, "voice-notice")
         assert check.status == "WARN" and "anthropic" in check.detail
         assert report.exit_code() == preflight.EXIT_OK
@@ -2166,8 +2169,8 @@ class TestVoiceNoticeProviders:
     @pytest.mark.parametrize("slugs,real", [(("octamaid",), "true"), (("aruka", "octamaid"), "false")])
     def test_no_row_when_it_does_not_apply(self, isolated, slugs, real):
         """片方だけを点検するときと、ダミーの LLM のときは見ない。"""
-        os.environ.update({"L2_USE_REAL_LLM": real, "L2_LLM_PROVIDER": "anthropic"})
-        assert self._report(*slugs).checks == []
+        os.environ["L2_USE_REAL_LLM"] = real
+        assert self._report(*slugs, octamaid="anthropic").checks == []
 
 
 class TestHandraiseFlagDrift:

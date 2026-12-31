@@ -17,13 +17,14 @@ tests/contract/goldens/ の golden と比べる。SDK や LangChain を上げて
 
 WHY 文字列の中身を残さない: system prompt に今日の日付やキャラの設定が入るので、中身や長さを残すと
     golden が日ごとに変わる。ここで見たいのは SDK が送る形と引数の変化で、文面ではない。
-WHY 18 本: raw の SDK（router）と call_llm が 3 社ずつ、本応答の Agent と協働先の Agent が 5 人ずつ。
+WHY 20 本: raw の SDK（router）と call_llm が 3 社ずつ、本応答の Agent と協働先の Agent が 6 本ずつ。
     同じ社でも道ごとに SDK の層が違う（raw / LangChain の adapter / Agent の束ね方）ので、道ごとに残す。
     協働先を別に残すのは、本応答の Agent と道具の束ね方が違うため（応答の型がなく、ask_character を持たない）。
-    Agent の 5 人は、声で話すキャラの全員。OpenAI は、ミミが Responses API、オクタメイドが Chat Completions で送る。
+    Agent の 6 本は、声で話す 5 人と、L2_LLM_MODEL の既定のモデル（chat）。5 人の OpenAI は Responses API、既定の
+    モデルだけが Chat Completions で送る。
     協働先が 2 往復なのは、道具の呼び出しと結果を次の要求へ載せて返す形まで見るため。
     残りの 2 本は、考えた跡つきで道具を呼ぶ本応答の Agent: OpenAI の Responses API と、Gemini 4 の世代。
-    本応答の 5 人の golden は 1 往復で終わるので、考えた跡を次の要求へ載せて返す形は、ここで残す。
+    本応答の Agent の golden は 1 往復で終わるので、考えた跡を次の要求へ載せて返す形は、ここで残す。
 """
 
 from __future__ import annotations
@@ -65,8 +66,9 @@ _KEPT_STRING_KEYS = frozenset({
 _KEY_SHAPES = ("sk-", "AIza")
 
 _RAW_MODELS = {"anthropic": "claude-haiku-4-5", "openai": "gpt-5.4-mini", "google": "gemini-3.1-flash-lite"}
-# Agent（本応答と協働先）を流すキャラ。声で話す全員。
-_AGENT_SLUGS = ["mimi", "chisame", "sakura", "octamaid", "aruka"]
+# Agent（本応答と協働先）を流す人。声で話す全員と、モデルを決めていないキャラ（オクタメイドに、既定のモデルで話させる）。
+_CHAT = "chat"
+_AGENTS = ["mimi", "chisame", "sakura", "octamaid", "aruka", _CHAT]
 # 考えた跡つきで道具を呼ぶ、本応答の Agent の形（2 往復）。golden の名前 → (提供元, モデル, 流すキャラ)。
 # モデルごとの違い（考える量など）は test_contract_openai_google_settings.py が見る。
 _THINKING_SHAPES = {
@@ -75,10 +77,12 @@ _THINKING_SHAPES = {
 }
 
 
-def _model_of(slug: str) -> tuple[str, str]:
-    """キャラの本応答の (provider, model) を返す。model が空のキャラは L2_LLM_MODEL の既定を使う。"""
-    char = get_character(slug)
-    return char.llm_provider, char.llm_model or "gpt-5.4-mini"
+def _agent_of(who: str) -> tuple[str, str, str]:
+    """流すキャラと、本応答の (provider, model) を返す。"""
+    if who == _CHAT:
+        return "octamaid", "openai", "gpt-5.4-mini"
+    char = get_character(who)
+    return who, char.llm_provider, char.llm_model
 
 
 def digest(value: Any, key: str | None = None) -> Any:
@@ -140,17 +144,17 @@ def test_call_llm_request_digest(fake_llm, update_goldens, provider):
     _check_golden(f"call_llm_{provider}", fake_llm.requests_for(provider), update_goldens)
 
 
-@pytest.mark.parametrize("slug", _AGENT_SLUGS)
-def test_agent_request_digest(agent_env, update_goldens, slug):
+@pytest.mark.parametrize("who", _AGENTS)
+def test_agent_request_digest(agent_env, update_goldens, who):
     """Agent（create_agent）が送る要求の形。構造化の応答で 1 往復に終わる。"""
-    provider, model = _model_of(slug)
+    slug, provider, model = _agent_of(who)
 
     graph.run_graph(
         "やあ", model=model, provider=provider, system_prompt="あなたはテストのキャラです。",
         character_slug=slug, common=agent_env.common,
     )
 
-    _check_golden(f"agent_{slug}", agent_env.llm.requests_for(provider), update_goldens)
+    _check_golden(f"agent_{who}", agent_env.llm.requests_for(provider), update_goldens)
 
 
 @pytest.mark.parametrize("name", list(_THINKING_SHAPES))
@@ -172,8 +176,8 @@ def test_thinking_shape_request_digest(agent_env, update_goldens, monkeypatch, n
     _check_golden(name, requests, update_goldens)
 
 
-@pytest.mark.parametrize("slug", _AGENT_SLUGS)
-def test_collaboration_request_digest(agent_env, update_goldens, monkeypatch, slug):
+@pytest.mark.parametrize("who", _AGENTS)
+def test_collaboration_request_digest(agent_env, update_goldens, monkeypatch, who):
     """協働先の Agent が送る要求の形。1 往復めで検索の道具を呼び、2 往復めで答える。
 
     WHY 答えの文、検索の回数、要求の数も確かめる: Agent が失敗するとフォールバックの単一ノードが答えるので、
@@ -186,7 +190,7 @@ def test_collaboration_request_digest(agent_env, update_goldens, monkeypatch, sl
         return "検索の結果"
 
     monkeypatch.setattr("lab_lounge.mcp_servers.web_search.web_search", fake_search)
-    provider, model = _model_of(slug)
+    slug, provider, model = _agent_of(who)
     # WHY 考えるモデル（設定の表にあるもの）は考えた跡つき: 本物は、道具を呼ぶ応答に考えた跡の署名を付けて返し、次の要求で
     # 返してもらうのを待つ。跡の無い応答で流すと、返せているかが golden に出ない（Gemini は、LangChain が名前に 3 以上の
     # 番号があるモデルにだけ代わりの印を足すので、gemini-helium では欄ごと消える）。
@@ -206,4 +210,4 @@ def test_collaboration_request_digest(agent_env, update_goldens, monkeypatch, sl
     assert searches == ["新しいモデル"]
     requests = agent_env.llm.requests_for(provider)
     assert len(requests) == 2, "道具を呼ぶ往復と、答える往復の 2 回ではありません"
-    _check_golden(f"collab_{slug}", requests, update_goldens)
+    _check_golden(f"collab_{who}", requests, update_goldens)

@@ -190,7 +190,11 @@ CHARACTER_REGISTRY: dict[str, CharacterConfig] = {
         tts_provider="voicevox",
         tts_voice="89", # Voidoll
         system_prompt_file="system_octamaid.txt",
-        filler_model="gpt-6-luna",
+        # WHY 名前で書く: 空だと L2_LLM_MODEL に従うので、.env に残った古い名前のままになる。
+        #   前の gpt-5.4-mini と同じ問いで測り、待ちは同じくらい（まん中 2.7 → 2.1 秒）で、費用が約 1/20 だった。
+        llm_provider="openai",
+        llm_model="gpt-6-luna",
+        filler_model="gpt-6-luna",  # 協働の導入セリフも、これで作る
         porcupine_model="octamaid_ja_windows_v4_0_0.ppn",
         aliases=["オクタメイド(仮)"],
         call_names={
@@ -232,7 +236,7 @@ CHARACTER_REGISTRY: dict[str, CharacterConfig] = {
         tts_provider="irodori_vd",
         tts_voice="aruka",
         system_prompt_file="system_aruka.txt",
-        # WHY 提供元をオクタメイド (既定は OpenAI) と分ける: オクタメイドの声が届かないときに知らせるのは
+        # WHY 提供元をオクタメイド (OpenAI) と分ける: オクタメイドの声が届かないときに知らせるのは
         #   アルカ、スタジオの声が届かないときはオクタメイド。同じ提供元だと、そこが止まったときに、知らせる役が
         #   2 人とも黙る (同じになると、起動前の点検が WARN で知らせる)。モデルは、応答を読み比べて選んだ。
         llm_provider="anthropic",

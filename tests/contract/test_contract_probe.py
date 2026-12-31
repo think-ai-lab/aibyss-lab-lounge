@@ -177,7 +177,7 @@ def _metrics(out_dir, label="agt"):
 
 def _llm_of(slug):
     char = get_character(slug)
-    return char.llm_provider, char.llm_model or "gpt-5.4-mini"
+    return char.llm_provider, char.llm_model
 
 
 def _tool_names(body):

@@ -4,12 +4,14 @@ test_pipeline.py — pipeline.run_pipeline テスト
 publisher をモックして Redis 接続なしで検証する。
 """
 
+import dataclasses
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 import lab_lounge.bus as bus_mod
 import lab_lounge.pipeline as pipeline_mod
+from lab_lounge.characters import CHARACTER_REGISTRY
 from lab_lounge.pipeline import run_pipeline
 
 
@@ -176,8 +178,10 @@ class TestRunPipelineRealMode:
         for ev in result.events:
             assert "stream_idx" not in ev
 
-    def test_real_mode_run_graph_called_with_env_args(self, mock_real_mode, mock_publish, fake_llm_result):
-        """run_graph に ENV から読んだ model/provider が渡る"""
+    def test_real_mode_run_graph_called_with_env_args(self, mock_real_mode, mock_publish, fake_llm_result, monkeypatch):
+        """モデルを決めていないキャラでは、run_graph に ENV から読んだ model/provider が渡る"""
+        undecided = dataclasses.replace(CHARACTER_REGISTRY["octamaid"], llm_provider="anthropic", llm_model="")
+        monkeypatch.setitem(CHARACTER_REGISTRY, "octamaid", undecided)
         with patch("lab_lounge.graph.run_graph", return_value=fake_llm_result) as mock_graph:
             run_pipeline("テスト質問", **COMMON)
         call_kw = mock_graph.call_args.kwargs

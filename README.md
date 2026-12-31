@@ -206,7 +206,7 @@ GPT を、OpenAI へ直接つなぐ代わりに、自分の Azure（Microsoft Fo
 | `mimi` | ミミ・オクタヴィア | ミミ様 | OpenAI `gpt-6.2-sol` | irodori（mimi） |
 | `chisame` | 波心ちさめ | ちさめさん | Google `gemini-helium` | irodori（chisame） |
 | `sakura` | 八重笠さくら | さくらさん | Anthropic `claude-sonnet-5-6` | irodori（sakura） |
-| `octamaid` | オクタメイド | オクタメイド | 既定（OpenAI） | VOICEVOX（89 / Voidoll） |
+| `octamaid` | オクタメイド | オクタメイド | OpenAI `gpt-6-luna` | VOICEVOX（89 / Voidoll） |
 | `ruka` | 坂東ルカ | *(なし)* | 既定（OpenAI） | irodori（ruka。声はまだ無い） |
 | `aruka` | アルカ（AIホスト） | アルカさん | Anthropic `claude-sonnet-5-6` | irodori（aruka） |
 

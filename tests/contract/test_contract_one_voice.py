@@ -30,19 +30,21 @@ from lab_lounge.characters import get_all_characters, get_character
 from lab_lounge.mcp_servers.ask_character import set_ask_character_context, wait_bg_tts_complete
 
 _SPEAKERS = [char.slug for char in get_all_characters() if char.speaks]
-# 応答の型を道具として渡すモデルの話し手。「聞く」と答えを、同じ応答に並べられる。
-_ANSWER_WITH_A_TOOL = ["octamaid"]
+# 応答の型を道具として渡すモデル（L2_LLM_MODEL の既定）で話す人。「聞く」と答えを、同じ応答に並べられる。
+# いまのキャラは、だれもこのモデルで話さないので、オクタメイドに話させる。
+_ANSWER_WITH_A_TOOL = "octamaid@gpt-5.4-mini"
 
 
-def _model_of(slug: str) -> tuple[str, str]:
-    """キャラの本応答の (provider, model) を返す。model が空のキャラは L2_LLM_MODEL の既定を使う。"""
+def _model_of(who: str) -> tuple[str, str]:
+    """本応答の (provider, model) を返す。「キャラ@モデル」なら、そのキャラに、その OpenAI のモデルで話させる。"""
+    slug, _, model = who.partition("@")
     char = get_character(slug)
-    return char.llm_provider, char.llm_model or "gpt-5.4-mini"
+    return ("openai", model) if model else (char.llm_provider, char.llm_model)
 
 
-def _partners(slug: str) -> tuple[str, str]:
+def _partners(who: str) -> tuple[str, str]:
     """話し手が聞く相手を 2 人選ぶ（登録の順で、本人のほかの先頭の 2 人）。"""
-    first, second, *_ = [other for other in _SPEAKERS if other != slug]
+    first, second, *_ = [other for other in _SPEAKERS if other != who.partition("@")[0]]
     return first, second
 
 
@@ -51,12 +53,12 @@ def _ask(partner: str) -> tuple[str, dict]:
     return "ask_character_tool", {"character_slug": partner, "question": "どう思う？"}
 
 
-def _run(env, slug: str) -> str:
+def _run(env, who: str) -> str:
     """話し手として run_graph を 1 回呼び、答えの本文を返す。"""
-    provider, model = _model_of(slug)
+    provider, model = _model_of(who)
     result = graph.run_graph(
         "2 人に聞いて", model=model, provider=provider, system_prompt="あなたはテストのキャラです。",
-        character_slug=slug, common=env.common,
+        character_slug=who.partition("@")[0], common=env.common,
     )
     return json.loads(result.text)["response"]
 
@@ -115,7 +117,7 @@ def asked(agent_env, monkeypatch) -> list[tuple[str, int]]:
     return calls
 
 
-@pytest.mark.parametrize("slug", _SPEAKERS)
+@pytest.mark.parametrize("slug", [*_SPEAKERS, _ANSWER_WITH_A_TOOL])
 def test_second_partner_is_asked_after_the_first_answer_is_read(agent_env, asked, caplog, slug):
     """2 つ並んだら 1 人めにだけ聞き、その答えを読んだ後の、次の応答で 2 人めに聞く。"""
     caplog.set_level(logging.INFO, logger="lab_lounge.agent_middleware")
@@ -144,25 +146,26 @@ def test_second_partner_is_asked_after_the_first_answer_is_read(agent_env, asked
 
 def test_only_the_first_of_many_asks_runs(agent_env, asked):
     """3 つ並んでも、同じ相手が 2 回入っていても、動くのは最初の 1 つだけ。"""
-    first, second = _partners("octamaid")
-    provider, model = _model_of("octamaid")
+    first, second = _partners(_ANSWER_WITH_A_TOOL)
+    provider, model = _model_of(_ANSWER_WITH_A_TOOL)
     agent_env.llm.script(model, [("tool_calls", {"calls": [_ask(first), _ask(second), _ask(first)]})])
 
-    _run(agent_env, "octamaid")
+    _run(agent_env, _ANSWER_WITH_A_TOOL)
 
     assert asked == [(first, 1)]
     calls, results = _calls_and_results(provider, agent_env.llm.requests_for(provider, model)[-1].body)
     assert len(calls) == 3 and sorted(calls) == sorted(results)
 
 
-@pytest.mark.parametrize("slug", _SPEAKERS)
-def test_voices_are_queued_one_person_at_a_time(agent_env, monkeypatch, slug):
+@pytest.mark.parametrize("who", [*_SPEAKERS, _ANSWER_WITH_A_TOOL])
+def test_voices_are_queued_one_person_at_a_time(agent_env, monkeypatch, who):
     """本物の「聞く」を通すと、声は 導入 → 1 人めの答え → 導入 → 2 人めの答え の順で、交ざらずに列へ入る。
 
     1 ターンに聞けるのは 2 回まで。見送りも数えると、2 人めに聞けずに終わる。
     """
-    first, second = _partners(slug)
-    provider, model = _model_of(slug)
+    slug = who.partition("@")[0]
+    first, second = _partners(who)
+    provider, model = _model_of(who)
     heard: list[str] = []
 
     def fake_synthesize(_text, *, speaker, on_chunk_ready, kind, **_kwargs):
@@ -185,23 +188,22 @@ def test_voices_are_queued_one_person_at_a_time(agent_env, monkeypatch, slug):
     for name in ("anthropic", "google", "openai"):
         agent_env.llm.scene(name, "ok", text="答え")
 
-    assert _run(agent_env, slug) == "答え"
+    assert _run(agent_env, who) == "答え"
     wait_bg_tts_complete(agent_env.common["session_id"])  # 2 人めの声は、裏で作っている
 
     order = [f"{slug}-intro", f"{first}-target", f"{slug}-intro", f"{second}-target"]
     assert heard == [f"{name}-{number}" for name in order for number in (1, 2)]
 
 
-@pytest.mark.parametrize("slug", _ANSWER_WITH_A_TOOL)
 @pytest.mark.parametrize("order", ["ask-reply", "reply-ask", "ask-ask-reply"])
-def test_ask_next_to_the_reply_does_not_break_the_turn(agent_env, asked, slug, order):
+def test_ask_next_to_the_reply_does_not_break_the_turn(agent_env, asked, order):
     """「聞く」と答えが同じ応答に並んだら、最初の 1 人に聞き、その答えでターンを終える。フォールバックへ落ちない。
 
     WHY: 答えの道具の結果が先に積まれるので、最後の発言は LLM の応答ではなくなる。最後の発言だけを見ていると、
          ここで例外になり、道具なしの答え直しになる。
     """
-    first, second = _partners(slug)
-    provider, model = _model_of(slug)
+    first, second = _partners(_ANSWER_WITH_A_TOOL)
+    provider, model = _model_of(_ANSWER_WITH_A_TOOL)
     partners = iter((first, second))
     calls = [
         (STRUCTURED_REPLY, {"text": "早い答え"}) if part == "reply" else _ask(next(partners))
@@ -209,13 +211,13 @@ def test_ask_next_to_the_reply_does_not_break_the_turn(agent_env, asked, slug, o
     ]
     agent_env.llm.script(model, [("tool_calls", {"calls": calls})])
 
-    assert _run(agent_env, slug) == "早い答え"
+    assert _run(agent_env, _ANSWER_WITH_A_TOOL) == "早い答え"
 
     assert asked == [(first, 1)]
     assert len(agent_env.llm.requests_for(provider, model)) == 1
 
 
-@pytest.mark.parametrize("slug", _SPEAKERS)
+@pytest.mark.parametrize("slug", [*_SPEAKERS, _ANSWER_WITH_A_TOOL])
 def test_searches_still_run_at_the_same_time(agent_env, asked, monkeypatch, slug):
     """声を出さない検索は、2 つ並んだら同時に動く。「聞く」と並んでも変わらない。
 
