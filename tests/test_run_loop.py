@@ -10,6 +10,7 @@ import queue
 import sys
 import threading
 import time
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
@@ -1278,6 +1279,30 @@ class TestCreateReplayRunnerAndCallbacks:
         assert len(result) == 4
         for cb in result:
             assert callable(cb), f"factory の return 要素が callable ではない: {cb}"
+
+    @pytest.mark.parametrize("value, pause", [(None, 1.5), ("0.4", 0.4)])
+    def test_only_a_hand_raised_during_an_answer_waits_before_speaking(self, monkeypatch, value, pause):
+        """答えの途中で挙がった手の一言は、答えのあとに間を置いて鳴らす。だれも話していないときは、すぐに鳴らす。"""
+        from lab_lounge import run_loop
+
+        monkeypatch.delenv("L2_HANDRAISE_RESPONDING_PADDING_SEC", raising=False)
+        if value is not None:
+            monkeypatch.setenv("L2_HANDRAISE_RESPONDING_PADDING_SEC", value)
+        played = []
+        monkeypatch.setattr(
+            run_loop, "_spawn_handraise_phrase_playback",
+            lambda slug, path, padding_sec=0.0: played.append((slug, padding_sec)),
+        )
+        on_started, on_released, _, _ = run_loop._create_replay_runner_and_callbacks(
+            session_stream_id="s1", session_id_root="ses1", stream_context=None,
+        )
+        phrase = Path("hand.wav")
+
+        on_started("mimi", phrase, False)
+        on_started("sakura", phrase, True)  # 答えの途中。まだ鳴らさない
+        on_released("sakura", phrase)
+
+        assert played == [("mimi", 0.0), ("sakura", pause)]
 
     def test_on_handraise_close_is_no_op(self, caplog):
         """on_handraise_close は no-op (= 案 R では cancel 不要)。

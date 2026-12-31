@@ -246,6 +246,8 @@ _NUMERIC_ENV = (
     # Dispatcher の生成で読む。
     ("L2_HANDRAISE_LAPSE_SEC", float),
     ("L2_HANDRAISE_LAPSE_UTTERANCE_COUNT", int),
+    # 答えの途中で挙がった手の一言を、答えのあとに鳴らすときに読む。壊れていると、その一言が鳴らない。
+    ("L2_HANDRAISE_RESPONDING_PADDING_SEC", float),
     # faster-whisper の転写のたびに読む。bg-continuous では録音のスレッドが例外で無音のまま止まる。
     ("L2_STT_COMPRESSION_RATIO_THRESHOLD", float),
     ("L2_STT_LOG_PROB_THRESHOLD", float),
@@ -1380,7 +1382,8 @@ def _numeric_env_use(name: str, characters: list[Any] | None) -> tuple[bool, boo
     WHY: 使わない経路の値で配信の起動を止めない。ここで挙げていない名前は、どの構成でも読む
          （tts.py の import、1 ターンの _get_rag_mode、run_loop の起動、リスナーと Dispatcher の生成）。
          wake backend は起動時の引数で決まり、ここからは見えないので、リスナーと Dispatcher の値は読むものとして扱う。
-         挙手の 2 つは L2_USE_HANDRAISE が偽でも Dispatcher の生成で読むので、このフラグでは分けない。
+         手を下げる条件の 2 つ（L2_HANDRAISE_LAPSE_…）は L2_USE_HANDRAISE が偽でも Dispatcher の生成で読むので、
+         このフラグでは分けない。
     """
     real_llm = _is_truthy(os.environ.get("L2_USE_REAL_LLM"))
     if name == "L2_LLM_TIMEOUT_SEC":
@@ -1415,6 +1418,8 @@ def _numeric_env_use(name: str, characters: list[Any] | None) -> tuple[bool, boo
         return _get_vad_backend() == "webrtc", True
     if name.startswith("L2_STT_"):
         return os.environ.get("L2_STT_PROVIDER", "openai") == "faster-whisper", True
+    if name == "L2_HANDRAISE_RESPONDING_PADDING_SEC":
+        return _is_truthy(os.environ.get("L2_USE_HANDRAISE", "true")), True  # 手が挙がったときだけ読む
     return True, True
 
 

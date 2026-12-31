@@ -328,11 +328,16 @@ def _create_replay_runner_and_callbacks(
     def on_handraise_phrase_pending_release(
         slug: str, phrase_path: "Path | None",
     ) -> None:
-        """RESPONDING → IDLE 遷移時の保留 wav リリース (= 既存と同等)。"""
+        """答えの途中で挙がった手の一言を、答えが鳴り終わってから鳴らす。
+
+        答えに続けて聞こえないように、間を置く (L2_HANDRAISE_RESPONDING_PADDING_SEC)。
+        """
         if phrase_path is None:
             return
         try:
-            _spawn_handraise_phrase_playback(slug, phrase_path)
+            _spawn_handraise_phrase_playback(
+                slug, phrase_path, padding_sec=_get_handraise_responding_padding_sec(),
+            )
             logger.info(
                 "挙手 phrase pending release [character=%s]: %s",
                 slug, phrase_path.name,

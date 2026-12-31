@@ -2543,16 +2543,13 @@ class TestNumericEnvCoverage:
         for text in sources.values():
             for kind, name in re.findall(r'\b(int|float)\(\s*os\.environ\.get\(\s*"([A-Z0-9_]+)"', text):
                 found.setdefault(name, set()).add(kind)
-        # 読む関数に呼び出し元がないので、壊れていても本番は落ちない。配線したら表へ足す。
-        unread = {"L2_HANDRAISE_RESPONDING_PADDING_SEC"}
-        assert sum(text.count("_get_handraise_responding_padding_sec") for text in sources.values()) == 1
         # 一度変数へ受けてから int() するので、上の正規表現では見つからない。
         split_read = {"L2_TTS_IRODORI_SEED"}
         # 点検そのものが読む。本番の経路には出てこない。
         preflight_only = {"L2_PREFLIGHT_SYNTH_TIMEOUT_SEC"}
         table = {name: parse.__name__ for name, parse in preflight._NUMERIC_ENV}
-        assert set(table) == (set(found) - unread) | split_read | preflight_only
-        assert {name: kinds for name, kinds in found.items() if name not in unread} == {
+        assert set(table) == set(found) | split_read | preflight_only
+        assert found == {
             name: {kind} for name, kind in table.items() if name not in split_read | preflight_only
         }
 
@@ -2589,6 +2586,7 @@ class TestNumericEnvCoverage:
         ("L2_CONTEXT_MAX_CHARS", {}),
         ("L2_HANDRAISE_LAPSE_SEC", {}),
         ("L2_HANDRAISE_LAPSE_UTTERANCE_COUNT", {}),
+        ("L2_HANDRAISE_RESPONDING_PADDING_SEC", {}),  # 答えの途中で手が挙がると読む。挙手は、既定で有効
         ("L2_STT_COMPRESSION_RATIO_THRESHOLD", {"L2_STT_PROVIDER": "faster-whisper"}),
         ("L2_STT_LOG_PROB_THRESHOLD", {"L2_STT_PROVIDER": "faster-whisper"}),
         ("L2_STT_NO_SPEECH_THRESHOLD", {"L2_STT_PROVIDER": "faster-whisper"}),
@@ -2631,6 +2629,7 @@ class TestNumericEnvCoverage:
         ("L2_VOICEPEAK_OUTPUT_RETRY_MAX_ATTEMPTS", {}),
         ("L2_VAD_AGGRESSIVENESS", {"L2_VAD_BACKEND": "rms"}),
         ("L2_VAD_AGGRESSIVENESS", {}),  # 本番の既定は rms
+        ("L2_HANDRAISE_RESPONDING_PADDING_SEC", {"L2_USE_HANDRAISE": "false"}),
         ("L2_STT_NO_SPEECH_THRESHOLD", {"L2_STT_PROVIDER": "openai"}),
         ("L2_STT_NO_SPEECH_THRESHOLD", {}),  # 本番の既定は openai
     ])
@@ -2732,12 +2731,6 @@ class TestNumericEnvCoverage:
     def test_blank_seed_means_the_value_in_voices_json(self, isolated, value):
         """.env.example が「空=キャラ毎固定値」と説明している。int("") で赤くすると、正常な設定で配信を止める。"""
         os.environ.update({"L2_TTS_IRODORI_SEED": value, **_REAL_TTS})
-        report = preflight.Report()
-        preflight._check_numeric_env(report)
-        assert report.checks == []
-
-    def test_setting_that_nothing_reads_has_no_row(self, isolated):
-        os.environ["L2_HANDRAISE_RESPONDING_PADDING_SEC"] = _MARK
         report = preflight.Report()
         preflight._check_numeric_env(report)
         assert report.checks == []
