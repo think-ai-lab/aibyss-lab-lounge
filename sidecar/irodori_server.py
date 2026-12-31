@@ -23,7 +23,7 @@ irodori_server.py — Irodori-TTS サイドカー HTTP サーバ
 
 【エンドポイント】
   GET  /health     → {"status":"ok","models":["v5"],"version":{"code":"…","weights":"…"},
-                      "gpu_memory":{"now_gb":3.6,"max_gb":6.7}}
+                      "gpu_memory":{"now_gb":3.6,"max_gb":6.7},"full_speed":true}
                      (答えが返る = モデルのロード完了)
   POST /synthesize → audio/wav (PCM16) bytes。X-Sample-Rate ヘッダに 48000 を付与。
        {"mode": "v5", …v5 の項目…}
@@ -65,6 +65,11 @@ import gpu_memory
 from audio_out import wav_bytes
 from engine_v5 import V5Engine
 from engine_vd import VdEngine
+
+# L2 の部品を 1 つだけ使う (標準ライブラリだけで書いてあるので、irodori の Python でも動く)。
+# WHY 後ろに足す: 名前がぶつかったときに、irodori の部品を先に見つけさせるため
+sys.path.append(str(Path(__file__).resolve().parents[1] / "src"))
+from lab_lounge import qos  # noqa: E402
 
 logger = logging.getLogger("irodori_server")
 
@@ -124,7 +129,7 @@ class _Handler(BaseHTTPRequestHandler):
         if self.path.rstrip("/") in ("/health", ""):
             self._send_json(200, {
                 "status": "ok", "models": [self.server.engine.name], "version": self.server.version,
-                "gpu_memory": gpu_memory.usage(),
+                "gpu_memory": gpu_memory.usage(), "full_speed": qos.is_full_speed(),
             })
         else:
             self._send_json(404, {"error": f"unknown path: {self.path}"})
@@ -310,6 +315,8 @@ def main() -> None:
     # (uv run --directory でも、import の探し先には載らない)。
     sys.path.insert(0, repo)
 
+    if qos.keep_full_speed() is False:
+        logger.warning("Windows に「後ろの窓でも遅くしない」と伝えられませんでした。ゲームの後ろでは、声づくりが遅くなることがあります")
     logger.info("HF_HOME=%s", os.environ.get("HF_HOME", "(未設定)"))
     logger.info("版: %s、本体: %s", engine.name, repo)
     code = repo_commit(repo)

@@ -78,11 +78,12 @@ irodori は `torch` + CUDA + git 依存（`dacvae` / `silentcipher`）の重い�
   "status": "ok",
   "models": ["v5"],
   "version": { "code": "<本体の commit>", "weights": "<重みの revision>" },
-  "gpu_memory": { "now_gb": 3.2, "max_gb": 6.9 }
+  "gpu_memory": { "now_gb": 3.2, "max_gb": 6.9 },
+  "full_speed": true
 }
 ```
 
-答えが返れば、モデルの読み込みは終わっています。`models` は、いま動いている版です。`gpu_memory` は、いま持っている GPU メモリと、起動してからの最大です。配信のあとに見ると、ゲームと同じ GPU で足りていたかの目安になります。
+答えが返れば、モデルの読み込みは終わっています。`models` は、いま動いている版です。`gpu_memory` は、いま持っている GPU メモリと、起動してからの最大です。配信のあとに見ると、ゲームと同じ GPU で足りていたかの目安になります。`full_speed` は、窓がゲームの後ろに回っても遅くしない設定（L2 の `src/lab_lounge/qos.py`）が効いているかです。Windows でなければ `null` です。
 
 ### `POST /synthesize` → `audio/wav`（PCM16、`X-Sample-Rate: 48000`）
 

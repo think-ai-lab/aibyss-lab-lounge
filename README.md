@@ -369,6 +369,8 @@ uv run python -m lab_lounge.run_loop --no-play
 
 > **wake backend**（`--wake-backend`）: `porcupine`（ウェイクワード、要 `L2_PORCUPINE_ACCESS_KEY` + `porcupine/*.ppn`）/ `speech`（発話で起動）/ `sherpa`（sherpa-onnx 連続認識）/ `continuous`（常時文字起こし + バッファ）/ `bg-continuous`（常時録音 + Dispatcher、応答中も録音継続。**挙手制介入はこのモードのみ**）/ `keyboard`（Enter 手動トリガー）。省略時は自動選択、`porcupine` のキー未設定時は `keyboard` にフォールバック。
 
+> **ゲームの後ろでも遅くしない**: Windows は、後ろに回った窓のプログラムを、省電力のコアで控えめに動かすことがある。`run_loop` と irodori のサイドカーは、起動のときに「遅くしなくてよい」と Windows へ伝える（優先度は変えない。測った数字は [`qos.py`](src/lab_lounge/qos.py) の頭にある）
+
 #### dev プロファイルで起動する（`scripts/run_dev.ps1`）
 
 本番履歴（`c2.db`）を汚さずに会話ループを試すための開発モード起動スクリプト。内部的には上記の `run_loop` を呼ぶだけだが、環境変数の読み込みと dev/prod 分離を自動で行う。
@@ -906,6 +908,7 @@ aibyss-lab-lounge/
     transcript_buffer.py  # 常時文字起こしバッファ
     skill_loader.py       # MCP スキル読み込み
     obs.py                # OBS WebSocket 立ち絵切替
+    qos.py                # 窓がゲームの後ろに回っても、このプロセスを遅くしないように Windows へ伝える（声のサーバーも使う）
     observability.py / log_setup.py / debug.py / decision_log.py
     emitter.py / run_once.py / run_loop.py   # 3 つのエントリポイント
     preflight.py          # 配信前の点検（本番経路からは呼ばれない）

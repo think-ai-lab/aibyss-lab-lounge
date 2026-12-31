@@ -72,7 +72,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-from . import degradation, voice_notices, voice_paths
+from . import degradation, qos, voice_notices, voice_paths
 from .audio_io import RecordError, SilenceError, play_audio_file, record_to_file
 from .bus import publish
 from .character_status import CharacterStatus, CharacterStatusManager
@@ -2352,6 +2352,13 @@ def main(argv: list[str] | None = None) -> None:
     raw_device = args.device or os.environ.get("L2_AUDIO_DEVICE")
     if raw_device is not None:
         device = int(raw_device) if raw_device.lstrip("-").isdigit() else raw_device
+
+    # 配信中、L2 の窓はいつもゲームの後ろにある。後ろでも、文字起こしを遅くしない
+    told = qos.keep_full_speed()
+    if told:
+        logger.info("後ろの窓でも遅くしないように、Windows へ伝えました")
+    elif told is False:
+        logger.warning("Windows に「後ろの窓でも遅くしない」と伝えられませんでした。ゲームの後ろでは、文字起こしが遅くなることがあります")
 
     run_loop(
         max_turns=args.max_turns,

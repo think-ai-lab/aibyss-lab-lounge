@@ -150,12 +150,13 @@ class TestPickForm:
 
 
 class TestHttp:
-    def test_health_names_the_version(self, sidecar):
+    def test_health_names_the_version(self, sidecar, monkeypatch):
+        monkeypatch.setattr(irodori_server.qos, "is_full_speed", lambda: True)
         status, body, _ = sidecar.get("/health")
         assert status == 200
         assert json.loads(body) == {
             "status": "ok", "models": ["v5"], "version": {"code": "c", "weights": "w"},
-            "gpu_memory": {"now_gb": 3.6, "max_gb": 7.0},
+            "gpu_memory": {"now_gb": 3.6, "max_gb": 7.0}, "full_speed": True,
         }
 
     def test_health_answers_even_if_the_gpu_memory_is_unknown(self, sidecar, gpu):
@@ -300,6 +301,7 @@ class TestStart:
         monkeypatch.setattr(irodori_server, "_ENGINES", {"v5": Engine})
         monkeypatch.setattr(irodori_server._IrodoriServer, "serve_forever", serve_forever)
         monkeypatch.setattr(irodori_server, "_use_utf8_console", lambda: None)
+        monkeypatch.setattr(irodori_server.qos, "keep_full_speed", lambda: True)  # テストのプロセスの扱いは変えない
         monkeypatch.setattr(sys, "path", list(sys.path))
 
         def run(*args, code="a" * 40):
@@ -317,6 +319,16 @@ class TestStart:
         assert len(server.engine.threads) == 1 and server.engine.threads[0] != threading.get_ident()
         assert sys.path[0] == str(tmp_path)
         assert caplog.records == []
+
+    @pytest.mark.parametrize("told,warned", [(True, 0), (None, 0), (False, 1)])
+    def test_asks_not_to_be_slowed_behind_the_game(self, start, monkeypatch, tmp_path, caplog, told, warned):
+        """モデルを読む前に、1 度だけ伝える。伝えられなくても、遅くなりうることを知らせて、起動は続ける。"""
+        order = []
+        monkeypatch.setattr(irodori_server.qos, "keep_full_speed", lambda: order.append("伝えた") or told)
+        monkeypatch.setattr(_FakeEngine, "load", lambda self: order.append("モデルを読んだ"))
+        with caplog.at_level(logging.WARNING, logger="irodori_server"):
+            start("--repo", str(tmp_path))
+        assert order == ["伝えた", "モデルを読んだ"] and len(caplog.records) == warned
 
     @pytest.mark.parametrize("code,shown", [("b" * 40, "いま bbbbbbb"), ("", "いま 不明")])
     def test_another_code_is_a_warning(self, start, tmp_path, caplog, code, shown):
