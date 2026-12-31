@@ -255,7 +255,7 @@ class TestFillerCheck:
             report = preflight.Report()
             preflight.check_filler(report, capture, character, required=True)
         build.assert_called_once_with("octamaid")
-        assert call.call_args.args[0] == preflight.effective_filler_model(character)
+        assert call.call_args.args[0] == character.filler_model
         assert call.call_args.args[1] == "PROMPT"
         assert _status(report, "filler/octamaid").status == "PASS"
 
@@ -2040,17 +2040,22 @@ class TestStaticFindings:
         client.disconnect.assert_called_once()
 
 
-class TestFillerModelDrift:
-    """filler.py と同じモデルを見ていること。ずれると別のモデルを点検してしまう。"""
+class TestFillerModel:
+    """点検するモデルが、本番のつなぎが呼ぶモデルと同じであること。ずれると別のモデルを点検してしまう。"""
 
+    @pytest.mark.parametrize("default", [None, "fallback-model"])
     @pytest.mark.parametrize("character", get_all_characters(), ids=lambda c: c.slug)
-    def test_matches_generate_filler_text(self, isolated, character):
-        os.environ["L2_LLM_FILLER_MODEL"] = "fallback-model"
+    def test_matches_generate_filler_text(self, isolated, capture, character, default):
         from lab_lounge import filler
 
+        os.environ.pop("L2_LLM_FILLER_MODEL", None)
+        if default:
+            os.environ["L2_LLM_FILLER_MODEL"] = default
         with patch.object(filler, "_call_filler_llm", return_value="text") as call:
             filler._generate_filler_text(character.slug)
-        assert call.call_args.args[0] == preflight.effective_filler_model(character)
+            preflight.check_filler(preflight.Report(), capture, character, required=True)
+        expected = character.filler_model or default or "gpt-6-luna"
+        assert [made.args[0] for made in call.call_args_list] == [expected, expected]
 
 
 class TestFillerCacheRow:
@@ -4627,7 +4632,7 @@ class TestGptOnAzure:
     @pytest.mark.parametrize("listed, words", [
         ("gpt-6.2-sool,gpt-6.2-sol", "gpt-6.2-sool は"),  # 打ち間違い
         ("claude-sonnet-5-6", "claude-sonnet-5-6 は"),  # GPT ではない
-        ("gpt-6-luna,gpt-6.1-terra", "どのモデルも使っていません"),  # 使っていないモデルだけ
+        ("gpt-6.1-terra,gpt-6.3-astra", "どのモデルも使っていません"),  # 使っていないモデルだけ
     ])
     def test_a_list_that_does_nothing_is_a_warning(self, listed, words):
         """声は出続けるので、点検で知らせないと、請求を見るまで気づけない。"""
@@ -4638,7 +4643,7 @@ class TestGptOnAzure:
     @pytest.mark.parametrize("slugs", [("mimi",), ("sakura",)])
     def test_extra_deployed_models_are_fine(self, slugs):
         """まだ使っていないモデルが混ざっていても、--characters でミミ様を外していても、知らせない。"""
-        os.environ["L2_AZURE_MODELS"] = "gpt-6.2-sol,gpt-6-luna"
+        os.environ["L2_AZURE_MODELS"] = "gpt-6.2-sol,gpt-6.1-terra"
         assert not [c for c in self._check(*slugs)[0].checks if c.name == "flag/L2_AZURE_MODELS"]
 
 

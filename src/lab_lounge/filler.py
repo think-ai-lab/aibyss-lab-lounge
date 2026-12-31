@@ -835,6 +835,21 @@ def _call_filler_llm(
     return text
 
 
+# つなぎのモデルの既定。キャラの設定にも、環境変数にも無いときに使う。
+DEFAULT_FILLER_MODEL = "gpt-6-luna"
+
+
+def effective_filler_model(character) -> str:
+    """キャラのつなぎに使うモデルを決める。キャラの filler_model > L2_LLM_FILLER_MODEL > 既定の順。
+
+    起動前の点検（preflight）と計測（probe）も、これを呼ぶ。別々に書くと、本番と違うモデルを点検してしまう。
+
+    Args:
+        character: キャラの設定（CharacterConfig）
+    """
+    return character.filler_model or os.environ.get("L2_LLM_FILLER_MODEL", DEFAULT_FILLER_MODEL)
+
+
 def _generate_filler_text(slug: str, *, user_text: str = "") -> str | None:
     """
     LLM でキャラクターらしいフィラー独り言を生成する。
@@ -842,8 +857,7 @@ def _generate_filler_text(slug: str, *, user_text: str = "") -> str | None:
     ユーザーの入力テキストが提供された場合、それに応じた文脈的な
     独り言を生成する。
 
-    キャラクターの filler_model を使用。未設定なら L2_LLM_FILLER_MODEL env。
-    モデル名からプロバイダー（OpenAI / Anthropic / Google）を自動判定。
+    モデルは effective_filler_model で決め、その名前からプロバイダー（OpenAI / Anthropic / Google）を自動判定。
     エラー時は None を返す（呼び出し元でフォールバック処理）。
     """
     from .characters import get_character
@@ -855,11 +869,7 @@ def _generate_filler_text(slug: str, *, user_text: str = "") -> str | None:
 
     system_prompt = _build_filler_prompt(slug)
 
-    # キャラクター設定 > 環境変数 > デフォルト
-    if char.filler_model:
-        model = char.filler_model
-    else:
-        model = os.environ.get("L2_LLM_FILLER_MODEL", "gpt-5.4-nano")
+    model = effective_filler_model(char)
 
     if user_text:
         user_msg = f"ユーザーが「{user_text}」と聞いています。（独り言）"

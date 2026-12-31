@@ -190,6 +190,7 @@ CHARACTER_REGISTRY: dict[str, CharacterConfig] = {
         tts_provider="voicevox",
         tts_voice="89", # Voidoll
         system_prompt_file="system_octamaid.txt",
+        filler_model="gpt-6-luna",
         porcupine_model="octamaid_ja_windows_v4_0_0.ppn",
         aliases=["オクタメイド(仮)"],
         call_names={

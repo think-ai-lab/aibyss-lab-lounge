@@ -75,7 +75,7 @@ def test_raw_measures_every_group_without_text(probe_env, fake_llm, capsys):
     assert {g: {line["model"] for line in rows} for g, rows in by_group.items()} == {
         "router:interjection": {"claude-haiku-4-5"}, "router:approval": {"claude-haiku-4-5"},
         "filler:mimi": {"gpt-5.4-mini"}, "filler:chisame": {"gemini-3.5-flash-lite"},
-        "filler:sakura": {"claude-haiku-4-5"}, "filler:octamaid": {"gpt-5.4-nano"},
+        "filler:sakura": {"claude-haiku-4-5"}, "filler:octamaid": {"gpt-6-luna"},
     }
     assert all(line["error"] is None and line["elapsed_ms"] is not None for line in lines)
     # tokens は HTTP の層の写し。3 社とも拾えて、費用が付く。
@@ -84,7 +84,7 @@ def test_raw_measures_every_group_without_text(probe_env, fake_llm, capsys):
     assert all(line["model_on_wire"] for line in lines)
 
     meta = json.loads((out_dir / "raw_contract.meta.json").read_text(encoding="utf-8"))
-    assert meta["n"] == 3 and meta["models"]["filler"]["octamaid"] == "gpt-5.4-nano"
+    assert meta["n"] == 3 and meta["models"]["filler"]["octamaid"] == "gpt-6-luna"
     assert meta["pools"] == {"interjection": 1, "approval": 1, "filler": 2}
     assert set(meta["summary"]) == set(by_group)
     spent = json.loads((spend_dir / "spent.json").read_text(encoding="utf-8"))

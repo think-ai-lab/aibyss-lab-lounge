@@ -847,11 +847,6 @@ def _report_silenced_outputs(report: Report, production: dict[str, str | None]) 
 
 # ─── --static: 課金なしの点検 ─────────────────────────────────────
 
-def effective_filler_model(character: Any) -> str:
-    """filler.py の _generate_filler_text と同じ優先順位でモデルを決める。"""
-    return character.filler_model or os.environ.get("L2_LLM_FILLER_MODEL", "gpt-5.4-nano")
-
-
 def _canonical(name: str) -> str:
     """パッケージ名を比較できる形にそろえる（PEP 503）。"""
     return re.sub(r"[-_.]+", "-", name).lower()
@@ -1031,7 +1026,7 @@ def _check_models(report: Report, characters: list[Any], *, today: date | None =
     Returns:
         使うプロバイダの名前の集合。Azure から呼ぶ GPT は、openai の代わりに azure で入る（要る鍵が違うため）
     """
-    from .filler import _detect_provider, is_filler_enabled
+    from .filler import _detect_provider, effective_filler_model, is_filler_enabled
     from .pipeline import _get_llm_mode
     from .router import _INTENT_GATE_MODEL, _LLM_ROUTER_MODEL, _is_llm_router_enabled
 
@@ -1118,7 +1113,7 @@ def _warn_idle_azure_models(report: Report, uses: dict[str, list[str]]) -> None:
         return
 
     from .characters import get_all_characters
-    from .filler import _detect_provider
+    from .filler import _detect_provider, effective_filler_model
     from .pipeline import _get_llm_mode
     from .spend import UnpricedModel, provider_of
 
@@ -2223,7 +2218,7 @@ def _validate_filler_answer(text: str) -> str | None:
 
 def check_filler(report: Report, capture: _LogCapture, character: Any, *, required: bool) -> None:
     """キャラごとの filler の raw 経路を、本番と同じ prompt で確かめる。"""
-    from .filler import _build_filler_prompt, _call_filler_llm, is_filler_enabled
+    from .filler import _build_filler_prompt, _call_filler_llm, effective_filler_model, is_filler_enabled
 
     name = f"filler/{character.slug}"
     model = effective_filler_model(character)
