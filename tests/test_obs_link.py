@@ -249,7 +249,11 @@ def test_retrying_does_not_fill_the_console_nor_show_the_address(fake, monkeypat
         obs_mod.disconnect_obs()
     loud = [r for r in caplog.records if r.levelno >= logging.WARNING and r.name.startswith(("lab_lounge.obs", "obsws"))]
     assert len(loud) == 1 and "切れました" in loud[0].getMessage()
-    assert str(fake.port) not in caplog.text
+    # 接続先を探すのは、L2 が出した行だけ。
+    #   obsws-python: WARNING 以上が無いことは、上で見た。INFO では接続先を出すが、本番では log_setup が止める
+    #   偽の OBS (websockets): 待ち受けを始めると、自分の住所を出す。機械が忙しいと、遅れてここに混ざる
+    ours = [caplog.handler.format(r) for r in caplog.records if r.name.startswith("lab_lounge")]
+    assert str(fake.port) not in "\n".join(ours)
 
 
 def test_the_band_is_kept_while_nobody_speaks(fake, monkeypatch, sent):
