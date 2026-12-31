@@ -229,9 +229,11 @@ samples/smoke_test.wav
 # 配信文脈は個人メモ・配信外で得た情報を含みうるため、実ファイルは丸ごと git 外。
 #   - current.md          : 今、起動時に読まれるファイル (一時参照)
 #   - yyyymmdd_NN.md      : 過去ログ archive / 将来予定 (例: 20260506_01.md)
-# 構造を伝えるテンプレ current.example.md のみ commit 対象 (下の例外指定で残す)。
+#   - シリーズの引き継ぎノート : handover.example.md をコピーして書いたもの
+# 構造を伝えるテンプレ (*.example.md) のみ commit 対象 (下の例外指定で残す)。
 data/stream_context/*.md
 !data/stream_context/current.example.md
+!data/stream_context/handover.example.md
 
 # 実発話を含むローカルデータ
 # 判定ログ、リプレイセット、計測結果、点検の問題ログ、合成音声は配信外の発話を含みうるので、公開リポジトリへ入れない。

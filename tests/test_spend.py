@@ -806,7 +806,7 @@ class TestCommandLine:
 # ─── 本番のモジュールは計測の道具を import しない ────────────────
 
 
-_TOOL_MODULES = {"spend", "replay_set", "replay", "probe", "c2_probe"}
+_TOOL_MODULES = {"spend", "replay_set", "replay", "probe", "c2_probe", "stream_record"}
 # 道具どうし（と点検）は互いに import してよい。
 _TOOL_FILES = _TOOL_MODULES | {"preflight"}
 

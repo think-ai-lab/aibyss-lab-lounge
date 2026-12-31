@@ -651,6 +651,26 @@ uv run --frozen --all-extras python -m lab_lounge.c2_probe timeouts --label past
 
 **補助の道具**: `tests/bench_ttft.py` は、モデルを切り替えるときの TTFT の目安を見る道具で、採否の根拠にしません（Agent を通さない短いプロンプトだけを測ります）。Claude のモデルには temperature を送らず、`[skip]` を含む失敗が 1 つでもあれば終了コード 1 で終わります。
 
+### 6. `stream_record` — 配信 1 回の記録を 1 枚にまとめる
+
+配信のあとに、配信者の発話（L2 の実行ログ）と、キャラが実際に鳴らした返事（C2）を、時刻順に並べた Markdown を 1 枚作る。
+「さっきの数字」や「前回はどこまで」を、あとから引くための元の記録になる。ログも C2 も読むだけで、LLM は呼ばない（課金なし）。
+
+```powershell
+# 配信のあと、C2 を止める前に。いちばん新しいログの日の分を全部（途中で L2 を起動し直していても、つながる）
+uv run --frozen --all-extras python -m lab_lounge.stream_record
+
+# 日付を選ぶ（1 日は、朝 5 時で区切る）
+uv run --frozen --all-extras python -m lab_lounge.stream_record --day 2027-01-05
+```
+
+- 出力は `logs/records/stream_YYYYMMDD.md`（gitignore 済み）。**L2 が聞き取った発話の全文が入る**（配信の前後の、配信の外の話も）。公開の場所や、ほかの人が見る場所へ置かない。画面には、件数と時刻だけを出す
+- 名前を呼ばなかった発話も入る。抜けなく残るのは、聞き方が `bg-continuous` のとき（`scripts/l2-start-prod.bat` と `l2-start-dev.bat` は、この形で始める）。`continuous` では、キャラが考えている間と話している間の発話が入らず、ほかの聞き方では、発話そのものが入らない
+- つなぎの言葉と、挙手の一声は入らない。抜けがあると分かったとき（上の聞き方、C2 に届かなかった返事）は、画面と 1 枚の両方に書く
+- 同じ日の記録がもうあるときは、書かずに止まる（作り直すのは `--force`）。C2 が答えないときも、何も書かずに止まる（終了コード 3）
+
+**次の回へ引き継ぐ**: 何回かに分けて配信するシリーズは、この記録から引き継ぎノートを書く。書き方と欄は [`handover.example.md`](data/stream_context/handover.example.md)。要点を次の配信の `current.md` の「前回からの引き継ぎ」に写すと、話すキャラ全員が、前回の終わりを知った状態で始まる。
+
 ---
 
 ## 主要サブシステム
@@ -735,13 +755,14 @@ links による因果: `llm.final.links = [utterance.final.event_id]`、`tts.don
 ```
 
 `data/stream_context/` 配下の実ファイルはすべて gitignore 対象（個人メモや配信外情報を含みうるため）。
-構造を伝える `current.example.md` のみ commit する。
+構造を伝える `*.example.md` のみ commit する。
 
 | ファイル | git 管理 | 用途 |
 |---------|---------|------|
 | `current.example.md` | commit | 構造を伝えるテンプレ |
 | `current.md` | gitignore | 「起動時に読まれるファイル」を指す一時参照 |
 | `yyyymmdd_NN.md` | gitignore | 配信単位の本体（予定/archive） |
+| `handover.example.md` | commit | シリーズの引き継ぎノートのテンプレ（キャラは読まない。要点を `current.md` へ写す） |
 
 ```bash
 # 日付ベースのファイルを直接参照（current.md コピー不要・推奨）
@@ -894,6 +915,7 @@ aibyss-lab-lounge/
     replay.py             # 判定のリプレイ（本物の判定の関数をセットにかけ、集計して基準の回と比べる）
     probe.py              # 判定・filler・Agent の時間と費用の物差し、実走ログの月ごとの時間（本番経路からは呼ばれない）
     c2_probe.py           # C2（記憶検索）の時間の分布と、実走ログのタイムアウトの数え上げ（本番経路からは呼ばれない）
+    stream_record.py      # 配信 1 回の記録（発話と返事）を、時刻順の 1 枚にまとめる（本番経路からは呼ばれない）
     mcp_servers/          # ask_character / web_search / retrieve_memory
     system_prompts/       # キャラ別システムプロンプト
   tests/
