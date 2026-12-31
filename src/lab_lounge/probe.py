@@ -88,7 +88,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 # 1 グループで流す回数の既定。WHY 30: p90 を 3 件目に見られる最小の数。これ未満では最大と区別がつかない。
 DEFAULT_N = 30
 
-# filler を測るキャラ。filler_model がキャラごとに違う（gpt-5.4-mini、gemini-3.1-flash-lite、claude-haiku-4-5、
+# filler を測るキャラ。filler_model がキャラごとに違う（gpt-5.4-mini、gemini-3.5-flash-lite、claude-haiku-4-5、
 # 既定の gpt-5.4-nano）ので、4 社のモデルがそろう。
 FILLER_CHARACTERS = ("mimi", "chisame", "sakura", "octamaid")
 

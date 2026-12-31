@@ -38,7 +38,7 @@ _PROVIDERS: dict[str, dict[str, Any]] = {
         "max_out": lambda body: body["max_completion_tokens"],
     },
     "google": {
-        "model": "gemini-3.1-flash-lite",
+        "model": "gemini-3.5-flash-lite",
         # google-genai は設定を generationConfig にまとめ、名前を camelCase にして送る。
         "max_out": lambda body: body["generationConfig"]["maxOutputTokens"],
     },

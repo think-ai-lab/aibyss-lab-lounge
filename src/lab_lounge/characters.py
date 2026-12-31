@@ -136,7 +136,7 @@ CHARACTER_REGISTRY: dict[str, CharacterConfig] = {
         # （gemini-3.1-pro-preview）に寄せるために入れてある。戻すときは、設定文も一緒に戻す
         # （前のモデルは、お手本なしで選んだ）。
         llm_model="gemini-helium",
-        filler_model="gemini-3.1-flash-lite",
+        filler_model="gemini-3.5-flash-lite",
         porcupine_model="chisame-san_ja_windows_v3_0_0.ppn",
         aliases=["ちさめ"],
         # irodori pose-only 化に伴い emotion 軸オフ。VOICEPEAK に戻す場合は

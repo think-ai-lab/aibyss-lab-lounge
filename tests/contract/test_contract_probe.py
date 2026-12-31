@@ -74,7 +74,7 @@ def test_raw_measures_every_group_without_text(probe_env, fake_llm, capsys):
     # モデルは本物の関数が選んだもの。キャラごとの filler_model と、router の既定。
     assert {g: {line["model"] for line in rows} for g, rows in by_group.items()} == {
         "router:interjection": {"claude-haiku-4-5"}, "router:approval": {"claude-haiku-4-5"},
-        "filler:mimi": {"gpt-5.4-mini"}, "filler:chisame": {"gemini-3.1-flash-lite"},
+        "filler:mimi": {"gpt-5.4-mini"}, "filler:chisame": {"gemini-3.5-flash-lite"},
         "filler:sakura": {"claude-haiku-4-5"}, "filler:octamaid": {"gpt-5.4-nano"},
     }
     assert all(line["error"] is None and line["elapsed_ms"] is not None for line in lines)
