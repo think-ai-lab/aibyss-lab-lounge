@@ -386,6 +386,8 @@ uv run python -m lab_lounge.run_loop --max-turns 1          # 1 ターンで停�
 uv run python -m lab_lounge.run_loop --no-play
 ```
 
+> **キャラの声はヘッドホン（イヤホン）で聞く**: スピーカーで鳴らすと、マイクがキャラの声を拾い、呼んでいないキャラが手を挙げる。
+
 手元の文字起こし（`faster-whisper`）を使うときは、最初の発話を待たせないように、起動のときにモデルを読むので、起動が 5 秒ほど長くなる。
 
 > **wake backend**（`--wake-backend`）: `porcupine`（ウェイクワード、要 `L2_PORCUPINE_ACCESS_KEY` + `porcupine/*.ppn`）/ `speech`（発話で起動）/ `sherpa`（sherpa-onnx 連続認識）/ `continuous`（常時文字起こし + バッファ）/ `bg-continuous`（常時録音 + Dispatcher、応答中も録音継続。**挙手制介入はこのモードのみ**）/ `keyboard`（Enter 手動トリガー）。省略時は `L2_WAKE_BACKEND`、それも無ければ自動選択（`porcupine` を試し、使えなければ（キー未設定など）`speech`、それも使えなければ `keyboard`）。
@@ -828,6 +830,7 @@ echo "L2_STREAM_CONTEXT_FILE=./data/stream_context/20260506_01.md" >> .env
 - **TTS プロバイダ選択**: 標準は `voicevox`（WAV 出力で `soundfile` 再生可）。`edge_tts` は MP3 出力で `soundfile` が非対応のため、再生を伴わないバッチ生成向け。再生したい場合は `voicevox` か `voicepeak`。
 - **無音検知で中断する**: `L2_SILENCE_THRESHOLD` を下げる（静かな環境 0.001–0.003 / 騒がしい環境 0.005 以上）。`scripts/calibrate_silence.py` で計測可。この値で判定するのは、VAD が `rms` のとき、`sherpa`、秒数を決めて録音するとき（`keyboard` / `porcupine` / `run_once`）。WebRTC VAD（雛形の値）の聞きっぱなし（`speech` / `continuous` / `bg-continuous`）は、調整が要らない。
 - **別のマイク/スピーカーを使う**: `uv run python -c "import sounddevice; print(sounddevice.query_devices())"` で番号を確認し `--device N` または `L2_AUDIO_DEVICE` を指定。
+- **呼んでいないキャラが手を挙げる**: スピーカーから出たキャラの声を、マイクが拾っている。キャラの声はヘッドホン（イヤホン）で聞く。
 - **VOICEPEAK が並列実行エラー/クラッシュ**: 1 プロセス制限のためフィラーと本応答が衝突しうる。`L2_VOICEPEAK_RETRY_WAIT_SEC` / `L2_VOICEPEAK_MAX_RETRIES`（既定 1.0s × 8 回）で自動リトライ。
 - **LangSmith 401 警告**: `.env` に `LANGSMITH_TRACING=false` を明示する（`langsmith` は `langgraph` の依存として入る）。
 - **V2 の `/status` に赤い帯が出る / キャラが定型句しか話さない**: LLM や TTS の失敗が続いている印。帯の `kind` と HTTP の `status` で見当を付け（401 / 403 は鍵、429 / 529 は混雑や上限、`refusal` は拒否、`voice_studio_down` は irodori サイドカー、`voice_sender_down` は VOICEVOX、`voice_studio_missed` は `model` に出ているキャラの声の設定、`tts_error` はそのほかの TTS エンジン）、L2 のログの `Agent 実行失敗`、`TTS 合成失敗`、`LLM ルーター: 本文の無い応答です` などの行で理由を読む。声の失敗は、ログの `VOICE SYNTH`（合成 1 回ごとの、だれの声・かかった秒数・結果）、`VOICE HEALTH`（サーバの応答の有無が変わった時）、`VOICE STATE`（不調と回復）の行で、いつ、どの声で、どこで止まったかを追える（話した本文は、この 3 つの行には残さない）。原因が消えて成功すれば、帯は回復の知らせで消える（L2 が止まっていても 180 秒で消える）。L2 を起こし直したときも消えるが、直ったとは限らない。続いている不調は、次に失敗したときにまた出る。irodori と VOICEVOX の声だけが作れないときは、定型句ではなく、オクタメイドかアルカが知らせる（だれも話さなければ、知らせる人の声も出せないか、もう知らせた後）。そのときは `VOICE NOTICE` の行で、だれが話したか、話さなかった理由を読む。定型句の WAV が無いキャラは、失敗のときにその場で合成し、TTS も止まっていれば音なしになるので、新しい環境では `scripts/generate_filler_cache.py` を一度流しておく。`[degraded]` の節が無いキャラは音なしで続ける（ログと帯だけ）。
