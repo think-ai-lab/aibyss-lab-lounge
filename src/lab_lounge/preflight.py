@@ -12,7 +12,7 @@ preflight.py — 配信前の点検
   テストも緑のままになる。ここでは None や例外を「正常な失敗」として扱わず、すべて FAIL にする。
 
 【使い方】
-  # 課金なし。設定の嘘を見つける（実効モデル、キーの有無、版の一致、配信文脈の鮮度など）。
+  # 課金なし。設定の嘘を見つける（実効モデル、キーが通るか、版の一致、配信文脈の鮮度など）。
   # 本物の TTS なら、手元のエンジンで 1 人 1 回ずつ声も作る（一時フォルダに作って捨て、鳴らさない）
   uv run --frozen --all-extras --no-sync python -m lab_lounge.preflight --static --profile dev
 
@@ -286,6 +286,13 @@ _PROVIDER_KEYS = {
     "azure": (llm_routes.AZURE_KEY_ENV,),
     "tavily": ("TAVILY_API_KEY",),
 }
+
+# キーとモデルを提供元に聞くときの、1 つごとの時間切れ。並べて聞くので、ふだんは全部で 1〜2 秒。つながらないときに、
+# 起動を長く待たせない。
+_ACCESS_TIMEOUT_SEC = 5.0
+
+# 断られても、配信での答えと呼びかけの判定は動く所。ここだけで使うモデルなら、知らせるだけで起動は止めない。
+_SPARE_PLACES = ("のつなぎ", "の導入セリフ", "録音してからの文字起こし")
 
 _DEFAULT_PORTS = {"http": 80, "https": 443, "redis": 6379, "ws": 80, "wss": 443}
 
@@ -1015,6 +1022,42 @@ def _shown(model: str) -> str:
     return f"azure:{model}" if _target_of(_detect_provider(model), model) == "azure" else model
 
 
+def _model_uses(characters: list[Any]) -> list[tuple[str, str, str]]:
+    """いまの設定で実際に呼ばれるモデルを、(提供元, モデル名, 使う所) の一覧で返す。使う所は「mimi の本応答」など。
+
+    提供元は、本番がその所で使うもの。名前から読み直すと、L2_LLM_PROVIDER とモデル名が食い違う設定を見のがす。
+    埋め込みと書き起こしのモデルは入らない（キャラや判定の設定では変わらないため）。
+    """
+    from .filler import _detect_provider, effective_filler_model, is_filler_enabled
+    from .pipeline import _get_llm_mode
+    from .router import _INTENT_GATE_MODEL, _LLM_ROUTER_MODEL, _is_llm_router_enabled
+
+    uses: list[tuple[str, str, str]] = []
+    tools_on = _is_truthy(os.environ.get("L2_ENABLE_TOOLS"))
+    for character in characters:
+        _, provider, model = _get_llm_mode(character)
+        uses.append((provider, model, f"{character.slug} の本応答"))
+        # 無効なら呼ばれない。
+        if is_filler_enabled():
+            filler = effective_filler_model(character)
+            uses.append((_detect_provider(filler), filler, f"{character.slug} のつなぎ"))
+        # ほかのキャラに聞く前の導入セリフは、つなぎを無効にしていても filler_model で作る。
+        if tools_on:
+            from .mcp_servers.ask_character import DEFAULT_INTRO_MODEL
+
+            intro = character.filler_model or DEFAULT_INTRO_MODEL
+            uses.append((getattr(character, "llm_provider", "") or "openai", intro, f"{character.slug} の導入セリフ"))
+    if tools_on and (override := os.environ.get("L2_ASK_CHARACTER_MODEL_OVERRIDE", "")):
+        uses.append((os.environ.get("L2_LLM_PROVIDER", "openai"), override, "協働先の上書き"))
+    if _is_llm_router_enabled():
+        router_model = os.environ.get("L2_LLM_ROUTER_MODEL", _LLM_ROUTER_MODEL)
+        uses.append((_detect_provider(router_model), router_model, "router"))
+    if _intent_route_enabled():
+        intent_model = os.environ.get("L2_INTENT_GATE_MODEL", _INTENT_GATE_MODEL)
+        uses.append((_detect_provider(intent_model), intent_model, "intent"))
+    return uses
+
+
 def _check_models(report: Report, characters: list[Any], *, today: date | None = None) -> set[str]:
     """経路ごとの実効モデルを表示し、使うプロバイダの集合を返す。
 
@@ -1033,22 +1076,17 @@ def _check_models(report: Report, characters: list[Any], *, today: date | None =
     from .router import _INTENT_GATE_MODEL, _LLM_ROUTER_MODEL, _is_llm_router_enabled
 
     providers: set[str] = set()
-    uses: dict[str, list[str]] = {}  # 実際に使われるモデル名 → 使う所
+    uses: dict[str, list[str]] = {}  # モデル名 → 使う所
+    for _, name, place in _model_uses(characters):
+        uses.setdefault(name, []).append(place)
     tools_on = _is_truthy(os.environ.get("L2_ENABLE_TOOLS"))
     for character in characters:
         _, provider, model = _get_llm_mode(character)
         filler = effective_filler_model(character)
         providers.add(_target_of(provider, model))
-        uses.setdefault(model, []).append(f"{character.slug} の本応答")
         # 無効なら呼ばれないので、使わない経路のキーがないだけで --paid を止めない。
         if is_filler_enabled():
             providers.add(_target_of(_detect_provider(filler), filler))
-            uses.setdefault(filler, []).append(f"{character.slug} のつなぎ")
-        # ほかのキャラに聞く前の導入セリフは、つなぎを無効にしていても filler_model で作る。
-        if tools_on:
-            from .mcp_servers.ask_character import DEFAULT_INTRO_MODEL
-
-            uses.setdefault(character.filler_model or DEFAULT_INTRO_MODEL, []).append(f"{character.slug} の導入セリフ")
         shown = f"main={_target_of(provider, model)}:{model} filler={_shown(filler)}"
         report.add(f"model/{character.slug}", "INFO", shown)
 
@@ -1058,7 +1096,6 @@ def _check_models(report: Report, characters: list[Any], *, today: date | None =
     if override and tools_on:
         override_provider = os.environ.get("L2_LLM_PROVIDER", "openai")
         providers.add(_target_of(override_provider, override))
-        uses.setdefault(override, []).append("協働先の上書き")
         shown = f"{_target_of(override_provider, override)}:{override}"
         report.add("model/collab-override", "WARN", f"協働先は全員 {shown} を使います")
 
@@ -1068,10 +1105,8 @@ def _check_models(report: Report, characters: list[Any], *, today: date | None =
     report.add("model/intent", "INFO", f"{_shown(intent_model)} enabled={_intent_route_enabled()}")
     if _is_llm_router_enabled():
         providers.add(_target_of(_detect_provider(router_model), router_model))
-        uses.setdefault(router_model, []).append("router")
     if _intent_route_enabled():
         providers.add(_target_of(_detect_provider(intent_model), intent_model))
-        uses.setdefault(intent_model, []).append("intent")
     # 埋め込みは OpenAI 固定（retriever._embed）なので、--characters で OpenAI のキャラを外しても要る。
     if _memory_tool_enabled():
         providers.add("openai")
@@ -1217,6 +1252,143 @@ def _check_keys(report: Report, providers: set[str], file_names: set[str]) -> No
 
     for name in ("LANGSMITH_API_KEY", "L2_PORCUPINE_ACCESS_KEY", "L2_OBS_WS_PASSWORD"):
         report.add(f"key/{name}", "INFO", "set" if os.environ.get(name) else "unset")
+
+
+def _ask_provider(target: str, model: str) -> None:
+    """提供元に、キーが通るかと、モデルがあるかを聞く。モデルの情報を 1 つ取るだけで、文は送らず、料金もかからない。
+
+    Args:
+        target: つなぐ先（"openai" / "azure" / "anthropic" / "google" / "tavily"）
+        model:  モデル名。tavily にはモデルが無いので、使った量を聞く口で代える（名前は見ない）
+
+    Raises:
+        Exception: 断られたか、つながらなかったとき。各社の SDK の例外が、そのまま出る
+    """
+    from .llm import open_anthropic, open_openai
+
+    if target == "tavily":
+        headers = {"Authorization": f"Bearer {os.environ['TAVILY_API_KEY']}"}
+        request = urllib.request.Request("https://api.tavily.com/usage", headers=headers)
+        urllib.request.urlopen(request, timeout=_ACCESS_TIMEOUT_SEC).close()
+    elif target == "google":
+        from google import genai
+        from google.genai import types
+
+        # 口の版は、つなぎと判定（filler.py、router.py）に合わせる。
+        options = types.HttpOptions(timeout=int(_ACCESS_TIMEOUT_SEC * 1000), api_version="v1beta")
+        client = genai.Client(http_options=options)  # 変数に持つ。持たないと、聞いている途中で片付けられて閉じる
+        client.models.get(model=model)
+    elif target == "anthropic":
+        with open_anthropic(timeout=_ACCESS_TIMEOUT_SEC, max_retries=0) as client:
+            client.models.retrieve(model)
+    else:
+        # 名前を渡すと、L2_AZURE_MODELS にあるモデルは Azure へつながる。openai の分は、渡さずに直接つなぐ。
+        with open_openai(
+            model=model if target == "azure" else None, timeout=_ACCESS_TIMEOUT_SEC, max_retries=0,
+        ) as client:
+            client.models.retrieve(model)
+
+
+def _refusal(exc: Exception) -> str:
+    """提供元の断り方を読む。
+
+    Returns:
+        "key"（キーが通らない）/ "model"（その名前のモデルが無い）/ ""（どちらとも言えない。混雑、つながらない、
+        キーがモデルの一覧を読む権限だけを持たない、など。答えは出るかもしれない）
+    """
+    # openai の code は文字、google と urllib の code は番号。番号だけを見る。
+    numbers = (getattr(exc, "status_code", None), getattr(exc, "code", None))
+    status = next((n for n in numbers if isinstance(n, int)), None)
+    text = str(exc).lower()  # 読むだけで、どこにも出さない
+    if status == 401:
+        # OpenAI は、一部の権限だけを付けたキーも 401 で断ることがある。答えは作れるかもしれないので、止めない。
+        return "" if "permission" in text or "scope" in text else "key"
+    # Gemini は、通らないキーを 400 で断る（理由は details にだけある。2026-12-31 に実 API で確認）。もれたと見なして
+    # 止めたキーと、料金の設定に問題があるときは 403（公式の説明）。どちらも、答えは 1 つも出ない。
+    if status == 400 and "API_KEY_INVALID" in str(getattr(exc, "details", "")):
+        return "key"
+    if getattr(exc, "status", None) == "PERMISSION_DENIED":
+        return "key"
+    return "model" if status == 404 else ""
+
+
+def _check_access(report: Report, characters: list[Any]) -> None:
+    """使うキーが通るか、使うモデルが提供元にあるかを、実際に聞いて確かめる。
+
+    WHY: キーの有無と名前の形だけを見ていると、期限の切れたキーや、提供の終わったモデルに、配信の最初の一声まで
+         気づけない。声が出ない理由を、配信の前に 1 行で読めるようにする。
+    WHY つながらないときは止めない: 提供元の一時の不調で、配信を始められなくなるほうが困る。
+
+    Args:
+        report:     結果の記録先
+        characters: 点検するキャラ
+    """
+    if not _is_truthy(os.environ.get("L2_USE_REAL_LLM")):
+        return  # モックの答えなら、どこへもつながない
+
+    from .retriever import EMBEDDING_MODEL
+    from .stt import OPENAI_MODEL
+
+    uses = [(_target_of(provider, model), model, place) for provider, model, place in _model_uses(characters)]
+    if _memory_tool_enabled():
+        uses.append(("openai", EMBEDDING_MODEL, "記憶の検索"))
+    if os.environ.get("L2_STT_PROVIDER", "openai") == "openai":
+        uses.append(("openai", OPENAI_MODEL, "文字起こし"))
+        # この設定を読むのは、先に録音してから文字にする入口（keyboard など）だけ。
+        if recorded := os.environ.get("L2_STT_MODEL"):
+            uses.append(("openai", recorded, "録音してからの文字起こし"))
+    if _is_truthy(os.environ.get("L2_ENABLE_TOOLS")):
+        uses.append(("tavily", "", "Web 検索"))
+    wanted: dict[str, dict[str, list[str]]] = {}  # つなぐ先 → モデル → 使う所
+    for target, model, place in uses:
+        wanted.setdefault(target, {}).setdefault(model, []).append(place)
+
+    def can_ask(target: str) -> bool:
+        """キーがあり、Azure なら宛先の形も正しいか。足りないものは、key と url/azure の行が知らせている。"""
+        if not any((os.environ.get(name) or "").strip() for name in _PROVIDER_KEYS.get(target, ())):
+            return False
+        try:
+            return target != "azure" or bool(llm_routes.azure_base_url())
+        except llm_routes.RouteSettingError:
+            return False
+
+    def ask(job: tuple[str, str]) -> Exception | None:
+        try:
+            _ask_provider(*job)
+        except Exception as exc:  # noqa: BLE001 - 断り方は、下でまとめて読む
+            return exc
+        return None
+
+    def note(name: str, places: list[str], what: str) -> None:
+        """断られたことを 1 行にする。答えか判定に使うなら FAIL、無くても答えが出る所だけなら WARN。"""
+        stopping = [place for place in places if not place.endswith(_SPARE_PLACES)]
+        others = tuple(f"{c.slug} " for c in characters if c.slug not in REQUIRED_CHARACTERS)
+        required = any(not place.startswith(others) for place in stopping) if others else True
+        report.add(name, "FAIL" if stopping else "WARN", f"{what}。使う所: {', '.join(stopping or places)}", required=required)
+
+    jobs = [(target, model) for target in sorted(wanted) if can_ask(target) for model in wanted[target]]
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        answers = dict(zip(jobs, pool.map(ask, jobs)))
+    for target in sorted({target for target, _ in jobs}):
+        models = wanted[target]
+        failed = {model: exc for model in models if (exc := answers[target, model])}
+        reasons = {model: _refusal(exc) for model, exc in failed.items()}
+        if "key" in reasons.values():
+            keys = " / ".join(_PROVIDER_KEYS[target])
+            places = [place for of_model in models.values() for place in of_model]
+            note(f"access/{target}", places, f"キー（{keys}）が断られました。書き間違い、期限切れ、提供元に止められたキー、のどれかです")
+            continue
+        for model in (m for m, reason in reasons.items() if reason == "model"):
+            note(f"access/{target}/{model}", models[model], "提供元に、この名前のモデルがありません。打ち間違いか、提供が終わっています")
+        if unsure := sorted({type(failed[m]).__name__ for m, reason in reasons.items() if not reason}):
+            # 例外の文は出さない（キーに改行などが混ざっていると、文の中にキーが入る）。
+            why = "ネットワークか提供元の不調、またはキーの権限の不足かもしれません"
+            report.add(f"access/{target}", "WARN", f"確かめられません（{', '.join(unsure)}）。{why}")
+        elif not reasons:
+            detail = f"キーが通り、使うモデル {len(models)} 個がある"
+            if target == "azure":  # Azure が答えるのは、もとのモデルがあるかどうかまで
+                detail = "キーが通る。モデル名と同じ名前のデプロイがあるかは、--paid で分かります"
+            report.add(f"access/{target}", "PASS", "キーが通る" if target == "tavily" else detail)
 
 
 def _check_silently_replaced_values(report: Report) -> None:
@@ -2075,6 +2247,7 @@ def run_static(
         providers = {"openai", "anthropic", "google"}
     run("import", _check_imports, providers, capture)
     run("key", _check_keys, providers, file_names)
+    run("access", _check_access, characters)
     run("flag", _check_flags, file_names)
     run("env/quoting", _check_env_quoting, file_names)
     run("flag/numeric", _check_numeric_env, characters)

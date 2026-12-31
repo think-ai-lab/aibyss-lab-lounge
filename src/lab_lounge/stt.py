@@ -197,11 +197,15 @@ def _apply_hallucination_filter(result: STTResult) -> STTResult:
 
 # ─── OpenAI の書き起こし API adapter ───────────────────────────────────
 
+# 書き起こしのモデルの既定。起動前の点検（preflight）も、これを見る
+OPENAI_MODEL = "gpt-transcribe"
+
+
 def _call_openai_transcription(
     path: str,
     *,
     lang: str,
-    model: str = "gpt-transcribe",
+    model: str = OPENAI_MODEL,
     prompt: str | None = None,
     **kwargs,
 ) -> STTResult:

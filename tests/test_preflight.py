@@ -20,17 +20,19 @@ import sys
 import threading
 import time
 import tomllib
+import urllib.error
 import warnings
 from datetime import date, timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
 from dotenv import dotenv_values
 
 from lab_lounge import preflight, spend
-from lab_lounge.characters import get_all_characters, get_character
+from lab_lounge.characters import CharacterConfig, get_all_characters, get_character
 
 # 秘匿値のセンチネル。どの出力にも現れてはいけない。
 SECRET = "SENTINEL-not-a-real-secret-0123456789"
@@ -69,6 +71,19 @@ def _no_network(monkeypatch):
         raise ConnectionRefusedError(f"blocked in test: {address}")
 
     monkeypatch.setattr(socket.socket, "connect", refuse)
+
+
+# 差し替える前の、提供元にキーとモデルを聞く関数。
+_REAL_ASK_PROVIDER = preflight._ask_provider
+
+
+@pytest.fixture(autouse=True)
+def _no_provider(monkeypatch):
+    """キーとモデルの問い合わせを、どこへも出さずに「通った」にする。
+
+    WHY: 上の _no_network でも外へは届かないが、「確かめられません」の行が増えて、ほかのテストの見る行に混ざる。
+    """
+    monkeypatch.setattr(preflight, "_ask_provider", lambda target, model: None)
 
 
 # 差し替える前の、声を実際に作る関数と、サイドカーに版を聞く関数。声の点検そのもののテスト（TestVoiceSynthesis）だけが使う。
@@ -2878,6 +2893,228 @@ class TestStaticKeepsGoing:
         # 配信に出ないキャラの行は別枠のまま。
         assert _status(report, "tts-config/aruka").required is False
         assert report.exit_code() == preflight.EXIT_FAILED
+
+
+class _Refused(Exception):
+    """提供元の断り。各社の SDK の例外と同じ名前の値だけを持つ。文には、画面に出てはいけない印を入れる。"""
+
+    def __init__(self, text: str = "", **values: Any) -> None:
+        super().__init__(f"{text} {_MARK} {SECRET}")
+        self.__dict__.update(values)
+
+
+# 本物の各社が、通らないキーと、知らないモデルに返した断り（2026-12-31 に、料金のかからない問い合わせで確かめた）。
+_BAD_KEY = {
+    "openai": {"status_code": 401, "code": "invalid_api_key"},
+    "azure": {"status_code": 401, "code": "401"},
+    "anthropic": {"status_code": 401},
+    "google": {"code": 400, "status": "INVALID_ARGUMENT", "details": {"error": {"details": [{"reason": "API_KEY_INVALID"}]}}},
+    "tavily": {"code": 401},
+}
+_NO_MODEL = {
+    "openai": {"status_code": 404, "code": "model_not_found"},
+    "azure": {"status_code": 404, "code": "notFound"},
+    "anthropic": {"status_code": 404},
+    "google": {"code": 404, "status": "NOT_FOUND"},
+}
+
+
+class TestAccess:
+    """キーが通るか、モデルがあるかを、提供元に聞く行（access/…）。"""
+
+    @pytest.fixture(autouse=True)
+    def _settings(self, isolated, monkeypatch):
+        """4 人が 4 社を使う形にする。答えは「通った」で、テストごとに self.answers で断らせる。"""
+        os.environ.update({
+            "L2_USE_REAL_LLM": "true", "L2_ENABLE_TOOLS": "true", "L2_USE_LLM_ROUTER": "true", "L2_USE_INTENT_GATE": "true",
+            "L2_FILLER_ENABLED": "true", "L2_STT_PROVIDER": "faster-whisper", "L2_AZURE_MODELS": "gpt-6.2-sol",
+            "AZURE_FOUNDRY_OPENAI_ENDPOINT": "https://example.openai.azure.com/", "AZURE_FOUNDRY_API_KEY": SECRET,
+            **{name: SECRET for name in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GOOGLE_API_KEY", "TAVILY_API_KEY")},
+        })
+        self.asked: list[tuple[str, str]] = []
+        self.answers: dict[tuple[str, str] | str, dict[str, Any]] = {}
+
+        def ask(target: str, model: str) -> None:
+            self.asked.append((target, model))
+            if values := self.answers.get((target, model)) or self.answers.get(target):
+                raise _Refused(**values)
+
+        monkeypatch.setattr(preflight, "_ask_provider", ask)
+
+    @staticmethod
+    def _cast(**changes: dict[str, Any]) -> list[CharacterConfig]:
+        """ミミ様は Azure、ちさめさんは Google、さくらさんとアルカは Anthropic。つなぎは、別のモデルにする。"""
+        cast = {
+            "mimi": {"llm_provider": "openai", "llm_model": "gpt-6.2-sol", "filler_model": "gpt-5.4-mini"},
+            "chisame": {"llm_provider": "google", "llm_model": "gemini-helium", "filler_model": "gemini-3.5-flash-lite"},
+            "sakura": {"llm_provider": "anthropic", "llm_model": "claude-sonnet-5-6", "filler_model": "claude-haiku-4-5"},
+        }
+        for slug, values in changes.items():
+            cast.setdefault(slug, {}).update(values)
+        return [dataclasses.replace(get_character(slug), **values) for slug, values in cast.items()]
+
+    def _rows(self, **changes: dict[str, Any]) -> dict[str, preflight.Check]:
+        self.report = preflight.Report()
+        preflight._check_access(self.report, self._cast(**changes))
+        return {check.name: check for check in self.report.checks}
+
+    def test_accepted_keys_and_models_are_pass(self):
+        rows = self._rows()
+        assert {name: row.status for name, row in rows.items()} == dict.fromkeys(
+            ("access/anthropic", "access/azure", "access/google", "access/openai", "access/tavily"), "PASS",
+        )
+        assert sorted(self.asked) == [
+            ("anthropic", "claude-haiku-4-5"), ("anthropic", "claude-sonnet-5-6"), ("azure", "gpt-6.2-sol"),
+            ("google", "gemini-3.5-flash-lite"), ("google", "gemini-helium"), ("openai", "gpt-5.4-mini"), ("tavily", ""),
+        ]
+        assert "--paid" in rows["access/azure"].detail, "Azure の答えからは、デプロイの有無は分からない"
+
+    @pytest.mark.parametrize("target", ["azure", "anthropic", "google", "tavily"])
+    def test_refused_key_is_fail(self, target, capsys):
+        """期限の切れたキーを、配信の最初の一声の前に見つける。例外の文（キーが入りうる）は、画面に出さない。"""
+        self.answers[target] = _BAD_KEY[target]
+        row = self._rows()[f"access/{target}"]
+        assert (row.status, row.required) == ("FAIL", True)
+        assert preflight._PROVIDER_KEYS[target][0] in row.detail
+        out = capsys.readouterr().out
+        assert SECRET not in out and _MARK not in out
+
+    def test_blocked_google_key_is_fail(self):
+        """もれたと見なして止めたキーを、Google は 401 でなく 403 で断る（公式の説明）。答えは 1 つも出ない。"""
+        self.answers["google"] = {"code": 403, "status": "PERMISSION_DENIED"}
+        assert self._rows()["access/google"].status == "FAIL"
+
+    def test_refused_key_names_what_stops(self):
+        self.answers["anthropic"] = _BAD_KEY["anthropic"]
+        assert self._rows()["access/anthropic"].detail.endswith("使う所: sakura の本応答, router, intent")
+
+    def test_refused_key_used_only_by_fillers_is_a_warning(self):
+        """つなぎが作れなくても、答えは出る。配信は止めない。"""
+        self.answers["openai"] = _BAD_KEY["openai"]
+        row = self._rows()["access/openai"]
+        assert (row.status, self.report.exit_code()) == ("WARN", 0)
+
+    @pytest.mark.parametrize(
+        ("target", "model", "status"),
+        [
+            ("anthropic", "claude-sonnet-5-6", "FAIL"), ("google", "gemini-helium", "FAIL"), ("azure", "gpt-6.2-sol", "FAIL"),
+            ("google", "gemini-3.5-flash-lite", "WARN"), ("openai", "gpt-5.4-mini", "WARN"),
+            ("anthropic", "claude-haiku-4-5", "FAIL"),  # つなぎのほかに、呼びかけの判定にも使っている
+        ],
+    )
+    def test_missing_model_is_reported_by_name(self, target, model, status):
+        self.answers[target, model] = _NO_MODEL[target]
+        rows = self._rows()
+        assert rows[f"access/{target}/{model}"].status == status
+        assert f"access/{target}" not in rows, "モデルが足りないのに、PASS の行を出さない"
+
+    def test_refused_key_used_only_outside_the_cast_does_not_stop(self):
+        """必須でないキャラだけが使う提供元のキーなら、知らせるだけで、合否に数えない。"""
+        os.environ.update({"L2_USE_LLM_ROUTER": "false", "L2_USE_INTENT_GATE": "false", "L2_USE_HANDRAISE": "false"})
+        self.answers["anthropic"] = _BAD_KEY["anthropic"]
+        sakura = {"llm_provider": "openai", "llm_model": "gpt-5.4-mini", "filler_model": "gpt-5.4-mini"}
+        aruka = {"llm_provider": "anthropic", "llm_model": "claude-sonnet-5-6", "filler_model": "claude-haiku-4-5"}
+        row = self._rows(sakura=sakura, aruka=aruka)["access/anthropic"]
+        assert (row.status, row.required, self.report.exit_code()) == ("FAIL", False, 0)
+
+    def test_missing_model_of_a_character_outside_the_cast_does_not_stop(self):
+        self.answers["anthropic", "claude-only-aruka"] = _NO_MODEL["anthropic"]
+        aruka = {"llm_provider": "anthropic", "llm_model": "claude-only-aruka", "filler_model": "claude-haiku-4-5"}
+        row = self._rows(aruka=aruka)["access/anthropic/claude-only-aruka"]
+        assert (row.status, row.required, self.report.exit_code()) == ("FAIL", False, 0)
+
+    @pytest.mark.parametrize(
+        "values",
+        [
+            {}, {"status_code": 429}, {"status_code": 503}, {"status_code": 403},
+            {"code": 400, "status": "INVALID_ARGUMENT", "details": {"error": {"message": "ほかの理由"}}},
+            # 一部の権限だけを付けた OpenAI のキー。モデルの一覧は読めなくても、答えは作れるかもしれない。
+            {"status_code": 401, "text": "You have insufficient permissions for this operation."},
+            {"status_code": 401, "text": "Missing scopes: api.model.read"},
+        ],
+    )
+    def test_other_troubles_never_stop_the_stream(self, values, capsys):
+        """混雑や、つながらないだけのときに、配信を始められなくしない。"""
+        self.answers = dict.fromkeys(("azure", "anthropic", "google", "openai", "tavily"), {"kind": "unsure", **values})
+        rows = self._rows()
+        assert {row.status for row in rows.values()} == {"WARN"} and len(rows) == 5
+        assert self.report.exit_code() == 0
+        assert all("_Refused" in row.detail for row in rows.values())
+        out = capsys.readouterr().out
+        assert SECRET not in out and _MARK not in out
+
+    def test_mock_answers_ask_nobody(self):
+        os.environ["L2_USE_REAL_LLM"] = "false"
+        assert self._rows() == {} and self.asked == []
+
+    def test_provider_without_a_key_is_not_asked(self):
+        """キーが無いことは、key の行が知らせている。"""
+        os.environ["GOOGLE_API_KEY"] = " "
+        rows = self._rows()
+        assert "access/google" not in rows and not [a for a in self.asked if a[0] == "google"]
+
+    def test_azure_without_a_good_address_is_not_asked(self):
+        """宛先がおかしいことは、url/azure の行が知らせている。"""
+        del os.environ["AZURE_FOUNDRY_OPENAI_ENDPOINT"]
+        assert "access/azure" not in self._rows() and not [a for a in self.asked if a[0] == "azure"]
+
+    def test_provider_without_known_keys_is_not_asked(self):
+        """提供元の名前の書き間違いは、key の行が FAIL で知らせる。ここでは例外にしない。"""
+        rows = self._rows(sakura={"llm_provider": "antropic"})
+        assert "access/antropic" not in rows and rows["access/anthropic"].status == "PASS"
+
+    def test_the_provider_is_the_one_production_calls(self):
+        """協働先を、OpenAI に claude の名前で呼ぶ設定。名前だけを見て Anthropic に聞くと、合格に見えてしまう。"""
+        os.environ.update({"L2_LLM_PROVIDER": "openai", "L2_ASK_CHARACTER_MODEL_OVERRIDE": "claude-haiku-4-5"})
+        self.answers["openai", "claude-haiku-4-5"] = _NO_MODEL["openai"]
+        row = self._rows()["access/openai/claude-haiku-4-5"]
+        assert (row.status, row.detail.split("使う所: ")[1]) == ("FAIL", "協働先の上書き")
+
+    @pytest.mark.parametrize(
+        ("settings", "model", "place"),
+        [
+            ({"L2_ENABLE_RAG": "true"}, "text-embedding-3-small", "記憶の検索"),
+            ({"L2_STT_PROVIDER": "openai"}, "gpt-transcribe", "文字起こし"),
+        ],
+    )
+    def test_search_and_transcription_are_asked_only_when_openai_does_them(self, settings, model, place):
+        self._rows()
+        assert ("openai", model) not in self.asked
+        os.environ.update(settings)
+        assert self._rows()["access/openai"].status == "PASS" and ("openai", model) in self.asked
+        self.answers["openai", model] = _NO_MODEL["openai"]
+        assert self._rows()[f"access/openai/{model}"].status == "FAIL"
+        self.answers = {"openai": _BAD_KEY["openai"]}
+        row = self._rows()["access/openai"]
+        assert (row.status, row.detail.split("使う所: ")[1]) == ("FAIL", place)
+
+    def test_old_transcription_name_left_in_the_settings_is_a_warning(self):
+        """L2_STT_MODEL を読むのは、先に録音してから文字にする入口だけ。配信の聞き取りは止まらない。"""
+        os.environ.update({"L2_STT_PROVIDER": "openai", "L2_STT_MODEL": "whisper-1"})
+        self.answers["openai", "whisper-1"] = _NO_MODEL["openai"]
+        row = self._rows()["access/openai/whisper-1"]
+        assert (row.status, self.report.exit_code()) == ("WARN", 0)
+
+    def test_static_shows_the_rows(self, isolated):
+        self.answers["google"] = _BAD_KEY["google"]
+        report = preflight.Report()
+        preflight.run_static(report, isolated, "dev", self._cast(), set())
+        assert _status(report, "access/google").status == "FAIL"
+        assert _status(report, "access/anthropic").status == "PASS"
+
+    def test_tavily_is_asked_without_a_search(self, monkeypatch):
+        """使った量を聞く口なので、検索の回数は減らない。"""
+        sent = []
+
+        def urlopen(request, timeout):
+            sent.append((request.full_url, request.get_method(), request.headers, timeout))
+            raise urllib.error.HTTPError(request.full_url, 401, "Unauthorized", {}, None)
+
+        monkeypatch.setattr("urllib.request.urlopen", urlopen)
+        with pytest.raises(urllib.error.HTTPError) as caught:
+            _REAL_ASK_PROVIDER("tavily", "")
+        assert sent == [("https://api.tavily.com/usage", "GET", {"Authorization": f"Bearer {SECRET}"}, preflight._ACCESS_TIMEOUT_SEC)]
+        assert preflight._refusal(caught.value) == "key"
 
 
 class TestModelsImportsKeys:
