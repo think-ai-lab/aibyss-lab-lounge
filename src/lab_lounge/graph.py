@@ -41,8 +41,8 @@ from .llm import (
     get_llm_timeout_config,
     get_model_settings,
     get_prompt_cache_ttl,
+    openai_connection,
     shared_anthropic_http_client,
-    shared_openai_http_client,
 )
 
 logger = logging.getLogger(__name__)
@@ -171,8 +171,9 @@ def _get_llm_for_agent(provider: str, model: str):
         # フォールバック (ツールなし) に落ち、ask_character が一切呼ばれなくなる regression に
         # なる。gpt-5.5 の reasoning_effort は、ツールを使わない経路 (llm._call_openai =
         # フォールバック / 導入セリフ) でのみ適用する。
-        # http_client: Anthropic と同じ理由。今は再試行しないので待つことは無いが、回数を戻したときに抜けないように渡す。
-        return ChatOpenAI(http_client=shared_openai_http_client(), http_socket_options=(), **kwargs)
+        # openai_connection: つなぐ先 (OpenAI か Azure) と、Anthropic と同じ理由の http_client。今は再試行しないので
+        # 待つことは無いが、回数を戻したときに抜けないように渡す。
+        return ChatOpenAI(**openai_connection(model), **kwargs)
 
 
 def _is_rag_enabled() -> bool:

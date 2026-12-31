@@ -37,6 +37,8 @@ WHY 偽の HTTP サーバか（ほかの手では SDK の中身を通らない�
     - Anthropic: POST /v1/messages
     - OpenAI:    POST /v1/chat/completions, POST /v1/responses、POST /v1/embeddings（埋め込み）、
       POST /v1/audio/transcriptions（書き起こし）。後の 2 つは、場面の "embedding" と "transcription" で答える
+    - Azure:     POST /openai/v1/chat/completions, POST /openai/v1/responses。中身は OpenAI と同じなので、provider は
+      "openai"。Azure で来たことは RecordedRequest.azure に残す
     - Gemini:    POST /v1*/models/{model}:generateContent
     それ以外の道は 404 を返し、provider="unknown" として記録する（SDK が道を変えたことに気づけるように）。
 
@@ -71,8 +73,11 @@ RECORDED_HEADER_VALUES = frozenset({
 
 # 契約テストが入れるダミーの鍵。鍵の形（sk-、AIza で始まるもの）にしない。
 DUMMY_API_KEY = "dummy-not-a-real-key"
+# WHY 別の値: OpenAI の鍵を Azure へ送る（またはその逆の）誤りを見分けるため。
+DUMMY_AZURE_KEY = "dummy-not-a-real-key-for-azure"
 
 _GEMINI_PATH = re.compile(r"^/v1[^/]*/models/(?P<model>[^/:]+):(?P<method>[A-Za-z]+)$")
+_AZURE_PREFIX = "/openai"
 
 
 @dataclass
@@ -88,6 +93,8 @@ class RecordedRequest:
                       どちらでもなければ {"_raw": 文字列}
         header_names: 送られたヘッダの名前（小文字、並べ替え済み）。値は残さない
         headers:      RECORDED_HEADER_VALUES にあるヘッダだけの、名前と値
+        azure:        Azure の道で来たか
+        azure_key:    Azure のダミーの鍵で来たか（鍵の値は残さない）
     """
 
     provider: str
@@ -97,6 +104,8 @@ class RecordedRequest:
     body: dict[str, Any]
     header_names: list[str] = field(default_factory=list)
     headers: dict[str, str] = field(default_factory=dict)
+    azure: bool = False
+    azure_key: bool = False
 
 
 @dataclass
@@ -769,7 +778,9 @@ def _classify(route: str, body: dict[str, Any]) -> tuple[str, str | None]:
     """パスからプロバイダを、パスか本文からモデル名を読む。"""
     if route == "/v1/messages":
         return "anthropic", body.get("model")
-    if route in ("/v1/chat/completions", "/v1/responses", "/v1/embeddings", "/v1/audio/transcriptions"):
+    # WHY Azure に埋め込みと書き起こしを入れない: L2 は、この 2 つをいつも OpenAI へ直接送る。
+    if route in ("/v1/chat/completions", "/v1/responses", "/v1/embeddings", "/v1/audio/transcriptions",
+                 f"{_AZURE_PREFIX}/v1/chat/completions", f"{_AZURE_PREFIX}/v1/responses"):
         return "openai", body.get("model")
     match = _GEMINI_PATH.match(route)
     if match and match["method"] == "generateContent":
@@ -900,6 +911,8 @@ class FakeLLMServer:
             body=body,
             header_names=names,
             headers={k.lower(): v for k, v in handler.headers.items() if k.lower() in RECORDED_HEADER_VALUES},
+            azure=route.startswith(f"{_AZURE_PREFIX}/"),
+            azure_key=handler.headers.get("authorization") == f"Bearer {DUMMY_AZURE_KEY}",
         )
         with self._lock:
             self.requests.append(recorded)

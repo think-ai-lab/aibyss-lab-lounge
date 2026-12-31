@@ -102,7 +102,7 @@ _SDKS = ("anthropic", "openai", "google-genai", "langchain-anthropic", "langchai
          "langchain-google-genai", "langgraph", "httpx", "httpx2")
 _PLACEHOLDER = re.compile(r"\{([^{}]*)\}")
 _ENV_IN_META = ("L2_LLM_ROUTER_MODEL", "L2_INTENT_GATE_MODEL", "L2_LLM_FILLER_MODEL", "L2_LLM_MAX_RETRIES",
-                "L2_ROUTER_LLM_TIMEOUT_SEC", "L2_LLM_MAX_OUTPUT_TOKENS")
+                "L2_ROUTER_LLM_TIMEOUT_SEC", "L2_LLM_MAX_OUTPUT_TOKENS", "L2_AZURE_MODELS")
 
 
 def measure_sets_dir() -> Path:

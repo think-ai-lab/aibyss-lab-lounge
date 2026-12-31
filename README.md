@@ -143,6 +143,8 @@ cp .env.example .env   # 既定値のまま動作する。秘匿値（API キー
 | `L2_USE_REAL_LLM` | `false` | `true` で real LLM を呼ぶ（ダミー応答を無効化） |
 | `L2_LLM_PROVIDER` / `L2_LLM_MODEL` | `openai` / `gpt-5.4-mini` | 既定プロバイダ・モデル（**フォールバック**。キャラ別の指定が `characters.py` にあればそちらが優先） |
 | `OPENAI_API_KEY` / `GOOGLE_API_KEY` / `ANTHROPIC_API_KEY` | *(real mode 時)* | 各 LLM プロバイダの API キー |
+| `L2_AZURE_MODELS` | *(空)* | Azure から呼ぶ GPT の名前（カンマ区切り。例: `gpt-6.2-sol`）。空なら、すべて OpenAI へ直接つなぐ（[使い方](#gpt-を-azure-から呼ぶ)） |
+| `AZURE_FOUNDRY_OPENAI_ENDPOINT` / `AZURE_FOUNDRY_API_KEY` | *(任意)* | Azure の宛先と鍵。`L2_AZURE_MODELS` に書いたモデルだけが使う。この 2 つを書いただけでは切り替わらない |
 | `L2_USE_REAL_TTS` | `false` | `true` で real TTS を呼ぶ |
 | `L2_TTS_PROVIDER` | `voicevox` | 既定 TTS プロバイダ（`edge_tts` / `voicevox` / `voicepeak` / `irodori_vd`）。キャラ単位は `characters.py` で定義 |
 | `L2_TTS_IRODORI_URL` | `http://127.0.0.1:18080` | irodori サイドカーの URL（[`sidecar/`](sidecar/README.md)） |
@@ -168,6 +170,29 @@ cp .env.example .env   # 既定値のまま動作する。秘匿値（API キー
 | `L2_VAD_BACKEND` / `L2_VAD_AGGRESSIVENESS` | `webrtc` / `3` | VAD バックエンドと感度 |
 | `L2_OBS_WS_URL` / `L2_OBS_WS_PASSWORD` | *(任意)* | OBS WebSocket 接続情報（立ち絵切替）。host が loopback でなければ OBS は別の PC とみなし、起動前の確認で HUD への `ws_clients.lan` を見る |
 | `LANGSMITH_TRACING` | `false` | `true` で LangChain/LangGraph 実行を LangSmith に送信 |
+
+#### GPT を Azure から呼ぶ
+
+GPT を、OpenAI へ直接つなぐ代わりに、自分の Azure（Microsoft Foundry）に置いたモデルから呼べる。キャラの設定は変えずに、モデルを 1 つずつ切り替えられる。変わるのは宛先と鍵だけで、送る中身、考える量、時間切れは直接のときと同じ。
+
+1. Azure で、使うモデルをデプロイする。デプロイの名前は、モデルの名前と同じにする（例: `gpt-6.2-sol`）
+2. `.env` に書く
+
+   ```dotenv
+   AZURE_FOUNDRY_OPENAI_ENDPOINT=https://<リソースの名前>.openai.azure.com/openai/v1
+   AZURE_FOUNDRY_API_KEY=<Azure の鍵>
+   L2_AZURE_MODELS=gpt-6.2-sol
+   ```
+
+3. [`preflight --static`](#4-preflight--配信前の点検) の `model/<キャラ>` の行に `azure:` が付くことを見てから、`--paid`（少額の課金）で答えが返ることを確かめる
+
+- 戻すときは、`L2_AZURE_MODELS` の行を消して起動し直す
+- Foundry のプロジェクトを替えたら、宛先と鍵の両方を新しいものにする。モデルのデプロイと内容の検査（ガードレール）の設定は、宛先のリソースごとに別なので、古い宛先のままだと、新しいほうで変えた設定が効かない
+- プロジェクトの宛先（`https://….services.ai.azure.com/api/projects/…`）は書かなくてよい。L2 が呼ぶのは、OpenAI と同じ形の口だけ
+- 一覧に書いていない GPT と、音声の書き起こし（`L2_STT_PROVIDER=openai`）、記憶の検索の埋め込みは、OpenAI へ直接つなぐ。`OPENAI_API_KEY` は残しておく
+- キャラのモデルを替えたら、一覧も書き替える。忘れると、そのモデルは OpenAI への直接の接続に戻る（声は出るが、請求先が変わる）
+- Azure が止まっても、OpenAI へ自動では切り替えない。ほかの LLM の失敗と同じに、定型句で会話を続ける
+- Azure は、送る文と答えに内容の検査（コンテンツ フィルター）をかける。直接のときには通る文が、HTTP 400（`content_filter`）で断られることがある。断られた要求にも、送った文を読む分の料金がかかる（[公式の FAQ](https://learn.microsoft.com/en-us/azure/foundry-classic/openai/faq)）
 
 ---
 
@@ -397,7 +422,7 @@ uv run --frozen --all-extras --no-sync python -m lab_lounge.run_loop --wake-back
 
 - **dev のときだけ受け付ける**: `REDIS_STREAM_KEY` が `aibyss:events-dev` で、かつ `L2_C2_URL` が dev の C2（ポート 8101）を指すときだけ。未設定、空、本番の値のどれかがあれば、何も差し替えずに終了コード 2 で止まる（`run_dev.ps1` は `run_loop` へ追加の引数を渡さないので、上のように直接起動する）。
 - **差し替えるのは、このプロセスの中の環境変数だけ**: `.env` などのファイルは読まず、書かない。プロセスを終えれば元に戻る。値は鍵の形ではない固定の文字列で、差し替えたときは WARNING をログに残す。
-- **提供元の鍵が丸ごと無効になる**: `openai` は本応答に加えて filler、導入セリフ、埋め込み（記憶の検索）も失敗する（STT が openai なら文字起こしも）。`google` は `GOOGLE_API_KEY` と `GEMINI_API_KEY` の両方を差し替える。
+- **提供元の鍵が丸ごと無効になる**: `openai` は本応答に加えて filler、導入セリフ、埋め込み（記憶の検索）も失敗する（STT が openai なら文字起こしも）。GPT を Azure から呼ぶ設定でも同じになるように、`AZURE_FOUNDRY_API_KEY` も一緒に差し替える。`google` は `GOOGLE_API_KEY` と `GEMINI_API_KEY` の両方を差し替える。
 - 見るもの: 定型句が鳴る、V2 の `/status` に赤い帯が出て回復で消える、ログに「エラー:」の読み上げと「Pipeline 失敗」がない。`preflight` には載せない（故障を入れた実行を、配信前の合格に使わないため）。
 
 ### 4. `preflight` — 配信前の点検
@@ -511,6 +536,9 @@ PASS 36 / FAIL 1 / WARN 2 / SKIP 1 / 本応答の tokens in=52310 out=840
 - `model/collab-override` が WARN: `L2_ASK_CHARACTER_MODEL_OVERRIDE` があると、キャラの設定によらず協働先は全員 `L2_LLM_PROVIDER` のこのモデルを使う。意図した設定でなければ消す
 - `model/retiring/<モデル名>` が WARN: 提供元が発表した終了日まで 90 日以内か、もう過ぎている。終わったモデルは呼べず、つなぎや挙手は無音で消える。行の「使う所」のモデルを替える（本応答とつなぎは `characters.py`。空のキャラは `L2_LLM_MODEL` と `L2_LLM_FILLER_MODEL`。導入セリフは `characters.py` のつなぎのモデルで作り、空なら `gpt-5.4-mini` で固定。router と意図判定は `L2_LLM_ROUTER_MODEL` と `L2_INTENT_GATE_MODEL`）。提供元が案内している後継は、`spend.py` の価格表の `note` にある
 - `model/unknown/<モデル名>` が WARN: 価格表（`spend.py` の `PRICES`）にない名前。打ち間違いなら直し、新しいモデルなら表に足す
+- `url/azure` が FAIL: `AZURE_FOUNDRY_OPENAI_ENDPOINT` がないか、Azure の宛先（`https://<リソースの名前>.openai.azure.com/` など）の形ではない。鍵を知らない相手へ送らないよう、ほかの宛先では呼ばない
+- `flag/L2_AZURE_MODELS` が WARN: 一覧に知らない名前（打ち間違いなど）があるか、一覧のモデルをどこも使っていない。声は出るが、GPT は OpenAI へ直接つないでいる
+- Azure から呼ぶキャラの `main/<キャラ>` が 404 で FAIL: 一覧のモデルと同じ名前のデプロイが、Azure にない
 - `uv run` の `--no-sync` を外すと、実行前の同期で壊れた環境が黙って直り、版の検査が意味を失う
 - `import/anthropic` が FAIL で版は一致している: Windows のパス長の上限。anthropic は名前の長いファイルを含むので、`LongPathsEnabled` が無効なら venv のパスは約 110 文字以内に収める（今の lock の anthropic 2.23.0 で確かめた上限は 117 文字。版が上がると短くなることがある）
 - 終了コード 3 で `C2`: C2 の `/health` が 200 を返していない。起動していないか、Redis を読めていないか（consumer が止まると listen したまま 503 を返す）、DB に書けていない（`reason=append_failing`）。C2 の README の `/health` の節で理由を読める
@@ -831,6 +859,7 @@ aibyss-lab-lounge/
     graph.py              # LangGraph（simple node ｜ ReAct agent）
     agent_middleware.py   # Agent の道具の動かし方の決まり（ほかのキャラに聞くのは、1 つの応答で 1 人ずつ）
     llm.py / stt.py / tts.py    # LLM / STT / TTS アダプタ（複数プロバイダ）
+    llm_routes.py         # GPT を、OpenAI へ直接つなぐか、Azure から呼ぶかを決める
     audio_io.py           # 録音・再生・VAD
     router.py             # キャラクター・ルーティング
     characters.py         # キャラクターレジストリ

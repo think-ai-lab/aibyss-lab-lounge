@@ -79,7 +79,8 @@ class TestEnvironment:
         assert bus._stream_key() != "aibyss:events"
 
     @pytest.mark.parametrize("prefix", [
-        "OPENAI", "ANTHROPIC", "GOOGLE", "GEMINI", "TAVILY", "VOYAGE", "LANGCHAIN", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+        "OPENAI", "ANTHROPIC", "AZURE", "GOOGLE", "GEMINI", "TAVILY", "VOYAGE", "LANGCHAIN",
+        "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
     ])
     def test_keys_and_endpoints_are_removed(self, prefix):
         assert not [name for name in os.environ if name.upper().startswith(prefix)]

@@ -6,8 +6,8 @@ Anthropic と OpenAI の SDK は、そのとおりに眠ってから試し直す
 2.x には上限が無く、OpenAI は 2.52 から 120 秒まで従う（それより長いと、試し直さずに諦める）。配信では、眠っている間
 ずっと黙ることになるので、L2 は 60 秒を超える指示に従わない（llm._drop_long_retry_after）。
 
-ここでは、2 社を呼ぶ経路のそれぞれで、本物の SDK が何秒眠ろうとするかを見る。眠る関数を記録だけのものに差し替えるので、
-テストは待たない。
+ここでは、2 社を呼ぶ経路のそれぞれで、本物の SDK が何秒眠ろうとするかを見る（GPT を Azure から呼ぶときも）。眠る関数を
+記録だけのものに差し替えるので、テストは待たない。
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ import logging
 import re
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -48,6 +48,7 @@ class _Caller:
         model:    要求に載るモデル名。応答の台本を当てる鍵になる
         scene:    2 回目に返す、普通の応答の場面（偽サーバの場面の名前と引数）
         answer:   call が返すはずの答え
+        azure:    GPT を Azure から呼ぶか
     """
 
     provider: str
@@ -55,6 +56,7 @@ class _Caller:
     model: str
     scene: tuple[str, dict[str, Any]] = field(default=("ok", {"text": "mimi"}))
     answer: Any = "mimi"
+    azure: bool = False
 
 
 def _text_callers(provider: str) -> dict[str, _Caller]:
@@ -69,7 +71,7 @@ def _text_callers(provider: str) -> dict[str, _Caller]:
 
 
 # 音の中身は偽サーバが見ないので、このファイル自身を送る。
-_CALLERS = {
+_DIRECT_CALLERS = {
     **_text_callers("anthropic"),
     "anthropic-agent": _Caller(
         "anthropic",
@@ -83,6 +85,11 @@ _CALLERS = {
     "openai-whisper": _Caller(
         "openai", lambda: _call_openai_whisper(__file__, lang="ja").text, "whisper-1", ("transcription", {"text": "mimi"}),
     ),
+}
+# GPT を呼ぶ経路は、Azure から呼ぶときも同じように確かめる（埋め込みと書き起こしは、いつも OpenAI へ直接つなぐ）。
+_CALLERS = _DIRECT_CALLERS | {
+    f"{name}-azure": replace(caller, azure=True)
+    for name, caller in _DIRECT_CALLERS.items() if caller.model == _MODELS["openai"]
 }
 
 # SDK が自分で決める間隔の上限（秒）。見出しが無いときは、0.5 秒から倍にしていき、ここで止まる。
@@ -107,9 +114,11 @@ def _busy_once(fake_llm, caller: _Caller, headers: dict[str, str]) -> None:
 
 @pytest.mark.parametrize("wait", ["90", "3600"])
 @pytest.mark.parametrize("name", list(_CALLERS))
-def test_long_wait_is_not_obeyed(fake_llm, slept, caplog, name, wait):
+def test_long_wait_is_not_obeyed(fake_llm, slept, monkeypatch, caplog, name, wait):
     """「90 秒」「1 時間」待ってと言われても従わず、短い間隔で試し直して答えを得る。求められた秒数はログに残る。"""
     caller = _CALLERS[name]
+    if caller.azure:
+        monkeypatch.setenv("L2_AZURE_MODELS", caller.model)
     _busy_once(fake_llm, caller, {"Retry-After": wait})
 
     with caplog.at_level(logging.WARNING, logger="lab_lounge.llm"):
@@ -118,13 +127,16 @@ def test_long_wait_is_not_obeyed(fake_llm, slept, caplog, name, wait):
     assert answer == caller.answer
     assert len(fake_llm.requests_for(caller.provider)) == 2
     assert len(slept) == 1 and 0 < slept[0] <= _SDK_OWN_DELAY_MAX_SEC, f"眠ろうとした秒数: {slept}"
-    assert f"{_NAMES[caller.provider]} が {wait} 秒待つよう求めました (HTTP 429)" in caplog.text
+    place = "Azure" if caller.azure else _NAMES[caller.provider]
+    assert f"{place} が {wait} 秒待つよう求めました (HTTP 429)" in caplog.text
 
 
 @pytest.mark.parametrize("name", list(_CALLERS))
-def test_short_wait_is_obeyed(fake_llm, slept, caplog, name):
+def test_short_wait_is_obeyed(fake_llm, slept, monkeypatch, caplog, name):
     """60 秒以内の指示には、そのまま従う（その方が、次の 1 回が通りやすい）。"""
     caller = _CALLERS[name]
+    if caller.azure:
+        monkeypatch.setenv("L2_AZURE_MODELS", caller.model)
     _busy_once(fake_llm, caller, {"Retry-After": "20"})
 
     with caplog.at_level(logging.WARNING, logger="lab_lounge.llm"):
@@ -200,11 +212,14 @@ def test_proxy_users_are_not_told_that_the_proxy_is_ignored(fake_llm, monkeypatc
 def test_every_client_in_src_gets_the_limited_http_client():
     """src の中で Anthropic と OpenAI のクライアントを作る所は、どれも http_client を渡している。
 
+    つなぐ先を選ぶ関数（openai_connection）の戻り値を渡してもよい。それが http_client を含むことは、上の 2 つのテストが、
+    OpenAI と Azure の両方で見ている。
+
     WHY 書き方を見張る: 新しい呼び出しを足すときに忘れると、普段は何も起きず、利用の上限に当たった日にだけ長く黙る。
     """
     src = Path(lab_lounge.__file__).parent
     made = [
-        (path.name, call.lineno, {keyword.arg for keyword in call.keywords})
+        (path.name, call.lineno, {keyword.arg or ast.unparse(keyword.value) for keyword in call.keywords})
         for path in sorted(src.rglob("*.py"))
         for call in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
         if isinstance(call, ast.Call)
@@ -214,4 +229,4 @@ def test_every_client_in_src_gets_the_limited_http_client():
     ]
 
     assert len(made) >= 6, f"見つけた所が少なすぎる。探し方を直してください: {made}"
-    assert [place for place in made if "http_client" not in place[2]] == []
+    assert [place for place in made if not place[2] & {"http_client", "openai_connection(model)"}] == []

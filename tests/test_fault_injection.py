@@ -34,6 +34,7 @@ _KEYS = {
     "GOOGLE_API_KEY": "REAL-GOOGLE-MARK",
     "GEMINI_API_KEY": "REAL-GEMINI-MARK",
     "TAVILY_API_KEY": "REAL-TAVILY-MARK",
+    "AZURE_FOUNDRY_API_KEY": "REAL-AZURE-MARK",
 }
 
 
@@ -97,7 +98,8 @@ class TestRefusal:
 
 class TestReplacement:
     @pytest.mark.parametrize("provider,names", [
-        ("openai", ["OPENAI_API_KEY"]),
+        # Azure の鍵も一緒に。GPT を Azure から呼ぶ設定でも、失敗を起こせるように
+        ("openai", ["OPENAI_API_KEY", "AZURE_FOUNDRY_API_KEY"]),
         ("anthropic", ["ANTHROPIC_API_KEY"]),
         # SDK がどちらを先に読むかに依らず無効にするため、両方を差し替える
         ("google", ["GOOGLE_API_KEY", "GEMINI_API_KEY"]),

@@ -37,6 +37,7 @@ _SCRUBBED_PREFIXES = (
     "L2_",
     "OPENAI",
     "ANTHROPIC",
+    "AZURE",
     "GOOGLE",
     "GEMINI",
     "TAVILY",

@@ -62,6 +62,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, NoReturn
 
+from . import llm_routes
+
 # ─── 定数 ─────────────────────────────────────────────────────────
 
 EXIT_OK = 0
@@ -81,6 +83,10 @@ DEFAULT_ASSUMED_MAX_OUTPUT = 8192
 # WHY 2: 日本語の UTF-8 は 1 文字 3 bytes で、だいたい 1〜1.5 文字が 1 token。英語は 4 文字が 1 token 前後。
 #     どちらでも bytes/2 は実際より多い側に出るので、上限の判定が甘くならない。
 _BYTES_PER_TOKEN_ESTIMATE = 2
+
+# Azure が、断っても料金を取る HTTP の番号。400 は内容の検査で止めたとき、408 は時間切れ。どちらも、送った文を読んだ分が
+# かかる（公式の FAQ、2026-12-30 に確認: https://learn.microsoft.com/en-us/azure/foundry-classic/openai/faq ）。
+_AZURE_CHARGED_ERRORS = (400, 408)
 
 # 2xx の応答がこの回数続いて、usage を 1 件も拾えていなければ、次を送る前に止める。
 _ZERO_USAGE_LIMIT = 3
@@ -205,6 +211,9 @@ _GEMINI_CACHE_WRITE_NOTE = (
 )
 
 # 公式の価格表で確かめた単価（標準の層、グローバルの経路）。確かめられない値は入れない。
+# Azure から呼ぶ GPT（llm_routes.py）も、この単価で数える。デプロイの種類が Global Standard なら、OpenAI へ直接つなぐ
+# ときと同じ額（2026-12-30 に、Azure の公開の価格の API で gpt-6.2-sol、gpt-6.1-terra、gpt-6-luna、gpt-5.4-mini、
+# gpt-5.4-nano を確かめた）。Data Zone は 1〜2 割高いが、要求からは種類が分からないので、少なめに出る。
 # 表にないモデルは流さない（UnpricedModel）。一時的な上書きは --price で渡し、支出の記録に残す。
 # WHY 支出の上限はこの表に依る: 表がずれると上限の判定もずれる。実際の請求は、各社の管理画面で確かめる。
 PRICES: dict[str, Price] = {
@@ -710,12 +719,16 @@ class MeterStats:
 
 @dataclass
 class _Call:
-    """送る前に決めた、1 呼び出しの情報。本文は持たない。"""
+    """送る前に決めた、1 呼び出しの情報。本文は持たない。
+
+    refused_usd は、宛先が断っても料金を取るとき（Azure）の、読む分の多めの見積もり。取らない宛先なら 0。
+    """
 
     provider: str
     model: str
     price: Price | None
     reserved: float
+    refused_usd: float = 0.0
     selftest_key: str | None = None
     settled: bool = False
     lock: threading.Lock = field(default_factory=threading.Lock)
@@ -772,13 +785,13 @@ def last_call() -> dict[str, Any] | None:
 
 
 def _classify(request: Any) -> tuple[str, str | None, bool] | None:
-    """要求が 3 社の生成の API かどうかを見る。
+    """要求が 3 社の生成の API かどうかを見る。GPT を Azure から呼ぶ要求も、OpenAI と同じ道の終わりで見分ける。
 
     Returns:
         (provider, 道から読んだモデル名, stream を頼んだか)。生成の API でなければ None
 
     Raises:
-        UnpricedModel: 3 社のホストへの、知らない道の POST（数えられないので送らない）
+        UnpricedModel: 3 社と Azure のホストへの、知らない道の POST（数えられないので送らない）
     """
     if str(request.method).upper() != "POST":
         return None
@@ -791,8 +804,9 @@ def _classify(request: Any) -> tuple[str, str | None, bool] | None:
     if path.endswith("/chat/completions") or path.endswith("/responses"):
         return "openai", None, False
     host = (request.url.host or "").lower()
-    if host in _PROVIDER_HOSTS:
-        raise UnpricedModel(f"{_PROVIDER_HOSTS[host]} の、数え方を知らない道へは送りません")
+    provider = "Azure" if llm_routes.is_azure_host(host) else _PROVIDER_HOSTS.get(host)
+    if provider:
+        raise UnpricedModel(f"{provider} の、数え方を知らない道へは送りません")
     return None
 
 
@@ -822,7 +836,8 @@ class UsageMeter:
         - 2xx が続いたのに usage を 1 件も拾えていなければ UsageCaptureLost
     受けた後:
         - usage を読めたら、その金額で記録する
-        - 2xx 以外で usage が無ければ 0 円（各社とも失敗した要求は課金しない）
+        - 2xx 以外で usage が無ければ 0 円（各社とも失敗した要求は課金しない）。ただし Azure の 400 と 408 は、読む分が
+          かかるので、入力だけの見積もりで記録する（tokens の数は返らない）
         - 2xx で usage を読めない、送信の例外、stream を最後まで読まずに閉じた、は見積もりの金額で記録する
           （WHY: 実際に課金されたかが分からないので、多い側で数えて上限を甘くしない）
 
@@ -1029,7 +1044,8 @@ class UsageMeter:
             self._pending += estimate
             self.stats.sent += 1
             self.stats.bump(provider, "sent")
-            call = _Call(provider, model, price, estimate)
+            refused = estimate_usd(price, size, 0) if llm_routes.is_azure_host(request.url.host or "") else 0.0
+            call = _Call(provider, model, price, estimate, refused_usd=refused)
             self._inflight[id(call)] = call
         return call
 
@@ -1051,7 +1067,8 @@ class UsageMeter:
             status, usd = "usage", cost_usd(call.price, usage)
         elif status in ("response", "stream_unfinished") and http_status is not None \
                 and not 200 <= http_status < 300:
-            status, usd = "http_error", 0.0
+            # WHY 形の誤りの 400 も同じに数える: 本文を読んで見分けるより、上限の側では多めに出るほうが安全。
+            status, usd = "http_error", call.refused_usd if http_status in _AZURE_CHARGED_ERRORS else 0.0
         else:
             status = "no_usage" if status == "response" else status
             usd = call.reserved
