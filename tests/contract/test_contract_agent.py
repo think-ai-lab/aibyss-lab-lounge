@@ -24,7 +24,7 @@ import pytest
 
 from fake_llm import anthropic_response_schema, google_response_schema, tool_schemas
 from lab_lounge import degradation, graph
-from lab_lounge.characters import get_character
+from lab_lounge.characters import get_character, load_system_prompt
 
 # L2_LLM_MODEL の既定のモデル。型を道具として渡し、Chat Completions で送る。
 # WHY オクタメイドに話させる: モデルを決めていないキャラを足すと通る道だが、いまのキャラは、だれも通らない。
@@ -56,6 +56,13 @@ def _native_type_name(provider: str, sent) -> str:
     return read(sent)["title"]
 
 
+def _answer(who: str, speed: int) -> dict:
+    """who の、応答の型どおりの答え。立ち絵の名前（pose）は、設定文に一覧があるキャラだけが書く（オクタメイドには無い）。"""
+    answer = {"response": "こんにちは", "speed": speed}
+    listed = '"pose"' in load_system_prompt(get_character(who.partition("@")[0]))
+    return {**answer, "pose": "neutral"} if listed else answer
+
+
 def _run(env, who: str):
     """キャラとして run_graph を 1 回呼ぶ（_generation_node と同じ引数の形）。"""
     provider, model = _model_of(who)
@@ -77,7 +84,7 @@ def test_agent_returns_structured_response_with_current_strategy(agent_env, capl
 
     result = _run(agent_env, slug)
 
-    assert json.loads(result.text) == {"response": "こんにちは", "speed": 100, "pose": "neutral"}
+    assert json.loads(result.text) == _answer(slug, speed=100)
     # フォールバックの call_llm を通らず、structured_response から読んだこと。
     assert any("source=structured_response" in r.getMessage() for r in caplog.records), "structured_response を読んでいない"
     (sent,) = agent_env.llm.requests_for(provider, model)
@@ -98,13 +105,15 @@ def test_out_of_range_speed_does_not_cost_another_request(agent_env, slug):
     """speed が範囲の外の答えでも、要求は 1 回で済み、本文がそのまま使われる。
 
     WHY: 型が断ると、戦略によって作り直しの往復か、フォールバックの呼び直しになり、そのぶん無音が延びる。
+    型に無い立ち絵の名前を書いてきたとき（オクタメイド）も同じで、その名前だけを捨てる。
     """
     provider, model = _model_of(slug)
-    answer = {"response": "こんにちは", "speed": 210, "pose": "neutral"}
+    answer = _answer(slug, speed=210)
+    written = {"pose": "作った名前", **answer}  # 型に pose があるキャラでは、answer の neutral が勝つ
     if _STRATEGY[slug][0] == "tool":
-        reply = ("tool_call", {"name": f"{slug.partition('@')[0].capitalize()}Response", "args": answer})
+        reply = ("tool_call", {"name": f"{slug.partition('@')[0].capitalize()}Response", "args": written})
     else:
-        reply = ("text", {"text": json.dumps(answer, ensure_ascii=False)})
+        reply = ("text", {"text": json.dumps(written, ensure_ascii=False)})
     agent_env.llm.script(model, [reply])
 
     result = _run(agent_env, slug)

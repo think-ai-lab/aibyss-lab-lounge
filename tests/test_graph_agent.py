@@ -339,8 +339,27 @@ class TestGetCharacterResponseSchema:
         from lab_lounge.graph import _get_character_response_schema
         schema = _get_character_response_schema("octamaid")
         assert schema.__name__ == "OctamaidResponse"
-        assert set(schema.model_fields.keys()) == {"response", "speed", "pose"}
         assert "emotion" not in schema.model_fields
+
+    @pytest.mark.parametrize("prompt, fields", [
+        ('出力は次の形。"pose" : "<neutral|happy>"', {"response", "speed", "pose"}),
+        ("立ち絵には触れない設定文", {"response", "speed"}),
+    ], ids=["listed", "not-listed"])
+    def test_pose_is_asked_only_when_the_persona_lists_them(self, monkeypatch, prompt, fields):
+        """設定文に立ち絵の一覧が無いキャラには、立ち絵の名前を書かせない (一覧に無い名前を作るため)。"""
+        from lab_lounge import characters
+        from lab_lounge.graph import _get_character_response_schema
+        monkeypatch.setattr(characters, "load_system_prompt", lambda config: prompt)
+        schema = _get_character_response_schema.__wrapped__("octamaid")  # 覚えてある型を使わない
+        assert set(schema.model_fields) == fields
+
+    def test_every_pose_in_a_persona_can_be_answered(self):
+        """実際の設定文でも、立ち絵の一覧があるキャラだけが、立ち絵の名前を答える。"""
+        from lab_lounge.characters import CHARACTER_REGISTRY, load_system_prompt
+        from lab_lounge.graph import _get_character_response_schema
+        for slug, config in CHARACTER_REGISTRY.items():
+            listed = '"pose"' in load_system_prompt(config)
+            assert ("pose" in _get_character_response_schema(slug).model_fields) == listed, slug
 
     def test_ruka_schema_has_no_emotion(self):
         """ruka も emotion 無し (voicepeak_emotion_keys 空)。"""

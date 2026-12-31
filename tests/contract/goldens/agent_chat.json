@@ -104,11 +104,6 @@
             "name": "OctamaidResponse",
             "parameters": {
               "properties": {
-                "pose": {
-                  "default": "<str>",
-                  "description": "<str>",
-                  "type": "string"
-                },
                 "response": {
                   "description": "<str>",
                   "type": "string"

@@ -36,7 +36,7 @@ from typing import Any
 import pytest
 
 from lab_lounge import graph
-from lab_lounge.characters import get_character
+from lab_lounge.characters import _PROMPTS_DIR, get_character
 from lab_lounge.llm import ModelSettings, call_llm, get_model_settings
 from lab_lounge.mcp_servers.ask_character import _run_collaboration_agent
 from lab_lounge.router import _call_router_llm
@@ -148,6 +148,9 @@ def test_call_llm_request_digest(fake_llm, update_goldens, provider):
 def test_agent_request_digest(agent_env, update_goldens, who):
     """Agent（create_agent）が送る要求の形。構造化の応答で 1 往復に終わる。"""
     slug, provider, model = _agent_of(who)
+    # 応答の型の立ち絵の欄は、設定文に一覧があるかで決まる。代わりのサンプルには一覧があり、本物のオクタメイドには無い
+    if slug == "octamaid" and not (_PROMPTS_DIR / get_character(slug).system_prompt_file).is_file():
+        pytest.skip("実キャラ prompt が無い環境 (キャラ資産を削除した fork 等)")
 
     graph.run_graph(
         "やあ", model=model, provider=provider, system_prompt="あなたはテストのキャラです。",

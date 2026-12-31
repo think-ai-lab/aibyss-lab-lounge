@@ -328,8 +328,8 @@ def _get_character_response_schema(character_slug: str):
     の混入を構造的に防ぐ。VOICEPEAK CLI の引数破壊バグ (実走 2026-05-08 で観測)
     の根本対策。
 
-    voicepeak_emotion_keys が空のキャラ (octamaid 等) は emotion フィールド無し
-    のスキーマを返す。
+    voicepeak_emotion_keys が空のキャラは emotion フィールド無しのスキーマを返す。そのうち、設定文に
+    立ち絵の一覧が無いキャラ (octamaid) は、pose フィールドも無い (立ち絵は neutral のまま)。
 
     speed と emotion の範囲は、JSON Schema の minimum / maximum としてモデルに伝えるだけで、受け取りでは断らない。
     WHY: 範囲の外の数が 1 つあるだけで断ると、本文が正しくても答えを丸ごと作り直し、1 往復ぶん待つ。
@@ -346,7 +346,7 @@ def _get_character_response_schema(character_slug: str):
         Pydantic BaseModel サブクラス (動的生成)
     """
     from pydantic import Field, create_model
-    from .characters import get_character
+    from .characters import get_character, load_system_prompt
     from .tts import EMOTION_RANGE, SPEED_RANGE
 
     # WHY ge / le でなく json_schema_extra: 送る JSON Schema は同じまま、pydantic の検証だけを外す。
@@ -370,13 +370,17 @@ def _get_character_response_schema(character_slug: str):
     emotion_keys = char.voicepeak_emotion_keys
 
     if not emotion_keys:
-        # emotion 不要キャラ (octamaid / ruka 等、voicevox 等の non-emotion TTS)
-        return create_model(
-            f"{character_slug.capitalize()}Response",
-            response=(str, Field(..., description="ユーザーへの応答テキスト")),
-            speed=(int, Field(default=100, json_schema_extra=speed_range, description="発話速度")),
-            pose=(str, Field(default="neutral", description="OBS 立ち絵 pose")),
-        )
+        # emotion 不要キャラ (irodori の声のキャラと、octamaid / ruka)
+        fields: dict[str, Any] = {
+            "response": (str, Field(..., description="ユーザーへの応答テキスト")),
+            "speed": (int, Field(default=100, json_schema_extra=speed_range, description="発話速度")),
+        }
+        # 立ち絵の名前は、設定文に一覧 ("pose" : "<neutral|…>") があるキャラにだけ書かせる。octamaid には無い。
+        # WHY: 一覧を知らせずに書かせると、モデルが名前を作る (gpt-6-luna は、15 回のうち 14 回)。立ち絵は
+        #      neutral に戻るだけだが、HUD の状態の画面には、作った名前がそのまま出る。
+        if '"pose"' in load_system_prompt(char):
+            fields["pose"] = (str, Field(default="neutral", description="OBS 立ち絵 pose"))
+        return create_model(f"{character_slug.capitalize()}Response", **fields)
 
     # キャラ別の emotion フィールドを動的構築
     emotion_fields = {

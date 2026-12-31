@@ -49,12 +49,6 @@
           "name": "OctamaidResponse",
           "schema": {
             "properties": {
-              "pose": {
-                "default": "<str>",
-                "description": "<str>",
-                "title": "Pose",
-                "type": "string"
-              },
               "response": {
                 "description": "<str>",
                 "title": "Response",
