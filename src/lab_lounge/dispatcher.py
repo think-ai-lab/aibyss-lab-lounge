@@ -686,7 +686,8 @@ class Dispatcher:
     # 挙手フロー:
     #   1. on_segment_added(): BG Listener が segment 追加時に呼ぶ (フェーズ 6 で接続)
     #      - handraising キャラがあれば check_approval を試す
-    #      - 該当なし or なければ check_intent (interjection_candidate モード)
+    #      - 名前を呼んだ文なら、挙手の判定をしない (呼ばれた本人が答える)
+    #      - どちらでもなければ check_intent (interjection_candidate モード)
     #      - 結果に応じて on_interjection_candidate / on_approval_*
     #   2. on_interjection_candidate(): _start_handraise() を呼んで挙手状態を作る
     #   3. on_approval_granted(): 承認音声 → 状態解除 + cooldown リセット
@@ -703,6 +704,8 @@ class Dispatcher:
         self,
         segment: Any,            # TranscriptSegment (循環 import 回避で Any)
         buffer_full_text: str,
+        *,
+        is_call: Callable[[], bool] | None = None,
     ) -> bool:
         """BG Listener から segment 追加時に呼ばれる callback (Phase 0.5-A)。
 
@@ -715,7 +718,9 @@ class Dispatcher:
           2. handraising キャラあり → ``check_approval`` を試す
              - granted/denied なら on_approval_granted/denied を呼ぶ
              - None (関係ない発話) → utterance_count_since 加算 (lapse 判定)
-          3. 上記で確定しなければ ``check_intent(text, character_slug=None)`` で
+          3. 名前を呼んだ文 (``is_call()`` が True) なら、呼ばれた本人が答えるので、
+             挙手の判定をせずに False を返す
+          4. 上記で確定しなければ ``check_intent(text, character_slug=None)`` で
              interjection_candidate 判定を試す
              - interjection_candidate なら on_interjection_candidate を呼ぶ
 
@@ -723,20 +728,26 @@ class Dispatcher:
             segment:           TranscriptSegment (現状未使用、フェーズ 7 で
                               segment.text などを使う可能性あり)
             buffer_full_text:  TranscriptBuffer.full_text() (LLM 判定対象テキスト)
+            is_call:           この発話が、キャラクターへの呼びかけかを返す関数 (LLM を
+                              使うので、要るときに 1 回だけ呼ぶ)。応答中と、名前の無い
+                              発話では None で、呼びかけかどうかを見ない
 
         Returns:
             bool: True=本 segment を「挙手系処理として確定的に消費」した。
-                  Listener 側で ``_evaluate_wake`` を skip して wake_event 経路への
+                  Listener 側は、同じ発話を呼びかけとしては扱わず、wake_event 経路への
                   二重発火を防止する (= 案 W'-2)。
 
                   True を返す経路:
                     - granted: check_approval が承認 (= 「(キャラ名)、どうぞ」)
                     - denied:  check_approval が却下 (= 「いや、いいわ」)
                     - 自動 lapse 発火: 今回の発話で utterance_count が閾値到達
+                      (呼びかけを除く)
                     - interjection_candidate 新規挙手確定
 
                   False を返す経路:
                     - 機能 off (= L2_USE_HANDRAISE=false)
+                    - 名前を呼んだ文。同じ発話で手が下がった (lapse) ときも False。
+                      True にすると、呼びかけが消えて、だれも答えない
                     - handraising キャラあり / approval=None / lapse 発火なし
                       (= +1 加算のみ。自然な雑談中に名前呼びで別ターンを発火させたい)
                     - interjection_candidate 既存の slug への重複 (= 冪等 no-op、
@@ -747,7 +758,7 @@ class Dispatcher:
               snappy-bentley 実走で観察された 3 重発火パターンでは、ルカが
               「さくらさん、どうぞ」と発話した瞬間、その同一 segment が:
                 (a) 本関数で check_approval=granted → on_approval_granted 呼出
-                (b) 同時に Listener._evaluate_wake → router.route(name_hint=sakura)
+                (b) 同時に Listener の呼びかけの判定 → router.route(name_hint=sakura)
                     → wake_event_queue 投入 → run_loop の (3) 通常応答ターン発火
               という二重消費を起こしていた。Dispatcher が「発話を一意に解釈して
               状態遷移を行った」segment と、「Dispatcher が触らなかった」segment を
@@ -792,6 +803,13 @@ class Dispatcher:
                 # ただし「+1 加算のみで lapse なし」は processed=False のまま (= 自然な
                 # 雑談中に名前呼びで別ターンを発火させたい設計)。
                 processed = True
+
+        # 名前を呼んだ文は、呼ばれた本人が答える。挙手の判定へ進むのは、呼びかけではないと分かったときだけ。
+        # WHY 挙手より先: 挙手の判定は話題を見るので、「アルカ、AI と話すのが怖いという人に…」をさくらさんの挙手に変え、
+        #     アルカが黙ったままになった (判定に渡す名前も、手を挙げるキャラクターの分だけ)。
+        # WHY 承認より後: 「ちさめさん、どうぞ」も名前を呼んだ文なので、先に聞くと、挙手の続きが新しい問いになる。
+        if is_call is not None and is_call():
+            return False
 
         # interjection_candidate 判定 (handraising キャラ無し or 該当発話なし)
         intent = _router.check_intent(buffer_full_text, character_slug=None)

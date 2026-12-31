@@ -410,6 +410,16 @@ def _route_by_llm(
 _ROUTING_EXCLUDED_SLUGS: frozenset[str] = frozenset({"ruka"})
 
 
+def _callable_characters() -> list[CharacterConfig]:
+    """呼びかけの相手になるキャラクターを返す。配信者本人 (ruka) は除く (誤トリガー防止)。"""
+    return [c for c in get_all_characters() if c.slug not in _ROUTING_EXCLUDED_SLUGS]
+
+
+def names_someone(text: str) -> bool:
+    """text に、キャラクターの名前があるかを返す。LLM は使わない (呼びかけか、話に出ただけかは分からない)。"""
+    return bool(_find_all_matches(text, _callable_characters()))
+
+
 def route(
     text: str,
     *,
@@ -427,11 +437,7 @@ def route(
     Returns:
         RoutingDecision (speaker slug + reason)
     """
-    # 配信者本人 (ruka) はルーティング/ウェイク対象から除外する (誤トリガー防止)。
-    characters = [
-        c for c in get_all_characters()
-        if c.slug not in _ROUTING_EXCLUDED_SLUGS
-    ]
+    characters = _callable_characters()
 
     # ログ強化 L-3: ルーティング系ログに発話 text preview を含めて「どの発話に対する
     # 判定か」を識別容易にする (= 連続するルーティング呼出を log で trace しやすく)

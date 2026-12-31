@@ -1322,6 +1322,181 @@ class TestDispatcherOnSegmentReturnValue:
         assert result is False
 
 
+# ─── TestCallsComeBeforeHandraise ─────────────────────────────────
+
+
+# 判定の指示文の 1 行めと、その種類
+_JUDGES = {
+    "あなたは挙手承認判定器です。": "approval",
+    "あなたは発話ルーティングの判定器です。": "route",
+    "あなたは発話意図判定器です。": "intent",
+    "あなたは自発介入候補判定器です。": "interjection",
+}
+
+
+class TestCallsComeBeforeHandraise:
+    """名前を呼んだ文は、呼ばれた本人が答える。ほかのキャラクターの挙手に変えない。
+
+    listener と Dispatcher は本物をつなぎ、LLM の答えだけを決めておく。挙手の判定は、聞かれればいつも
+    さくらさんを選ぶ (いちばん意地の悪い場合)。
+    """
+
+    CALL = "アルカ、AI と話すのが怖いという人に、何て声をかける？"
+
+    @pytest.fixture
+    def lounge(self, monkeypatch):
+        """hear(文) で 1 つ聞かせる。asked に LLM へ聞いた判定の種類、woken に起こした人が並ぶ。"""
+        from lab_lounge.transcript_buffer import TranscriptSegment
+        from lab_lounge.wake_word import BackgroundContinuousListener
+
+        for name in ("L2_USE_INTENT_GATE", "L2_USE_LLM_ROUTER", "L2_USE_HANDRAISE"):
+            monkeypatch.setenv(name, "true")
+        monkeypatch.setattr("lab_lounge.dispatcher._load_bubble_messages", lambda: {})
+        _patch_filler(monkeypatch, slug="sakura")
+
+        class Lounge:
+            answers = {"approval": "none", "route": "none", "intent": "callout", "interjection": "sakura"}
+
+            def __init__(self):
+                self.answers, self.asked, self.woken = dict(self.answers), [], []
+                self.while_judging = {}  # {判定の種類: その判定を待つ間に起きること}
+                self.listener, self.dispatcher = BackgroundContinuousListener(), Dispatcher()
+                self.listener._on_segment_added = self.dispatcher.on_segment_added
+                self.listener._on_wake_detected = lambda call: self.woken.append(call.character_slug)
+
+            def ask(self, model, system_prompt, text):
+                kind = _JUDGES[system_prompt.split("\n")[0]]
+                self.asked.append(kind)
+                self.while_judging.get(kind, lambda: None)()
+                return self.answers[kind]
+
+            def hear(self, text):
+                segment = TranscriptSegment(text=text, timestamp=time.monotonic(), duration_ms=500)
+                self.asked.clear()
+                self.listener._buffer.add(segment)
+                self.listener._handle_segment(segment)
+
+            @property
+            def hands(self):
+                return list(self.dispatcher._handraise_states)
+
+        lounge = Lounge()
+        _patch_lapse_timer(monkeypatch, lounge.dispatcher)
+        monkeypatch.setattr("lab_lounge.router._call_router_llm", lounge.ask)
+        return lounge
+
+    @pytest.mark.parametrize("text, called", [(CALL, "aruka"), ("オクタメイド、さっきの倫理の話をまとめて", "octamaid")])
+    def test_the_called_one_answers(self, lounge, text, called):
+        """手を挙げないキャラクターを呼んでも、ほかの人の挙手にならない。挙手の判定は待たない。"""
+        lounge.hear(text)
+        assert (lounge.woken, lounge.hands, lounge.asked) == ([called], [], ["intent"])
+        assert len(lounge.listener.buffer) == 0
+
+    def test_a_mere_mention_may_still_raise_a_hand(self, lounge):
+        """名前が話に出ただけなら、いままでどおり、ほかのキャラも手を挙げられる。"""
+        lounge.answers["intent"] = "mention"
+        lounge.hear("アルカって、AI 倫理にも詳しいんだよね")
+        assert (lounge.woken, lounge.hands, lounge.asked) == ([], ["sakura"], ["intent", "interjection"])
+
+    def test_a_mention_that_interests_nobody_stays_in_the_buffer(self, lounge):
+        """だれも手を挙げなければ、次の発話の文脈として残す。"""
+        lounge.answers.update(intent="mention", interjection="none")
+        lounge.hear("アルカは昨日、配信を見ていたらしい")
+        assert (lounge.woken, lounge.hands, lounge.asked) == ([], [], ["intent", "interjection"])
+        assert len(lounge.listener.buffer) == 1
+
+    @pytest.mark.parametrize("before", [None, "アルカは昨日、配信を見ていたらしい"])
+    def test_talk_without_a_name_may_raise_a_hand_first(self, lounge, before):
+        """名前の無い文では、挙手を先に見る。前の発話で話に出た名前がバッファに残っていても、変わらない。"""
+        if before:
+            lounge.answers.update(intent="mention", interjection="none")
+            lounge.hear(before)
+        lounge.answers.update(intent="callout", interjection="sakura")
+        lounge.hear("最近の AI 倫理が気になっているんだ")
+        assert (lounge.woken, lounge.hands, lounge.asked) == ([], ["sakura"], ["interjection"])
+
+    def test_the_request_may_follow_the_name(self, lounge):
+        """名前だけを先に言い、用件を次の発話で言っても届く。"""
+        lounge.answers.update(intent="mention", interjection="none")
+        lounge.hear("えっと、アルカ")
+        lounge.answers["intent"] = "callout"
+        lounge.hear("次の話題を、ひとつ選んでくれる？")
+        assert (lounge.woken, lounge.hands, lounge.asked) == (["aruka"], [], ["interjection", "intent"])
+
+    def test_one_of_two_names_is_called(self, lounge):
+        """2 人の名前があれば、相手を選んでから、呼びかけかを見る。"""
+        lounge.answers["route"] = "aruka"
+        lounge.hear("アルカ、さくらさんの花の話をどう思う？")
+        assert (lounge.woken, lounge.hands, lounge.asked) == (["aruka"], [], ["route", "intent"])
+
+    def test_go_ahead_is_a_reply_to_the_raised_hand(self, lounge):
+        """「さくらさん、どうぞ」は、名前を呼んだ文でもある。新しい問いにせず、挙がっている手への返事にする。"""
+        lounge.hear("最近の AI 倫理が気になっているんだ")
+        lounge.answers["approval"] = "granted:sakura"
+        lounge.hear("さくらさん、どうぞ")
+        assert (lounge.woken, lounge.hands, lounge.asked) == ([], [], ["approval"])
+
+    def test_a_call_is_heard_while_a_hand_is_up(self, lounge):
+        """手が挙がっている間でも、ほかの人を呼べる。手は挙がったまま待つ。"""
+        lounge.hear("最近の AI 倫理が気になっているんだ")
+        lounge.hear(self.CALL)
+        assert (lounge.woken, lounge.hands, lounge.asked) == (["aruka"], ["sakura"], ["approval", "intent"])
+
+    def test_a_call_is_heard_even_when_the_hand_goes_down(self, lounge, monkeypatch):
+        """待ちきれずに手が下がるのと同じ発話で呼んでも、呼びかけは消えない。"""
+        monkeypatch.setattr(lounge.dispatcher, "_lapse_utterance_count", 1)
+        lounge.hear("最近の AI 倫理が気になっているんだ")
+        lounge.hear(self.CALL)
+        assert (lounge.woken, lounge.hands, lounge.asked) == (["aruka"], [], ["approval", "intent"])
+
+    def test_nobody_is_called_during_an_answer(self, lounge):
+        """応答中は、呼んでも起こさない。呼びかけかどうかも聞かず、挙手だけを見る。"""
+        lounge.listener.set_routing_paused(True)
+        lounge.answers["interjection"] = "none"
+        lounge.hear(self.CALL)
+        assert (lounge.woken, lounge.hands, lounge.asked) == ([], [], ["interjection"])
+        assert len(lounge.listener.buffer) == 1
+        lounge.answers["interjection"] = "sakura"
+        lounge.hear(self.CALL)
+        assert (lounge.woken, lounge.hands, lounge.asked) == ([], ["sakura"], ["interjection"])
+
+    def test_a_call_survives_an_answer_that_starts_while_judging(self, lounge):
+        """呼びかけかを判定している間に、待っていた別の応答が始まっても、呼びかけは消えない。"""
+        lounge.while_judging["intent"] = lambda: lounge.listener.set_routing_paused(True)
+        lounge.hear(self.CALL)
+        assert (lounge.woken, lounge.hands, lounge.asked) == (["aruka"], [], ["intent"])
+
+    def test_a_call_at_the_very_end_of_an_answer_is_heard(self, lounge):
+        """応答の終わりぎわに呼んだ文は、挙手の判定を待つ間に応答が終われば、呼びかけとして見る。"""
+        lounge.listener.set_routing_paused(True)
+        lounge.answers["interjection"] = "none"
+        lounge.while_judging["interjection"] = lambda: lounge.listener.set_routing_paused(False)
+        lounge.hear(self.CALL)
+        assert (lounge.woken, lounge.hands, lounge.asked) == (["aruka"], [], ["interjection", "intent"])
+
+    def test_the_call_is_judged_once_even_if_the_dispatcher_breaks(self, lounge):
+        """呼びかけだと分かったあとで Dispatcher が失敗しても、その答えのまま、1 回で起こす。"""
+        def broken(segment, full_text, is_call):
+            is_call()
+            raise RuntimeError("simulated dispatcher bug")
+
+        lounge.listener._on_segment_added = broken
+        lounge.hear(self.CALL)
+        assert (lounge.woken, lounge.asked) == (["aruka"], ["intent"])
+
+    def test_calls_do_not_need_the_llm_when_the_gate_is_off(self, lounge, monkeypatch):
+        """L2_USE_INTENT_GATE がオフなら、名前だけで呼びかけとする。このときも、挙手に変えない。"""
+        monkeypatch.setenv("L2_USE_INTENT_GATE", "false")
+        lounge.hear(self.CALL)
+        assert (lounge.woken, lounge.hands, lounge.asked) == (["aruka"], [], [])
+
+    def test_calls_work_without_handraise(self, lounge, monkeypatch):
+        """挙手の機能がオフでも、呼びかけは届く。"""
+        monkeypatch.setattr(lounge.dispatcher, "_use_handraise", False)
+        lounge.hear(self.CALL)
+        assert (lounge.woken, lounge.hands, lounge.asked) == (["aruka"], [], ["intent"])
+
+
 # ─── TestDispatcherHandraisePublish (Phase 0.5-A) ─────────────────
 
 
