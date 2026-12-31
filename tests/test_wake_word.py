@@ -441,6 +441,34 @@ class TestBackgroundContinuousListenerOnSegmentAdded:
                 listener.stop(timeout=2.0)
 
 
+class TestOrdinaryWordsDoNotWake:
+    """花の「桜」のような、名前と同じ文字が入ったふだんの言葉で、キャラクターを起こさない。"""
+
+    def test_talk_about_flowers_does_not_ask_the_llm(self, monkeypatch):
+        """呼びかけかどうかを LLM に聞かずに、発話を残して次を待つ。"""
+        from lab_lounge.transcript_buffer import TranscriptSegment
+        from lab_lounge.wake_word import BackgroundContinuousListener
+
+        monkeypatch.setenv("L2_USE_INTENT_GATE", "true")
+        listener = BackgroundContinuousListener()
+        woken = []
+        listener._on_wake_detected = woken.append
+        segment = TranscriptSegment(text="桜が咲きました", timestamp=100.0, duration_ms=500)
+        listener._buffer.add(segment)
+        with patch("lab_lounge.router.check_intent") as mock_check:
+            listener._evaluate_wake(segment)
+        mock_check.assert_not_called()
+        assert woken == []
+        assert len(listener.buffer) == 1
+
+    def test_spelling_hint_keeps_every_name(self):
+        """聞き取りに渡す綴りのヒントは、変えない（「桜」を消すと、花の話が「さくらが」と書かれやすくなる）。"""
+        from lab_lounge.wake_word import _build_character_prompt
+
+        assert "、さくらさん、八重笠さくら、さくら、桜さん、桜、オクタメイド、" in _build_character_prompt()
+        assert "ミミズ" not in _build_character_prompt()
+
+
 class TestBackgroundContinuousListenerSkipsWakeOnHandraiseProcessed:
     """Phase 0.5-A 案 W'-2: on_segment_added 戻り値 True で wake 判定を skip する。
 

@@ -107,6 +107,21 @@ def _all_names(c: CharacterConfig) -> list[str]:
     return names
 
 
+def _is_called(c: CharacterConfig, text: str) -> bool:
+    """text に、キャラクターを呼ぶ名前があるかを返す（花の「桜」や「ミミズ」は、名前と数えない）。
+
+    名前と、呼びかけと数えない言葉（not_calls）を一緒に、長いほうから先に当てる。「さくらさん」は「さくら」より先に
+    当たるので呼びかけになり、「ミミズ」は「ミミ」より先に当たるので数えない。
+    """
+    # 伸ばした「さくらさーん」も、「さくらさん」と読む
+    text = re.sub("さ[ーぁあ〜～]+ん", "さん", text)
+    words = sorted({*_all_names(c), *c.not_calls}, key=len, reverse=True)
+    # 数えない言葉は、カタカナが続かないときだけ当てる。「アルカ、ナイスです」は、読点なしで「アルカナイスです」と
+    # 書かれることがあり、「アルカナ」に当てると、呼んでも届かなくなる
+    pattern = "|".join(re.escape(word) + ("(?![ァ-ヺー])" if word in c.not_calls else "") for word in words)
+    return any(word not in c.not_calls for word in re.findall(pattern, text))
+
+
 def _find_all_matches(text: str, characters: list[CharacterConfig]) -> list[CharacterConfig]:
     """テキスト内で名前が出現するキャラクターを全て返す（重複なし、出現順）。"""
     seen: set[str] = set()
@@ -114,11 +129,9 @@ def _find_all_matches(text: str, characters: list[CharacterConfig]) -> list[Char
     for c in characters:
         if c.slug in seen:
             continue
-        for name in _all_names(c):
-            if name in text:
-                seen.add(c.slug)
-                result.append(c)
-                break
+        if _is_called(c, text):
+            seen.add(c.slug)
+            result.append(c)
     return result
 
 
@@ -479,7 +492,8 @@ def route(
 
     # 複数名でも LLM 無効/失敗時、または 0 マッチ時 → 従来ロジック
     if all_matches:
-        matched = _match_by_text(text, characters)
+        # 候補の中からだけ選ぶ（全員から探すと、「アルカリ」の中の「アルカ」にも当たる）
+        matched = _match_by_text(text, all_matches)
         if matched:
             logger.info(
                 "ルーティング: テキストマッチ → %s (text=%s)",

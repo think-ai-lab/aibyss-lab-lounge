@@ -677,7 +677,7 @@ uv run --frozen --all-extras python -m lab_lounge.stream_record --day 2027-01-05
 
 ## 主要サブシステム
 
-- **キャラクター・ルーティング** (`router.py`) — wake hint → 文字列一致 → LLM router（`L2_USE_LLM_ROUTER`）→ default の優先順で担当キャラを決定。
+- **キャラクター・ルーティング** (`router.py`) — wake hint → 文字列一致 → LLM router（`L2_USE_LLM_ROUTER`）→ default の優先順で担当キャラを決定。「桜が咲いた」や「ミミズ」のように、名前と同じ文字が入ったふだんの言葉は、文字列一致で数えない（言葉の一覧は `characters.py` の `not_calls`）。
 - **挙手制自発介入 / Dispatcher** (`dispatcher.py`) — `bg-continuous` 上で「呼ばれていないが自分の関心領域に触れた」発話に対しキャラが自発的に挙手し、ルカが承認/却下する。状態機械は IDLE / RESPONDING / HANDRAISING。承認/却下/lapse（既定 300 秒）で解消し、`bubble.update`（raisehand 系）と `dispatcher.*` イベントで HUD に可視化。`L2_USE_HANDRAISE` で on/off。
 - **CharacterStatusManager** (`character_status.py`) — 全キャラの内部状態を 7 値（READY / THINKING / TOOL_CALLING / RAISEHAND / RAISEHAND_PROGRESSING / RAISEHAND_READY / TALKING）で一元管理。変化時に `character.status.update` を発行し、V2 の `/status` dashboard が可視化する。
 - **Agent モード / MCP ツール** (`graph.py`, `mcp_servers/`) — `L2_ENABLE_TOOLS=true` で LangGraph の ReAct エージェントが `ask_character`（他キャラへ質問。1 ターンに 2 回まで。3 回目からは相手を呼ばずに返す。LLM が 2 人へ同時に聞こうとしても、声が重ならないように 1 人ずつ動かす）/ `web_search`（Tavily。ニュースのように新しさが大事なときは、LLM が `time_range` で直近の 1 日・1 週間・1 か月・1 年に絞れる）/ `retrieve_memory`（C2 会話メモリ）を呼ぶ。検索は補助なので、`web_search` は 8 秒（`L2_WEB_SEARCH_TIMEOUT_SEC`）で打ち切り、時間切れや API のエラーでは、エラーの本文を渡さずに「検索できませんでした」と返して会話を続ける。

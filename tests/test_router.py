@@ -123,6 +123,65 @@ class TestRukaExcludedFromRouting:
         assert result.reason == "text_match"
 
 
+class TestOrdinaryWordsAreNotCalls:
+    """名前と同じ文字が入った、ふだんの言葉（桜、ミミズ、アルカリ）を、呼びかけの候補にしない。
+
+    WHY: 候補になると、「呼びかけか、言及か」を LLM が判定するまで気が抜けない。桜の場面が続くと、発話のたびに
+    判定が走り、まちがえた回に、呼んでいないさくらさんが返事をする。
+    """
+
+    @pytest.mark.parametrize("text", [
+        "桜が咲きました", "この桜、きれいですね", "桜花を覚えました", "さくら、すごいですね",
+        "釣りの餌はミミズです", "フクロウじゃなくてミミズクですね", "宝箱だと思ったらミミックでした",
+        "光るのはハワイミミイカです", "ミミックオクトパスは、まねが得意です",
+        "アルカリ性の熱水が出ています", "リアルカメラの映像です", "さくらインターネットのサーバーです",
+    ])
+    def test_ordinary_word_is_not_a_call(self, text):
+        assert route(text).reason == "default"
+
+    @pytest.mark.parametrize("text, speaker", [
+        ("さくらさん、桜が咲きましたよ", "sakura"),
+        ("桜さん、聞こえますか?", "sakura"),
+        ("おーい、さくらさーん", "sakura"),
+        ("お嬢様、枯れていた桜が一斉に花を開きましたよ", "mimi"),
+        ("ミミズがいます\nミミ様、見てください", "mimi"),
+        ("アルカ、アルカリ性って何ですか?", "aruka"),
+        ("アルカメンバーを紹介して", "aruka"),
+        ("アルカナイスです", "aruka"),
+        ("アルカリスナーの質問に答えて", "aruka"),
+        ("ミミズームして", "mimi"),
+    ])
+    def test_name_is_still_found_without_waiting_for_the_llm(self, text, speaker, monkeypatch):
+        """呼べば届く。ふだんの言葉が混ざっても、候補は 1 人のまま（2 人になると、相手を LLM が選ぶまで待つ）。"""
+        if speaker not in {c.slug for c in get_all_characters()}:
+            pytest.skip(f"{speaker} は登録にない (アルカを登録しない branch など)")
+        monkeypatch.setenv("L2_USE_LLM_ROUTER", "true")
+        with patch("lab_lounge.router._call_router_llm") as mock_llm:
+            result = route(text)
+        assert (result.speaker, result.reason) == (speaker, "text_match")
+        mock_llm.assert_not_called()
+
+    def test_fallback_does_not_pick_an_ordinary_word(self, monkeypatch):
+        """相手を選ぶ LLM が失敗したときも、「アルカリ」の中のアルカは選ばない。"""
+        monkeypatch.setenv("L2_USE_LLM_ROUTER", "true")
+        with patch("lab_lounge.router._call_router_llm", return_value=None):
+            result = route("お嬢様とちさめに、アルカリの話をします")
+        assert (result.speaker, result.reason) == ("mimi", "text_match")
+
+    def test_every_character_can_still_be_called(self):
+        """数えない言葉を足しても、呼ぶときの名前（wake_word と display_name）は、必ず候補になる。"""
+        for c in get_all_characters():
+            for name in filter(None, (c.wake_word, c.display_name)):
+                assert _find_all_matches(name, [c]) == [c], name
+
+    def test_llm_still_sees_every_name(self):
+        """判定の LLM に見せる名前は、減らさない（指示の文が変わると、判定の答えまで変わりうる）。"""
+        sakura = [c for c in get_all_characters() if c.slug == "sakura"]
+        with patch("lab_lounge.router._call_router_llm", return_value="none") as mock_llm:
+            _route_by_llm("テスト", sakura)
+        assert "- sakura: さくらさん, 八重笠さくら, さくら, 桜さん, 桜\n" in mock_llm.call_args.args[1]
+
+
 class TestFindAllMatches:
     """_find_all_matches のユニットテスト。"""
 

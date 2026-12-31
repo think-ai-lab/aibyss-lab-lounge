@@ -46,6 +46,13 @@ class CharacterConfig:
     filler_model: str = ""       # 空文字 = 環境変数 L2_LLM_FILLER_MODEL のデフォルトを使用
     porcupine_model: str | None = None
     aliases: list[str] = field(default_factory=list)
+    # 名前と同じ文字が入っていても、呼びかけと数えない言葉 (例: ミミ様の「ミミズ」、さくらさんの「桜」)。
+    # router が名前を探すときは、長い言葉から先に当てる。だから「さくらさん、どう？」は呼びかけで、
+    # 「さくらが咲いた」は数えない。別名と同じ言葉も書ける。カタカナの言葉は、最後まで書く (「ミミズク」は「ミミズ」と
+    # 別に書く)。
+    # WHY 別名から消すのでなく、分けて書く: 別名は、聞き取り (Whisper) に渡す綴りのヒントにも使う。「さくら」と「桜」を
+    #   ヒントから消して、作った声で比べると、花の「桜」が「さくら」と書かれる回が増えた。
+    not_calls: tuple[str, ...] = ()
     # 呼びかけ用の通り名 (例: 「ちさめ」「さくら」。敬称はつけない)。空文字なら display_name を使う。
     # 話し手ごとの決まった呼び方 (「さくらさん」など) は call_names が持つ。この値は、その表にない組で
     # 相手を呼ぶときの落ち先 (get_call_name を参照)。協働の指示などは、この値を直接使わない。
@@ -100,6 +107,9 @@ CHARACTER_REGISTRY: dict[str, CharacterConfig] = {
         filler_model="gpt-5.4-mini",
         porcupine_model="mimi-sama_ja_windows_v4_0_0.ppn",
         aliases=["ミミ", "お嬢様"],
+        not_calls=(
+            "ミミズ", "ミミズク", "ミミヅク", "ミミイカ", "ミミック", "ミミックオクトパス", "ミミッキュ", "ミミガー",
+        ),
         # irodori pose-only 化に伴い emotion 軸オフ（pose + speed で表現）。VOICEPEAK に
         # 戻す場合は ("happy","fun","angry","sad","sulky") を復元 + プロンプトの emotion 復元。
         voicepeak_emotion_keys=(),
@@ -158,6 +168,9 @@ CHARACTER_REGISTRY: dict[str, CharacterConfig] = {
         filler_model="claude-haiku-4-5",
         porcupine_model="sakura-san_ja_windows_v3_0_0.ppn",
         aliases=["さくら", "桜さん", "桜"],
+        # 花の話で、呼びかけの候補にしないため。呼ぶときは「さくらさん」。呼び捨ての「さくら、どう？」は届かない
+        # （花の「桜、すごいですね」も「さくら、すごいですね」と書かれることがあり、書かれた文字では見分けられない）
+        not_calls=("さくら", "桜"),
         # irodori pose-only 化に伴い emotion 軸オフ。VOICEPEAK に戻す場合は
         # ("happy","sad","angry","whisper","cool") を復元 + プロンプトの emotion 復元。
         voicepeak_emotion_keys=(),
@@ -227,6 +240,12 @@ CHARACTER_REGISTRY: dict[str, CharacterConfig] = {
         filler_model="claude-sonnet-5-6",
         porcupine_model=None,
         aliases=["アルカ", "Aルカ", "アルカさん"],
+        # WHY 言葉を並べる: 「カタカナが続いたら名前ではない」と決めれば一覧は要らないが、「アルカ、メンバーを紹介して」が
+        #   読点なしで「アルカメンバーを」と書かれることがあり、呼んでも届かなくなる
+        not_calls=(
+            "アルカリ", "アルカリイオン", "アルカディア", "アルカイック", "アルカナ", "アルカロイド",
+            "リアルカメラ", "デュアルカメラ",
+        ),
         # アルカは emotion パラメータを持たない（LLM 出力は {speed, pose, response}）。
         # 感情は pose + speed + 文体で表現。空タプル = フィラーは emotion JSON を生成しない。
         voicepeak_emotion_keys=(),
