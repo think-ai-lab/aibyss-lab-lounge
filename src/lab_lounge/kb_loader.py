@@ -7,18 +7,27 @@ kb_loader.py — Knowledge Base ドキュメント読み込み・チャンク化
   - build_index.py から呼ばれる。pipeline.py からは直接呼ばない
 
 【チャンク化戦略】
-  1. Markdown のヘッダー行（# / ## / ###）を起点にセクション分割
-  2. さらに空行（\n\n）区切りのパラグラフ単位に細分化
-  3. MIN_CHARS 未満のチャンクは前のチャンクに結合
-  4. MAX_CHARS を超えるチャンクは強制分割
+  1. Markdown の見出し（# / ## / ###）ごとに分ける
+  2. 見出しの中を、空行区切りの段落に分ける
+  3. MIN_CHARS 未満の段落は、同じ見出しの中の隣とまとめる
+  4. MAX_CHARS を超える段落は、その長さで切る
+  5. どのチャンクにも、文書の題名からその場所までの見出しを付ける
+
+WHY 見出しを付けるか: 検索はチャンクを 1 つずつ取り出す。見出しが別のチャンクに入ると、残った表がだれの説明か
+分からない。以前は、短い段落（見出しも含む）を前のチャンクへ足していたので、ちさめの表の終わりに「さくら」の
+見出しが付いていた。
 """
 
 import os
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass
 
 MAX_CHARS = 800   # 1 チャンクの最大文字数（概算）
-MIN_CHARS = 50    # これ未満は単独チャンクとしない
+MIN_CHARS = 50    # これ未満の段落は、単独のチャンクにしない
+
+_HEADING = re.compile(r"(#{1,3}) +\S")
+_RULE = re.compile(r"[-*_]{3,}")  # 区切り線
 
 
 @dataclass
@@ -53,41 +62,43 @@ def _chunk_document(content: str, filename: str) -> list[DocChunk]:
     """
     Markdown テキストをチャンク化する。
 
-    ヘッダー行（# / ## / ###）を起点にセクション分割したあと、
-    空行区切りでパラグラフに細分化する。
+    見出しだけで本文の無い節は、チャンクにしない（下の見出しのチャンクに、上の見出しとして付く）。
     """
     base = os.path.splitext(filename)[0]
-
-    # ヘッダー行（行頭の # ）を起点にセクション分割
-    sections = re.split(r"(?=^#{1,3} )", content, flags=re.MULTILINE)
-
-    raw_paragraphs: list[str] = []
-    for section in sections:
-        # 空行で分割してパラグラフへ
+    texts: list[str] = []
+    for headings, section in _sections(content):
         paras = [p.strip() for p in re.split(r"\n{2,}", section)]
-        raw_paragraphs.extend(p for p in paras if p)
+        merged: list[str] = []
+        for para in paras:
+            if not para or _RULE.fullmatch(para):
+                continue
+            if merged and min(len(para), len(merged[-1])) < MIN_CHARS:
+                merged[-1] += "\n" + para
+            else:
+                merged.append(para)
+        for para in merged:
+            pieces = [para[i : i + MAX_CHARS].strip() for i in range(0, len(para), MAX_CHARS)]
+            texts += ["\n".join([*headings, piece]) for piece in pieces if piece]
+    return [DocChunk(doc_id=f"{base}_{idx}", text=text, source=filename) for idx, text in enumerate(texts)]
 
-    # MIN_CHARS 未満は前のパラグラフに結合
-    merged: list[str] = []
-    for para in raw_paragraphs:
-        if merged and len(para) < MIN_CHARS:
-            merged[-1] = merged[-1] + "\n" + para
-        else:
-            merged.append(para)
 
-    # MAX_CHARS を超えるものを強制分割
-    final: list[str] = []
-    for para in merged:
-        if len(para) <= MAX_CHARS:
-            final.append(para)
-        else:
-            for i in range(0, len(para), MAX_CHARS):
-                chunk = para[i : i + MAX_CHARS].strip()
-                if chunk:
-                    final.append(chunk)
+def _sections(content: str) -> Iterator[tuple[list[str], str]]:
+    """(題名からその場所までの見出しの行, 本文) を、文書の順に返す。
 
-    return [
-        DocChunk(doc_id=f"{base}_{idx}", text=text, source=filename)
-        for idx, text in enumerate(final)
-        if text
-    ]
+    ``` で囲んだ中の行は、# で始まっていても見出しと数えない（シェルのコメントなど）。
+    """
+    path: list[tuple[int, str]] = []  # (見出しの段, 見出しの行)
+    body: list[str] = []
+    in_code = False
+    for line in content.splitlines():
+        if line.lstrip().startswith("```"):
+            in_code = not in_code
+        heading = None if in_code else _HEADING.match(line)
+        if heading is None:
+            body.append(line)
+            continue
+        yield [text for _, text in path], "\n".join(body)
+        level = len(heading[1])
+        path = [(lv, text) for lv, text in path if lv < level] + [(level, line.strip())]
+        body = []
+    yield [text for _, text in path], "\n".join(body)
