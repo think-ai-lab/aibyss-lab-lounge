@@ -47,7 +47,7 @@ irodori は `torch` + CUDA + git 依存（`dacvae` / `silentcipher`）の重い�
 - weights を `HF_HOME` に取得する。スクリプトは `L2_IRODORI_HF_HOME`（既定 `T:\irodori-tts\hf-cache`）を `HF_HOME` へ入れるので、別の場所なら `L2_IRODORI_HF_HOME` で指す
   （どちらの版も同じ場所でよい。v5 の重みは約 4.7 GB で、版はコードの中で固定してある）
   `run_irodori_sidecar.ps1` は取得済みの weights だけを使う（`HF_HUB_OFFLINE=1`。上流の更新を無言で取り込むと調整済みの声が変わるため）。初回や更新するときは `-AllowDownload` を付ける
-- CUDA GPU が利用可能（作者の環境での使用量は、v5 がおよそ 8〜9 GB、vd がおよそ 10〜13 GB。長い声を作るほど増える）
+- CUDA GPU が利用可能（作者の環境での使用量は、声を作っている間で v5 がおよそ 7 GB、vd がおよそ 6 GB。作り終えるたびに返すので、声と声の間は 2〜5 GB で、長く使っても増えない。ほかに、GPU を使う準備の分が数百 MB）
 - 声の設定（L2 が読む。サイドカーは読まない）: v5 は `voices-v5.json`、vd は `voices.json`。書き方は L2 の [README](../README.md) の「キャラクター」
 
 ## 起動
@@ -74,10 +74,15 @@ irodori は `torch` + CUDA + git 依存（`dacvae` / `silentcipher`）の重い�
 ### `GET /health`
 
 ```json
-{ "status": "ok", "models": ["v5"], "version": { "code": "<本体の commit>", "weights": "<重みの revision>" } }
+{
+  "status": "ok",
+  "models": ["v5"],
+  "version": { "code": "<本体の commit>", "weights": "<重みの revision>" },
+  "gpu_memory": { "now_gb": 3.2, "max_gb": 6.9 }
+}
 ```
 
-答えが返れば、モデルの読み込みは終わっています。`models` は、いま動いている版です。
+答えが返れば、モデルの読み込みは終わっています。`models` は、いま動いている版です。`gpu_memory` は、いま持っている GPU メモリと、起動してからの最大です。配信のあとに見ると、ゲームと同じ GPU で足りていたかの目安になります。
 
 ### `POST /synthesize` → `audio/wav`（PCM16、`X-Sample-Rate: 48000`）
 

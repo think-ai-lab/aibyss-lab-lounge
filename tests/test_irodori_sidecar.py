@@ -5,6 +5,7 @@ test_irodori_sidecar.py — irodori サイドカー (sidecar/) のテスト
 固定すること:
   - 依頼の中から、動かしている版の頼み方だけを使う。無ければ、理由の分かる 400 を返す
   - 声づくりは、決まった 1 本のスレッドで行う。作っている間も /health は答える
+  - 声を作り終えるたびに、使い終わった GPU メモリを返す。返すのは、声を渡した後
   - v5 の重みは、決めた revision の物を読む。本体が確かめた版とちがうときは、起動時に知らせる
   - 声の最後に離れて付いた短い音だけを落とす
 """
@@ -16,9 +17,11 @@ import logging
 import socket
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 import wave
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -68,7 +71,24 @@ class _FakeEngine:
 
 
 @pytest.fixture
-def sidecar():
+def gpu(monkeypatch):
+    """torch の代わり。後片づけをしたスレッドを gpu.freed に残す。gpu.gate を下ろすと、後片づけが終わらなくなる。"""
+    freed, gate = [], threading.Event()
+    gate.set()
+
+    def empty_cache():
+        assert gate.wait(10)
+        freed.append(threading.get_ident())
+
+    cuda = SimpleNamespace(
+        empty_cache=empty_cache, memory_reserved=lambda: 3_865_470_566, max_memory_reserved=lambda: 7 * 2**30,
+    )
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(cuda=cuda))
+    return SimpleNamespace(freed=freed, gate=gate, cuda=cuda)
+
+
+@pytest.fixture
+def sidecar(gpu):
     """偽の部品を積んだ本物のサーバ。sidecar.post(path, body) と sidecar.get(path) で (状態, 本体, ヘッダ) を返す。"""
     engine = _FakeEngine()
     worker = ThreadPoolExecutor(max_workers=1)
@@ -89,8 +109,9 @@ def sidecar():
     def post(path, body):
         return call(path, body if isinstance(body, bytes) else json.dumps(body).encode("utf-8"))
 
-    yield SimpleNamespace(engine=engine, address=server.server_address, get=call, post=post)
+    yield SimpleNamespace(engine=engine, worker=worker, address=server.server_address, get=call, post=post)
     engine.gate.set()
+    gpu.gate.set()
     server.shutdown()
     server.server_close()
     worker.shutdown()
@@ -132,7 +153,16 @@ class TestHttp:
     def test_health_names_the_version(self, sidecar):
         status, body, _ = sidecar.get("/health")
         assert status == 200
-        assert json.loads(body) == {"status": "ok", "models": ["v5"], "version": {"code": "c", "weights": "w"}}
+        assert json.loads(body) == {
+            "status": "ok", "models": ["v5"], "version": {"code": "c", "weights": "w"},
+            "gpu_memory": {"now_gb": 3.6, "max_gb": 7.0},
+        }
+
+    def test_health_answers_even_if_the_gpu_memory_is_unknown(self, sidecar, gpu):
+        """L2 の見守りは、この返事で声の道の生死を決める。量が読めないだけで、声が出ないことにしない。"""
+        del gpu.cuda.memory_reserved
+        status, body, _ = sidecar.get("/health")
+        assert status == 200 and json.loads(body)["gpu_memory"] == {}
 
     def test_a_voice_is_pcm16_wav(self, sidecar):
         """L2 は標準ライブラリの wave で長さを読む。浮動小数の WAV だと読めない。"""
@@ -188,6 +218,60 @@ class TestHttp:
         sidecar.post("/synthesize_batch", {"mode": "v5", "requests": [{"text": "a"}, {"text": "b"}]})
         assert answers == [200] * 5
         assert len(sidecar.engine.threads) == 7 and len(set(sidecar.engine.threads)) == 1
+
+    def test_gpu_memory_is_given_back_after_every_voice(self, sidecar, gpu):
+        """返さないと、声を作るほど増える。失敗した声の分も返す。声を作るのと同じスレッドで行う (同時に触らない)。"""
+        sidecar.post("/synthesize", {"mode": "v5", "text": "はい"})
+        sidecar.post("/synthesize", {"mode": "v5", "text": "失敗"})
+        sidecar.post("/synthesize_batch", {"mode": "v5", "requests": [{"text": "a"}, {"text": "b"}]})
+        sidecar.worker.submit(lambda: None).result()  # 並んでいる後片づけが、全部終わるまで待つ
+        assert len(gpu.freed) == 3 and set(gpu.freed) == set(sidecar.engine.threads)
+
+    def test_a_failed_voice_is_let_go_before_the_cleanup(self, sidecar, gpu):
+        """GPU メモリが足りずに失敗したときこそ返したい。例外が作りかけの声をつかんだままだと、返せない。"""
+        class HalfMade:
+            """作りかけの声の代わり。"""
+
+        made, left = [], []
+
+        def synthesize(form):
+            half = HalfMade()
+            made.append(weakref.ref(half))
+            raise RuntimeError("out of memory")
+
+        sidecar.engine.synthesize = synthesize
+        gpu.cuda.empty_cache = lambda: left.append(made[0]())
+        assert sidecar.post("/synthesize", {"mode": "v5", "text": "はい"})[0] == 500
+        sidecar.worker.submit(lambda: None).result()
+        assert left == [None]
+
+    def test_the_cleanup_comes_before_the_voices_in_line(self, sidecar, gpu):
+        """先に並んでいる声があっても、1 つ作るごとに返す。後に回すと、声 2 つ分まで増える。"""
+        order, make = [], sidecar.engine.synthesize
+        sidecar.engine.synthesize = lambda form: order.append("声") or make(form)
+        gpu.cuda.empty_cache = lambda: order.append("片づけ")
+        sidecar.engine.gate.clear()
+        with ThreadPoolExecutor(3) as callers:
+            voices = [callers.submit(sidecar.post, "/synthesize", {"mode": "v5", "text": "はい"}) for _ in range(3)]
+            limit = time.monotonic() + 10
+            while sidecar.worker._work_queue.qsize() < 2 and time.monotonic() < limit:  # 残りの 2 つが並ぶまで
+                time.sleep(0.01)
+            sidecar.engine.gate.set()
+            assert [voice.result()[0] for voice in voices] == [200] * 3
+        sidecar.worker.submit(lambda: None).result()
+        assert order == ["声", "片づけ"] * 3
+
+    def test_the_voice_does_not_wait_for_the_cleanup(self, sidecar, gpu):
+        gpu.gate.clear()
+        assert sidecar.post("/synthesize", {"mode": "v5", "text": "はい"})[0] == 200
+        assert gpu.freed == []
+
+    def test_a_failed_cleanup_does_not_stop_the_next_voice(self, sidecar, gpu, caplog):
+        del gpu.cuda.empty_cache
+        with caplog.at_level(logging.WARNING, logger="irodori_server"):
+            answers = [sidecar.post("/synthesize", {"mode": "v5", "text": "はい"})[0] for _ in range(2)]
+            sidecar.worker.submit(lambda: None).result()
+        assert answers == [200, 200] and "GPU メモリを返せませんでした" in caplog.text
 
     def test_health_answers_while_a_voice_is_being_made(self, sidecar):
         """L2 の見守りは /health の返事で声の道の生死を決めるので、長い声の間に待たせない。"""

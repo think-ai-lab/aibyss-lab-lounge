@@ -22,7 +22,8 @@ irodori_server.py — Irodori-TTS サイドカー HTTP サーバ
   "vd" : ひとつ前の版 (Irodori-TTS-600M-v3-VoiceDesign)。項目は engine_vd.py
 
 【エンドポイント】
-  GET  /health     → {"status":"ok","models":["v5"],"version":{"code":"…","weights":"…"}}
+  GET  /health     → {"status":"ok","models":["v5"],"version":{"code":"…","weights":"…"},
+                      "gpu_memory":{"now_gb":3.6,"max_gb":6.7}}
                      (答えが返る = モデルのロード完了)
   POST /synthesize → audio/wav (PCM16) bytes。X-Sample-Rate ヘッダに 48000 を付与。
        {"mode": "v5", …v5 の項目…}
@@ -55,10 +56,12 @@ import socket
 import subprocess
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor
+import traceback
+from concurrent.futures import Future, ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import gpu_memory
 from audio_out import wav_bytes
 from engine_v5 import V5Engine
 from engine_vd import VdEngine
@@ -119,7 +122,10 @@ class _Handler(BaseHTTPRequestHandler):
     # ── GET /health ─────────────────────────────────────────
     def do_GET(self) -> None:  # noqa: N802
         if self.path.rstrip("/") in ("/health", ""):
-            self._send_json(200, {"status": "ok", "models": [self.server.engine.name], "version": self.server.version})
+            self._send_json(200, {
+                "status": "ok", "models": [self.server.engine.name], "version": self.server.version,
+                "gpu_memory": gpu_memory.usage(),
+            })
         else:
             self._send_json(404, {"error": f"unknown path: {self.path}"})
 
@@ -204,6 +210,27 @@ class _IrodoriServer(ThreadingHTTPServer):
         self.version = version
         self._worker = worker
 
+    def _on_worker(self, work):
+        """work を声づくりのスレッドで行って、結果を返す。答えを渡したら、続けて GPU メモリの後片づけをする。
+
+        WHY 答えが先: 後片づけの時間 (10〜20 ミリ秒) を、声を待っている側に待たせない。
+        WHY 続けて: 別の仕事として後から頼むと、先に並んでいた声が間に入り、前の声の分を持ったまま次を作る。
+        """
+        answer = Future()
+
+        def work_then_clean():
+            try:
+                answer.set_result(work())
+            except BaseException as exc:  # noqa: BLE001 — 待っている側で、同じ例外を上げる
+                # WHY: 例外は、止まった場所の変数 (GPU にある、作りかけの声) をつかんだまま渡っていく。
+                #      ここで手放さないと、GPU メモリが足りなくて失敗したときに限って、返せない。
+                traceback.clear_frames(exc.__traceback__)
+                answer.set_exception(exc)
+            gpu_memory.free_unused()
+
+        self._worker.submit(work_then_clean)
+        return answer.result()
+
     def make(self, form: dict) -> tuple[bytes, int, float]:
         """1 件を声にして (WAV, サンプルレート, かかった秒数) を返す。順番待ちの時間は秒数に入れない。"""
 
@@ -212,7 +239,7 @@ class _IrodoriServer(ThreadingHTTPServer):
             audio, sample_rate = self.engine.synthesize(form)
             return wav_bytes(audio, sample_rate), sample_rate, time.perf_counter() - started
 
-        return self._worker.submit(work).result()
+        return self._on_worker(work)
 
     def make_batch(self, forms: list[dict]) -> tuple[list[bytes], int, float]:
         """複数の依頼をまとめて声にして (WAV のリスト, サンプルレート, かかった秒数) を、依頼の順で返す。"""
@@ -222,7 +249,7 @@ class _IrodoriServer(ThreadingHTTPServer):
             audios, sample_rate = self.engine.synthesize_batch(forms)
             return [wav_bytes(a, sample_rate) for a in audios], sample_rate, time.perf_counter() - started
 
-        return self._worker.submit(work).result()
+        return self._on_worker(work)
 
 
 def port_problem(host: str, port: int) -> str:
