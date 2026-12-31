@@ -276,7 +276,8 @@ def now() -> float:
 def sounding(speaker: str) -> Iterator[None]:
     """speaker の声を 1 つ鳴らす間を囲む。再生の列と、列を通らずに直接鳴らす声（つなぎの言葉、挙手の一声）の、鳴らす側が使う。
 
-    例外で終わったら（音が出せなかった）、鳴らなかったことにする。
+    例外で抜けたら、鳴らなかったことにする。音が出せなかっただけのときは例外にならない（audio_io.play_audio_file は
+    False を返す）ので、すぐに鳴り終わった声として数える。
     """
     global _sounds
     sound = _Sound(speaker, _monotonic())

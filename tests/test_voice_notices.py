@@ -580,8 +580,8 @@ class TestQuiet:
         assert vn.last_voice(18.0) == ("mimi", 0.0)
         assert vn.last_voice(30.0) == (None, None)
 
-    def test_a_voice_that_could_not_be_played_is_not_counted(self, monkeypatch):
-        """鳴らせなかった声を「いま鳴っている」や「直前の声」と数えない。"""
+    def test_a_voice_cut_by_an_error_is_not_counted(self, monkeypatch):
+        """例外で抜けた声を「いま鳴っている」や「直前の声」と数えない。"""
         with vn.sounding("mimi"):
             pass
         with pytest.raises(OSError), vn.sounding("chisame"):
