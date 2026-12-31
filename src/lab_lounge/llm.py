@@ -778,7 +778,7 @@ def _call_google(
     """
     ChatGoogleGenerativeAI (langchain-google-genai) を使って LLM を呼び出す。
 
-    GOOGLE_API_KEY 環境変数が必要。
+    GOOGLE_API_KEY（GEMINI_API_KEY でもよい）環境変数が必要。
     """
     try:
         from langchain_core.messages import HumanMessage, SystemMessage

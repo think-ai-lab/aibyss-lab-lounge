@@ -44,6 +44,7 @@ irodori は `torch` + CUDA + git 依存（`dacvae` / `silentcipher`）の重い�
   ```
 
   上の commit で、4 人の声を聴いて決めた。本体が変わると、同じ設定でも声が変わることがある（v5 は、ちがう commit だと起動時に警告を出す）
+- L2 の `.env.example` に出てくる `<IRODORI_ROOT>` は、irodori の本体や声の設定（`reference_voices/`）を置く、自分で決めたフォルダ（変数ではない）。上の表の場所は作者の環境のものなので、自分のフォルダに置いたら、本体は上の表の変数で、声の設定は L2 の `.env` の `L2_IRODORI_VOICES_V5_JSON`（vd は `L2_IRODORI_VOICES_JSON`）で指す
 - weights を `HF_HOME` に取得する。スクリプトは `L2_IRODORI_HF_HOME`（既定 `T:\irodori-tts\hf-cache`）を `HF_HOME` へ入れるので、別の場所なら `L2_IRODORI_HF_HOME` で指す
   （どちらの版も同じ場所でよい。v5 の重みは約 4.7 GB で、版はコードの中で固定してある）
   `run_irodori_sidecar.ps1` は取得済みの weights だけを使う（`HF_HUB_OFFLINE=1`。上流の更新を無言で取り込むと調整済みの声が変わるため）。初回や更新するときは `-AllowDownload` を付ける

@@ -1886,7 +1886,7 @@ def _build_retriever_from_env(
         L2_C2_RETRIEVER_TOP_K      — C2Retriever 単独の取得件数 (default: 3)
         L2_C2_RETRIEVER_BUDGET_MS  — C2 HTTP タイムアウト ms (default: 800)
         L2_USE_C2_RECENT           — RecentC2Retriever を追加するか (default: true)
-        L2_C2_RECENT_TOP_K         — RecentC2Retriever の取得件数 (default: 5)
+        L2_C2_RECENT_TOP_K         — RecentC2Retriever の取得件数 (default: 10)
         L2_C2_RECENT_SCOPE         — 検索範囲 (default: global)
                                       global  = 全ストリーム横断 (セッションまたぎメモリ)
                                       session = 現ストリームのみ (セッション内メモリ)
@@ -1979,7 +1979,10 @@ def _build_retriever_from_env(
 
 
 def _retrieval_node(state: PipelineGraphState) -> dict:
-    """検索ノード: RAG 検索 (無効時はスキップ)。"""
+    """検索ノード: RAG 検索 (無効時はスキップ)。
+
+    いまのグラフには入っていない (記憶の検索は、話し手が道具 retrieve_memory を呼んだときだけ動く)。
+    """
     import time
     from .pipeline import _publish_bubble
     from .debug import write_retrieval
