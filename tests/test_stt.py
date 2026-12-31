@@ -90,7 +90,7 @@ class TestTranscribeAudioFile:
         assert result.duration_ms == 3500
 
     def test_result_confidence_is_none(self, tmp_path):
-        """Whisper API は confidence を返さないので None になる"""
+        """OpenAI の API は confidence を返さないので None になる"""
         dummy = tmp_path / "test.wav"
         dummy.write_bytes(b"")
         mock_fn = _mock_provider(FAKE_STT_RESULT)
@@ -115,8 +115,24 @@ class TestTranscribeAudioFile:
         mock_fn = _mock_provider(FAKE_STT_RESULT)
         with pytest.MonkeyPatch.context() as mp:
             mp.setitem(stt_mod._PROVIDERS, "openai", mock_fn)
-            transcribe_audio_file(str(dummy), lang="ja", model="whisper-1")
-        mock_fn.assert_called_once_with(str(dummy), lang="ja", prompt=None, model="whisper-1")
+            transcribe_audio_file(str(dummy), lang="ja", model="gpt-transcribe")
+        mock_fn.assert_called_once_with(str(dummy), lang="ja", prompt=None, model="gpt-transcribe")
+
+    @pytest.mark.parametrize("name, options", [(None, {}), ("small", {"model": "small"})])
+    def test_emitter_leaves_the_model_to_the_provider(self, monkeypatch, name, options):
+        """モデル名を決めていなければ、provider ごとの既定に任せる（OpenAI のモデル名を、手元の Whisper へ渡さない）。"""
+        from lab_lounge import emitter
+
+        monkeypatch.setenv("L2_USE_REAL_STT", "true")
+        monkeypatch.setenv("L2_STT_PROVIDER", "faster-whisper")
+        monkeypatch.delenv("L2_STT_MODEL", raising=False)
+        if name:
+            monkeypatch.setenv("L2_STT_MODEL", name)
+        transcribe = MagicMock(return_value=FAKE_STT_RESULT)
+        monkeypatch.setattr(stt_mod, "transcribe_audio_file", transcribe)
+
+        assert emitter._transcribe_audio("voice.wav")[0] == FAKE_STT_RESULT.text
+        transcribe.assert_called_once_with("voice.wav", provider="faster-whisper", lang="ja", **options)
 
     def test_openai_import_error_without_package(self, tmp_path):
         """openai パッケージが未インストールの場合 ImportError を送出する"""
@@ -131,7 +147,7 @@ class TestTranscribeAudioFile:
 
         with patch.object(builtins, "__import__", side_effect=mock_import):
             with pytest.raises(ImportError, match="openai"):
-                stt_mod._call_openai_whisper(str(dummy), lang="ja")
+                stt_mod._call_openai_transcription(str(dummy), lang="ja")
 
 
 class TestFileDurationMs:

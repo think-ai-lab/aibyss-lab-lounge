@@ -28,7 +28,7 @@ from lab_lounge.mcp_servers.ask_character import _run_collaboration_agent
 from lab_lounge.pipeline import _get_llm_mode
 from lab_lounge.retriever import _embed
 from lab_lounge.router import _call_router_llm
-from lab_lounge.stt import _call_openai_whisper
+from lab_lounge.stt import _call_openai_transcription
 
 _PROMPT = "あなたはテストのキャラです。"
 _MODELS = ("gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna", "gpt-5.4-mini")
@@ -145,10 +145,10 @@ def test_only_listed_models_change(fake_llm, monkeypatch):
 
 def test_hearing_and_memory_stay_on_openai(fake_llm, monkeypatch):
     """書き起こしと埋め込みは、一覧に書いても、OpenAI へ直接つなぐ。"""
-    monkeypatch.setenv("L2_AZURE_MODELS", "gpt-6.2-sol,whisper-1,text-embedding-3-small")
+    monkeypatch.setenv("L2_AZURE_MODELS", "gpt-6.2-sol,gpt-transcribe,text-embedding-3-small")
 
     fake_llm.scene("openai", "transcription", text="やあ")
-    assert _call_openai_whisper(__file__, lang="ja").text == "やあ"
+    assert _call_openai_transcription(__file__, lang="ja").text == "やあ"
     fake_llm.scene("openai", "embedding", vector=(0.5, 1.0))
     assert _embed("やあ") == [0.5, 1.0]
 

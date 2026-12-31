@@ -91,7 +91,7 @@ uv sync --extra dev    # 開発用ツール（pytest 等）を含める
 | `llm-google` | langchain-google-genai, google-genai | real LLM（Google Gemini） |
 | `llm-anthropic` | langchain-anthropic, anthropic | real LLM（Anthropic Claude） |
 | `tts` | edge-tts, mutagen | real TTS（Edge TTS） |
-| `stt` | openai | real STT（OpenAI Whisper API） |
+| `stt` | openai | real STT（OpenAI の書き起こし API） |
 | `stt-local` | faster-whisper | ローカル STT（faster-whisper, GPU 推奨） |
 | `stt-sherpa` | sherpa-onnx | ローカルの連続認識（`--wake-backend sherpa`） |
 | `mic` | sounddevice, soundfile, numpy | マイク録音・スピーカー再生 |

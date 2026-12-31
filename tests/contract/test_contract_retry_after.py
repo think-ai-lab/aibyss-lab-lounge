@@ -32,7 +32,7 @@ from lab_lounge.graph import _get_llm_for_agent
 from lab_lounge.llm import _drop_long_retry_after, call_llm
 from lab_lounge.retriever import _embed
 from lab_lounge.router import _call_router_llm
-from lab_lounge.stt import _call_openai_whisper
+from lab_lounge.stt import _call_openai_transcription
 
 _MODELS = {"anthropic": "claude-haiku-4-5", "openai": "gpt-5.4-mini"}
 _NAMES = {"anthropic": "Anthropic", "openai": "OpenAI"}  # ログに出る名前
@@ -82,8 +82,8 @@ _DIRECT_CALLERS = {
     "openai-embed": _Caller(
         "openai", lambda: _embed("こんにちは"), "text-embedding-3-small", ("embedding", {"vector": (0.5, 1.0)}), [0.5, 1.0],
     ),
-    "openai-whisper": _Caller(
-        "openai", lambda: _call_openai_whisper(__file__, lang="ja").text, "whisper-1", ("transcription", {"text": "mimi"}),
+    "openai-transcription": _Caller(
+        "openai", lambda: _call_openai_transcription(__file__, lang="ja").text, "gpt-transcribe", ("transcription", {"text": "mimi"}),
     ),
 }
 # GPT を呼ぶ経路は、Azure から呼ぶときも同じように確かめる（埋め込みと書き起こしは、いつも OpenAI へ直接つなぐ）。

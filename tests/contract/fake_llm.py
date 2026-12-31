@@ -522,8 +522,8 @@ def _openai_embedding(req: RecordedRequest, *, vector: tuple[float, ...] = (1.0,
 
 
 def _openai_transcription(req: RecordedRequest, *, text: str = "ok") -> Reply:
-    """OpenAI の書き起こしの応答（verbose_json）。言語は、実 API と同じく名前（japanese）で返す。"""
-    return Reply(200, {"task": "transcribe", "language": "japanese", "duration": 1.5, "text": text, "segments": []})
+    """OpenAI の書き起こしの応答（gpt-transcribe の json）。欄は、実 API に送って確かめた（2026-12-31）。"""
+    return Reply(200, {"text": text, "languages": [{"code": "ja"}], "usage": {"type": "duration", "seconds": 2}})
 
 
 def _scene_ok(provider: str) -> Callable[..., Reply]:

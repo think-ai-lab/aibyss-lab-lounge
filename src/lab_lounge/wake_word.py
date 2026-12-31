@@ -305,7 +305,7 @@ def _build_character_prompt() -> str:
     """
     キャラクターの wake_word・display_name・aliases からプロンプト文字列を生成する。
 
-    Whisper の prompt / initial_prompt に渡すことで固有名詞の転写精度を向上させる。
+    STT の prompt / initial_prompt に渡すことで固有名詞の転写精度を向上させる。
     例: "ミミ様、ミミ・オクタヴィア、ちさめさん、波心ちさめ、さくらさん、八重笠さくら、オクタメイド"
     """
     chars = get_all_characters()
@@ -329,7 +329,7 @@ class SpeechActivatedListener:
     """
     VAD (RMS 閾値) + STT によるウェイクワード不要のリスナー。
 
-    sounddevice で音量を監視し発話開始を検知 → 録音 → Whisper STT →
+    sounddevice で音量を監視し発話開始を検知 → 録音 → STT →
     router.route() でキャラクターを決定する。
     Porcupine モデルファイルなしで全キャラクターに対応可能。
     """

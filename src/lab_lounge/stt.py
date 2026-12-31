@@ -8,24 +8,24 @@ stt.py — STT アダプタ
   - emitter.py から呼ばれる（pipeline.py は STT を直接呼ばない）
 
 【対応 provider】
-  "openai"        : OpenAI Whisper API (openai パッケージ必要)
+  "openai"        : OpenAI の書き起こし API (openai パッケージ必要。モデルの既定は gpt-transcribe)
                     同じ OPENAI_API_KEY で LLM / STT 両方使える
   "faster-whisper": ローカル Whisper (faster-whisper パッケージ必要)
                     uv sync --extra stt-local
 
 【prompt / initial_prompt について】
   transcribe_audio_file(path, prompt="ミミ様、ちさめさん、...") のように渡すと
-  OpenAI Whisper では prompt パラメータ、faster-whisper では initial_prompt に
+  OpenAI では prompt パラメータ、faster-whisper では initial_prompt に
   転送される。キャラクター固有名詞を含めると転写精度が向上する。
 
 【前提パッケージ (real mode)】
-  uv sync --extra stt              → OpenAI Whisper API
+  uv sync --extra stt              → OpenAI の書き起こし API
   uv sync --extra stt-local        → faster-whisper (ローカル)
   環境変数: OPENAI_API_KEY=sk-...  (openai プロバイダのみ)
 
 【STTResult の各フィールド】
   text         : 書き起こしテキスト
-  confidence   : 信頼度 (0.0-1.0 or None — Whisper API は返さない)
+  confidence   : 信頼度 (0.0-1.0 or None — OpenAI の API は返さない)
   lang         : 実際に認識した言語コード (例: "ja")
   duration_ms  : 音声ファイルの時間長 [ms]
   words        : 単語タイムスタンプ (optional)
@@ -195,26 +195,31 @@ def _apply_hallucination_filter(result: STTResult) -> STTResult:
     return result
 
 
-# ─── OpenAI Whisper API adapter ──────────────────────────────────
+# ─── OpenAI の書き起こし API adapter ───────────────────────────────────
 
-def _call_openai_whisper(
+def _call_openai_transcription(
     path: str,
     *,
     lang: str,
-    model: str = "whisper-1",
+    model: str = "gpt-transcribe",
     prompt: str | None = None,
     **kwargs,
 ) -> STTResult:
     """
-    OpenAI Whisper API を使って音声ファイルを文字起こしする。
+    OpenAI の書き起こし API を使って音声ファイルを文字起こしする。
 
     openai パッケージが未インストールの場合は ImportError を送出する。
     API キーは OPENAI_API_KEY 環境変数から取得する（LLM と共用可）。
 
+    WHY 言語を languages で渡し、返事を json で受ける: gpt-transcribe の決まり。前のモデル (whisper-1) は、language と
+        verbose_json だった。2027-02-26 に終わるので、その形は残していない
+        （https://developers.openai.com/api/docs/deprecations）。
+
     Args:
-        path:  音声ファイルのパス (WAV / MP3 / M4A / OGG 等を受け付ける)
-        lang:  言語コード (ISO 639-1, 例: "ja", "en")
-        model: Whisper モデル名 (デフォルト: "whisper-1")
+        path:   音声ファイルのパス (WAV / MP3 / M4A / OGG 等を受け付ける)
+        lang:   言語コード (ISO 639-1, 例: "ja", "en")
+        model:  書き起こしのモデル名
+        prompt: 転写ヒント。キャラの名前を並べて渡すと、名前がその綴りで書かれる
     """
     try:
         import openai  # noqa: F401  (入っているかを先に確かめる。クライアントは open_openai が作る)
@@ -228,37 +233,20 @@ def _call_openai_whisper(
     if not audio_path.is_file():
         raise FileNotFoundError(f"音声ファイルが見つかりません: {path}")
 
-    create_kwargs: dict = dict(
-        model=model,
-        language=lang,
-        response_format="verbose_json",
-    )
+    create_kwargs: dict = dict(model=model, languages=[lang], response_format="json")
     if prompt:
         create_kwargs["prompt"] = prompt
 
     # OPENAI_API_KEY は SDK が環境変数から読む。
     with open_openai() as client, audio_path.open("rb") as audio_file:
-        create_kwargs["file"] = audio_file
-        transcript = client.audio.transcriptions.create(**create_kwargs)
-
-    duration_raw = getattr(transcript, "duration", None)
-    duration_ms = int(float(duration_raw) * 1000) if duration_raw is not None else _file_duration_ms(path)
-
-    # verbose_json の words フィールド (timestamp_granularities が必要。現在は None)
-    words_raw = getattr(transcript, "words", None)
-    words = None
-    if words_raw:
-        words = [
-            {"word": w.word, "start": float(w.start), "end": float(w.end)}
-            for w in words_raw
-        ]
+        transcript = client.audio.transcriptions.create(file=audio_file, **create_kwargs)
 
     return STTResult(
         text=transcript.text,
-        confidence=None,  # Whisper API は per-transcript confidence を返さない
-        lang=getattr(transcript, "language", None) or lang,
-        duration_ms=duration_ms,
-        words=words,
+        confidence=None,
+        lang=lang,
+        # 返事の長さは、料金の計算に使う 1 秒きざみの値。ファイルから読めなかったときだけ使う
+        duration_ms=_file_duration_ms(path) or int(getattr(transcript.usage, "seconds", 0) * 1000),
     )
 
 
@@ -397,7 +385,7 @@ def _call_faster_whisper(
 # ─── プロバイダ登録テーブル ─────────────────────────────────────────
 
 _PROVIDERS: dict = {
-    "openai": _call_openai_whisper,
+    "openai": _call_openai_transcription,
     "faster-whisper": _call_faster_whisper,
 }
 
