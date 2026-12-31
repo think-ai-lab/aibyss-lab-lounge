@@ -663,7 +663,7 @@ uv run --frozen --all-extras python -m lab_lounge.c2_probe timeouts --label past
 - **フィラー** (`filler.py`) — 「えーっと」等のつなぎ発話を事前生成・キャッシュし、LLM 応答までの沈黙を埋める。VOICEPEAK キャラは emotion 付き。
 - **失敗のときの定型句と劣化の帯** (`filler.py`, `graph.py`, `degradation.py`) — LLM や TTS が失敗しても（課金切れ、429、拒否、出力の打ち切りなど）、API のエラー文や `None` を読み上げず、無音でターンを消さない。提供元が混雑を理由に長く待つよう求めても、60 秒を超える待ちには従わない。代わりにキャラの定型句（`data/filler_phrases/<slug>.txt` の `[degraded]` の節）を話す。定型句は前もって WAV を作っておけば合成せずに鳴る（`scripts/generate_filler_cache.py`）。ただし、話し手の声（irodori と VOICEVOX）だけが作れなかったときは、定型句を鳴らさず、決まった役が知らせる（下の「声が地上に届かないとき」）。失敗の連続は `system.degraded` として V2 の `/status` に赤い帯で出す。
 - **声の道の見張りと、不調の知らせ** (`voice_paths.py`, `voice_notices.py`) — irodori と VOICEVOX の声が届かないときに、決まった役が声で知らせ、画面にも残す（下の「声が地上に届かないとき」）。
-- **OBS 立ち絵連携** (`obs.py`) — OBS WebSocket でキャラの pose/emotion ソースを切り替え、発話タイミングと同期。
+- **OBS 立ち絵連携** (`obs.py`) — OBS WebSocket でキャラの pose/emotion ソースを切り替え、発話タイミングと同期。途中で切れても声は待たせず、裏でつなぎ直す（「[OBS との接続が切れたとき](#obs-との接続が切れたとき)」）。
 - **VAD（発話検知）** (`audio_io.py`) — WebRTC VAD（推奨、`aggressiveness` 0–3）または RMS 閾値方式。
 - **配信文脈** (`stream_context.py`) — 「今日の配信内容」を全キャラのシステムプロンプトに重ねる（下記参照）。協働の相手として答えるときも、同じ配信文脈と今日の日付が入る。
 
@@ -808,6 +808,17 @@ V2 の HUD を `V2_HUD_HOST` で LAN へ出し、別の PC の OBS のブラウ�
    # L2 を動かす PC から
    Test-NetConnection 192.0.2.20 -Port 4455
    ```
+
+### OBS との接続が切れたとき
+
+立ち絵の切り替え（L2 → OBS の WebSocket）は、配信の途中で切れても、L2 を起動し直さなくてよい。
+
+- 声は止まらない。立ち絵が替わるのを待つのは、声 1 つにつき最大 0.2 秒まで
+- 切れたことには、次の立ち絵の切り替えか、10 秒ごとの確かめで気づく。V2 の `/status` に「OBS 未接続」の帯が出て、L2 のログに「OBS との接続が切れました」と残る
+- L2 は、1〜30 秒の間をあけながら、自分でつなぎ直す。つながると帯が消え、話した全員の立ち絵が、最後に頼まれたものへ直る。切れている間は、立ち絵が替わらない
+- L2 を先に起動して、OBS を後から起動しても、同じようにつながる。OBS の起動が終わるまでは、待ってからつなぐ
+- つなぎ直さないのは、`L2_OBS_WS_URL` の形が不正なときと、`obsws` の extra が入っていないとき。直してから L2 を起動し直す
+- パスワードが違うときは、つなぎ直しをくり返しても、帯が消えない。`preflight --static` の `obs` の行で、起動の前に確かめる
 
 ---
 

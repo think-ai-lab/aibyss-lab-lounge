@@ -2006,16 +2006,22 @@ def _check_obs(report: Report, characters: list[Any]) -> None:
         report.add("obs", "WARN", "L2_OBS_WS_URL の形が不正です。OBS 連携は無効のまま起動します（値は表示しません）")
         return
 
-    obs.init_obs()
+    # 見張りは始めない。1 回つないで、下の finally で閉じるだけなので
+    obs.init_obs(watch=False)
     try:
         if obs._client is None:
             # init_obs は失敗を握りつぶし、host を含まない例外の型だけを WARNING のログに残す。
             report.add("obs", "WARN", "接続できません（理由は logs/preflight/ のログにあります）")
             return
-        missing = [
-            character.slug for character in characters
-            if obs._get_item_id(character.slug, f"{character.slug}_neutral") is None
-        ]
+        try:
+            missing = [
+                character.slug for character in characters
+                if obs._get_item_id(character.slug, f"{character.slug}_neutral") is None
+            ]
+        except Exception as exc:  # noqa: BLE001 - 途中で切れたか、OBS がまだ起動の途中。例外の型は場合による
+            report.add("obs", "WARN", f"接続できましたが、立ち絵を調べられませんでした ({type(exc).__name__})。"
+                                      "OBS の起動が終わっているか確かめて、もう一度点検してください")
+            return
         if missing:
             report.add("obs", "WARN", f"接続できましたが、立ち絵（<slug>_neutral）がありません: {', '.join(missing)}")
         else:

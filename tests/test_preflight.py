@@ -2019,11 +2019,13 @@ class TestStaticFindings:
     def test_obs_missing_group_is_named(self, isolated, monkeypatch):
         os.environ["L2_OBS_WS_URL"] = "ws://127.0.0.1:1"
         client = MagicMock()
+        # 無いグループを頼んだときの、obsws-python の例外 (obs.py は名前で見分ける)
+        refused = type("OBSSDKRequestError", (Exception,), {})
 
         def groups(slug):
             if slug == "mimi":
                 return SimpleNamespace(scene_items=[{"sourceName": "mimi_neutral", "sceneItemId": 1}])
-            raise RuntimeError("not found")
+            raise refused("not found")
 
         client.get_group_scene_item_list.side_effect = groups
         fake_obs = MagicMock()
@@ -5733,6 +5735,16 @@ class TestPoseSources:
         assert report.exit_code() == preflight.EXIT_OK
         obs.set_pose("mimi", "neutral")
         assert fake.ReqClient.return_value.set_scene_item_enabled.called is (status == "PASS")
+
+    def test_obs_that_stops_answering_is_a_warning(self, isolated, monkeypatch):
+        """調べる途中で切れても、点検は続ける。立ち絵が無いのとは、直し方がちがうので、分けて伝える。"""
+        fake = self._fake_obs(monkeypatch, [])
+        fake.ReqClient.return_value.get_group_scene_item_list.side_effect = ConnectionResetError("HOSTMARK")
+        report = preflight.Report()
+        preflight._check_obs(report, [get_character("mimi")])
+        check = _status(report, "obs")
+        assert check.status == "WARN" and "調べられませんでした" in check.detail and "HOSTMARK" not in check.detail
+        fake.ReqClient.return_value.disconnect.assert_called_once()
 
     def test_does_not_switch_the_pose_and_leaves_no_state(self, isolated, monkeypatch):
         """点検で立ち絵を動かさない。接続とキャッシュも残さない。"""

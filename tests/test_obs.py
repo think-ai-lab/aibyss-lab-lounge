@@ -17,6 +17,19 @@ import pytest
 import lab_lounge.obs as obs_mod
 
 
+class OBSSDKRequestError(Exception):
+    """obsws-python が、OBS に断られたときに出す例外の代わり。obs.py は名前で見分ける。
+
+    ほかの例外は「OBS が答えていない」扱いになり、つなぎ直しに回る (test_obs_link.py で、本物の部品を通して確かめる)。
+    """
+
+
+@pytest.fixture(autouse=True)
+def wait_until_applied(monkeypatch):
+    """立ち絵を送るのは裏のスレッドなので、待つ上限を長くして、set_pose の直後に結果を確かめられるようにする。"""
+    monkeypatch.setattr(obs_mod, "_APPLY_WAIT_SEC", 10.0)
+
+
 # ─── init_obs ────────────────────────────────────────────────────
 
 
@@ -309,7 +322,7 @@ def _make_mock_client(item_ids: dict[tuple[str, str], int]) -> MagicMock:
     def get_group_scene_item_list(group_name):
         items = group_items.get(group_name)
         if not items:
-            raise RuntimeError(f"Group not found: {group_name}")
+            raise OBSSDKRequestError(f"Group not found: {group_name}")
         resp = MagicMock()
         resp.scene_items = items
         return resp
@@ -449,16 +462,17 @@ class TestSetPose:
         assert client.get_group_scene_item_list.call_count == 2
 
     def test_set_scene_item_enabled_failure_logged_not_raised(self):
-        """set_scene_item_enabled が失敗しても例外を伝播させない。"""
+        """set_scene_item_enabled が断られても例外を伝播させない。つなぎ直しもしない。"""
         client = _make_mock_client({
             ("mimi", "mimi_neutral"): 1,
             ("mimi", "mimi_happy"): 2,
         })
-        client.set_scene_item_enabled.side_effect = RuntimeError("API error")
+        client.set_scene_item_enabled.side_effect = OBSSDKRequestError("API error")
         obs_mod._set_client_for_tests(client, connected=True)
 
         # should not raise
         obs_mod.set_pose("mimi", "happy")
+        assert obs_mod._connected is True
 
     def test_all_valid_poses_accepted(self):
         """5 種の pose 値を全て受け付ける。"""
