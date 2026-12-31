@@ -225,8 +225,8 @@ def _spawn_handraise_phrase_playback(
             from .filler import should_skip_ready_made
             if should_skip_ready_made(slug, "handraise"):
                 return
-            play_audio_fn(str(phrase_path))
-            voice_notices.note_sound_ended()
+            with voice_notices.sounding(slug):
+                play_audio_fn(str(phrase_path))
         except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "handraise phrase 再生失敗: slug=%s err=%s", slug, exc,
@@ -1404,8 +1404,8 @@ def _run_playback_worker(
             publish_bubble_fn(character, "speaking", chunk_text)
             speaking_published = True
             last_character = character
-        play_audio_fn(task["url"])
-        voice_notices.note_sound_ended()
+        with voice_notices.sounding(character):
+            play_audio_fn(task["url"])
         if voices_heard is not None and not task.get("ready_made"):
             voices_heard.add(character)
         cleanup_audio_fn(task["url"])
@@ -2226,8 +2226,8 @@ def run_loop(
                         # 非ストリーミング fallback: 再生直前に speaking publish
                         # → 再生 → 5 秒後に done publish
                         _publish_bubble_safe(result.speaker, "speaking", fallback_text)
-                        play_audio_file(audio_url)
-                        voice_notices.note_sound_ended()
+                        with voice_notices.sounding(result.speaker):
+                            play_audio_file(audio_url)
                         time.sleep(5.0)
                         _publish_bubble_safe(result.speaker, "done", "")
             elif skip_playback:

@@ -552,14 +552,47 @@ class TestQuiet:
     def test_counted_from_the_later_of_the_last_sound_and_the_turn(self, monkeypatch):
         clock = SimpleNamespace(now=100.0)
         monkeypatch.setattr(vn, "_monotonic", lambda: clock.now)
-        monkeypatch.setattr(vn, "_sound_ended_at", float("-inf"))
         assert vn.quiet_left(3.0, 99.0) == 2.0  # まだ何も鳴っていない
-        vn.note_sound_ended()
+        with vn.sounding("mimi"):
+            assert vn.quiet_left(3.0, 99.0) == 2.0  # 鳴り終わってから数える
         clock.now = 101.0
         assert vn.quiet_left(3.0, 99.0) == 2.0
         assert vn.quiet_left(3.0, 100.5) == 2.5  # 最後の音は、前のターン
         clock.now = 110.0
         assert vn.quiet_left(3.0, 99.0) == 0.0
+
+    def test_who_spoke_last_and_how_long_ago(self, monkeypatch):
+        clock = SimpleNamespace(now=100.0)
+        monkeypatch.setattr(vn, "_monotonic", lambda: clock.now)
+        assert vn.last_voice() == (None, None)  # まだだれも話していない
+        with vn.sounding("mimi"):  # 100〜104
+            clock.now = 104.0
+            assert vn.last_voice() == ("mimi", 0.0)  # 話している最中
+        clock.now = 110.0
+        with vn.sounding("chisame"):  # 110〜120
+            clock.now = 115.0
+            assert vn.last_voice() == ("chisame", 0.0)
+            assert vn.last_voice(6.0) == ("mimi", 5.0)  # 6 秒前 (109) には、まだ話し始めていない
+            clock.now = 120.0
+        clock.now = 121.0
+        assert vn.last_voice() == ("chisame", 1.0)
+        assert vn.last_voice(3.0) == ("chisame", 0.0)  # 118 には話している最中
+        assert vn.last_voice(18.0) == ("mimi", 0.0)
+        assert vn.last_voice(30.0) == (None, None)
+
+    def test_a_voice_that_could_not_be_played_is_not_counted(self, monkeypatch):
+        """鳴らせなかった声を「いま鳴っている」や「直前の声」と数えない。"""
+        with vn.sounding("mimi"):
+            pass
+        with pytest.raises(OSError), vn.sounding("chisame"):
+            raise OSError("音が出せない")
+        assert vn.last_voice()[0] == "mimi" and len(vn._sounds) == 1
+
+    def test_only_the_recent_voices_are_kept(self):
+        for _ in range(100):
+            with vn.sounding("mimi"):
+                pass
+        assert len(vn._sounds) == vn._KEEP_SOUNDS
 
 
 class TestMayStart:

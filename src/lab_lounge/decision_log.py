@@ -11,6 +11,11 @@ WHY 残すか:
   判定のログ (INFO) は入力を 30 文字に切り、使ったトークンと時間も捨てている。判定の精度を測る、
   別のモデルへ替えた結果を比べる (リプレイ) には、「何を聞いて、何が返り、どう解釈したか」の全文が要る。
 
+WHY 直前に話した人も残すか:
+  今の判定は、渡された発話だけを見て決める。キャラが話した直後の短い返しは、名前が無くてもそのキャラへの返事の
+  ことが多いが、発話の文字だけでは見分けられない。この 2 つを判定に渡すと良くなるかを、実際の会話で確かめられる
+  ように残す (今の判定には使っていない)。
+
 WHY 既定はオフ:
   入力の全文は **実発話そのもの** (配信者や視聴者の声の文字起こし) なので、平文で残る。
   ログの保存先 logs/ は .gitignore 済みだが、実発話を平文で溜めるので、使う人が分かったうえで
@@ -35,6 +40,10 @@ WHY 既定はオフ:
   raw                LLM の応答。_call_router_llm が小文字にして前後の空白を除いた後の値
                      (API が返した綴りそのままではない。呼び出しに失敗したときは null)
   result             解釈した結果 (文字列か dict。解釈できなかったときは null)
+  last_speaker       判定を始めたとき、直前に話していたキャラの slug。声が鳴っている最中なら、そのキャラ。
+                     つなぎの言葉と、挙手の一声も数える (まだだれも話していなければ null)
+  since_voice_sec    その声が終わってから、判定を始めるまでの秒数 (同上。鳴っている最中なら 0)。
+                     配信者がその間に話した時間と、文字起こしの時間も入る
   elapsed_ms         _call_router_llm の前後で測った所要時間
   error              呼び出しが失敗したときの例外の型名 (成功なら null)
   system_prompt_sha  system prompt の SHA-256 の先頭 16 文字 (全文は残さない。版の見分け用)
@@ -52,6 +61,8 @@ import threading
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
+
+from . import voice_notices
 
 logger = logging.getLogger(__name__)
 
@@ -166,6 +177,8 @@ def record(
     global _cleaned_for, _warned
     try:
         now = datetime.now().astimezone()
+        # 判定を始めた時点の値にする。いま読むと、答えを待っていた時間 (約 0.5 秒) の分だけ長くなる
+        last_speaker, since_voice_sec = voice_notices.last_voice(elapsed_ms / 1000)
         row = {
             "ts": now.isoformat(timespec="milliseconds"),
             "kind": kind,
@@ -175,6 +188,8 @@ def record(
             "input": input_text,
             "raw": raw,
             "result": _to_jsonable(result),
+            "last_speaker": last_speaker,
+            "since_voice_sec": None if since_voice_sec is None else round(since_voice_sec, 1),
             "elapsed_ms": elapsed_ms,
             "error": error,
             "system_prompt_sha": prompt_hash(system_prompt),

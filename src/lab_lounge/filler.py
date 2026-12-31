@@ -961,8 +961,8 @@ def run_filler_loop(slug: str, stop_event: threading.Event, *, user_text: str = 
     import time
 
     def play(path: "str | Path") -> None:
-        play_audio_file(str(path))
-        voice_notices.note_sound_ended()
+        with voice_notices.sounding(slug):
+            play_audio_file(str(path))
 
     opener_path, _ = select_filler_path(slug, "opener")
     if opener_path is None:
