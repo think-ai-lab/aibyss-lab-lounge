@@ -281,7 +281,8 @@ class Dispatcher:
                 None 時は通知スキップ (= 後方互換、Phase 0.5-A 以前と同じ挙動)。
             on_approval_replay: 承認 (``on_approval_granted``) 時に呼ばれる callback
                 (Phase 0.5-F-1 で導入、F-3 で wiring されて以降は唯一の承認経路)。引数
-                ``(target_slug, transcript_snapshot)``。run_loop は内部で
+                ``(target_slug, transcript_snapshot)``。後ろは、挙手したときの話に、
+                そのあとの話 (承認の発話まで) を足した文字列。run_loop は内部で
                 ``dispatcher.on_wake_detected(WakeWordResult(transcript=...))`` を
                 呼んで callout 経路と統合する想定。None 時は承認時に no-op (= 後方互換)。
             status_manager: 全キャラのステータス (Ready/Thinking/ToolCalling/Raisehand/
@@ -714,7 +715,8 @@ class Dispatcher:
         Args:
             segment:           TranscriptSegment (現状未使用、フェーズ 7 で
                               segment.text などを使う可能性あり)
-            buffer_full_text:  TranscriptBuffer.full_text() (LLM 判定対象テキスト)
+            buffer_full_text:  TranscriptBuffer.full_text() (LLM 判定対象テキスト)。承認のときは、
+                              挙手したときの話の後ろに足して、本人にも渡す
             is_call:           この発話が、キャラクターへの呼びかけかを返す関数 (LLM を
                               使うので、要るときに 1 回だけ呼ぶ)。応答中と、名前の無い
                               発話では None で、呼びかけかどうかを見ない
@@ -769,7 +771,11 @@ class Dispatcher:
             approval = _router.check_approval(buffer_full_text, candidate_slugs)
             if approval is not None:
                 if approval.granted:
-                    self.on_approval_granted(approval.target_slug)
+                    # WHY 挙手のあとの話も渡す: 「ちさめさん、これを初めての人に整理して伝えて」のように、新しい
+                    #     お願いで取り上げることがある。挙手したときの話だけを渡すと、お願いが本人に届かない。
+                    # WHY この発話だけでなくバッファの全文: 間を置いて話すと、お願いと「ちさめさん、どうぞ」が別の
+                    #     発話に分かれる。バッファは挙手のときに空になるので、挙手したときの話とは重ならない。
+                    self.on_approval_granted(approval.target_slug, said=buffer_full_text)
                 else:
                     self.on_approval_denied(approval.target_slug)
                 return True  # 承認/却下確定 → wake skip (W'-2)
@@ -943,8 +949,13 @@ class Dispatcher:
             return
         self._start_handraise(target_slug, transcript_snapshot)
 
-    def on_approval_granted(self, target_slug: str) -> None:
+    def on_approval_granted(self, target_slug: str, *, said: str = "") -> None:
         """ルカの「〇〇、どうぞ」承認音声で呼ばれる (Phase 0.5-A)。
+
+        Args:
+            target_slug: 承認されたキャラクターの slug
+            said:        挙手のあとに話した文 (承認の発話まで)。挙手したときの話の後ろに足して、
+                         応答の経路へ渡す
 
         handraising 状態を解除し、cooldown の consecutive_denials をリセット。
         実際の TTS / 再生 + bubble.update("answering") はフェーズ 7 で run_loop が
@@ -977,7 +988,7 @@ class Dispatcher:
 
         def _wait_and_approve() -> None:
             bg_completed_event.wait(timeout=timeout_sec)
-            self._approve_after_bg_complete(target_slug)
+            self._approve_after_bg_complete(target_slug, said)
 
         threading.Thread(
             target=_wait_and_approve,
@@ -985,7 +996,7 @@ class Dispatcher:
             daemon=True,
         ).start()
 
-    def _approve_after_bg_complete(self, target_slug: str) -> None:
+    def _approve_after_bg_complete(self, target_slug: str, said: str = "") -> None:
         """bg_completed.wait 完了後の本処理 (Phase 0.5-D-d-2 → F-4-f-2 で簡素化)。
 
         state pop + cancel_event.set + cooldown reset + READY 反映 +
@@ -1009,6 +1020,8 @@ class Dispatcher:
             if target_slug in self._cooldowns:
                 self._cooldowns[target_slug].consecutive_denials = 0
             transcript_snapshot = state.transcript_snapshot
+            if said:
+                transcript_snapshot = "\n".join(str(text) for text in (transcript_snapshot, said) if text)
             del self._handraise_states[target_slug]
 
         logger.info("Dispatcher.on_approval_granted: slug=%s", target_slug)

@@ -13,6 +13,7 @@ test_dispatcher.py — Dispatcher のテスト (Block 0 + Phase 0.5-A)
 threading.Timer は _FakeTimer に差し替え、決定論的に発火させる。
 """
 
+import queue
 import threading
 import time
 from pathlib import Path
@@ -34,6 +35,7 @@ from lab_lounge.dispatcher import (
     QueuedWakeEvent,
 )
 from lab_lounge.router import ApprovalResult, IntentResult
+from lab_lounge.transcript_buffer import TranscriptSegment
 from lab_lounge.wake_word import WakeWordResult
 
 
@@ -1114,6 +1116,31 @@ class TestDispatcherSegmentDispatch:
         # W'-2: granted (= 承認発話「ミミ、どうぞ」) → wake skip (= True)。
         # 旧シナリオで観察された 3 重発火の (3) wake_event 経路を停止する核心点。
         assert result is True
+
+    @pytest.mark.parametrize(
+        ("topic", "since"),
+        [
+            ("橋を描き直したよ。", ["ちさめさん、初めての人に整理して伝えて。"]),
+            ("橋を描き直したよ。", ["これ、初めての人に整理して伝えてほしいな。", "ちさめさん、お願い。"]),
+            (None, ["ちさめさん、どうぞ。"]),
+        ],
+        ids=["one-breath", "two-breaths", "no-topic"],
+    )
+    def test_words_since_the_hand_was_raised_reach_the_character(self, monkeypatch, topic, since):
+        """挙手しているキャラに、名前つきで新しいお願いをしたとき、そのお願いも本人に届く (間を置いて 2 回に分けても)。"""
+        _patch_filler(monkeypatch, slug="chisame")
+        monkeypatch.setattr("lab_lounge.dispatcher._load_bubble_messages", lambda: {})
+        monkeypatch.setattr(
+            "lab_lounge.router.check_approval",
+            lambda text, slugs: ApprovalResult(granted=True, target_slug="chisame", confidence=1.0),
+        )
+        handed: queue.Queue = queue.Queue()
+        d = Dispatcher(on_approval_replay=lambda slug, transcript: handed.put((slug, transcript)))
+        _patch_lapse_timer(monkeypatch, d)
+        d.on_interjection_candidate("chisame", transcript_snapshot=topic)
+        segment = TranscriptSegment(text=since[-1], timestamp=0.0, duration_ms=1000)
+        assert d.on_segment_added(segment, "\n".join(since)) is True
+        assert handed.get(timeout=5) == ("chisame", "\n".join([topic, *since] if topic else since))
 
     def test_approval_denied_via_segment(self, monkeypatch):
         """check_approval が denied を返したら on_approval_denied が呼ばれる。"""

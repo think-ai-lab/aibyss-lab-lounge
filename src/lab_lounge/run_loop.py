@@ -380,7 +380,8 @@ def _create_replay_runner_and_callbacks(
 
         Args:
             slug:                承認された target キャラ slug
-            transcript_snapshot: 挙手判定時の TranscriptBuffer 文字列
+            transcript_snapshot: 挙手判定時の TranscriptBuffer 文字列に、そのあとの話
+                                 (承認の発話まで) を足したもの
                                  (= 通常 callout の wake_word 転写と同じ役割)
         """
         if dispatcher_ref is None or dispatcher_ref[0] is None:
