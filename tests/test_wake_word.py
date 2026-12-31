@@ -4,8 +4,12 @@ test_wake_word.py — ウェイクワード検知のテスト
 pvporcupine をモックして、キャラクターマッピングとエラーハンドリングを検証する。
 """
 
+import contextlib
 import logging
+import queue
 import sys
+import threading
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -378,6 +382,142 @@ class TestBackgroundContinuousListenerLifecycle:
             listener.cleanup()
             assert listener._thread is None
             assert len(listener.buffer) == 0
+
+
+class _HandFedMic:
+    """テストが 1 コマずつ渡すマイク。読む側が追いつかなければ、feed() が時間切れ (queue.Full) で落ちる。"""
+
+    def __init__(self):
+        self._hand: queue.Queue = queue.Queue(maxsize=1)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        return None
+
+    def read(self, _frame_samples):
+        item = self._hand.get()
+        if isinstance(item, Exception):
+            raise item
+        return np.full((_DEFAULT_FRAME_SAMPLES, 1), item, dtype=np.int16), False
+
+    def feed(self, *levels, timeout=5.0):
+        """音の大きさの列を渡す (0 は無音)。大きさをコマごとに変えておくと、どこから録れたかが分かる。"""
+        for level in levels:
+            self._hand.put(level, timeout=timeout)
+
+
+class TestMicKeepsListening:
+    """文字起こしと判定の間も、マイクを読み続ける (_SteadyMic)。"""
+
+    SILENCE = (0,) * _DEFAULT_SILENCE_FRAMES
+
+    @pytest.fixture
+    def mic(self, monkeypatch):
+        mic = _HandFedMic()
+        monkeypatch.setitem(sys.modules, "sounddevice", SimpleNamespace(InputStream=lambda **_settings: mic))
+        return mic
+
+    @staticmethod
+    def _stop(listener, mic, **options):
+        """リスナーを止める。止まるまで、マイクは音を届け続ける。"""
+        stopping = threading.Thread(target=listener.stop, kwargs=options)
+        stopping.start()
+        while stopping.is_alive():
+            with contextlib.suppress(queue.Full):  # 読む糸が先に終われば、受け取る人がいない
+                mic.feed(0, timeout=0.01)
+
+    @staticmethod
+    def _is_reading():
+        return "BackgroundContinuousListener-mic" in [thread.name for thread in threading.enumerate()]
+
+    @pytest.fixture
+    def stuck(self, monkeypatch, mic):
+        """1 つめの発話の判定で止まっているリスナー。go_on を立てると進む。"""
+        import soundfile as sf
+        from lab_lounge import wake_word
+
+        recorded: queue.Queue = queue.Queue()
+        judging, go_on = threading.Event(), threading.Event()
+
+        def transcribe(path, **_options):
+            recorded.put(sf.read(path, dtype="int16")[0][::_DEFAULT_FRAME_SAMPLES].tolist())  # コマごとの大きさ
+            return SimpleNamespace(text="作った発話", duration_ms=1000)
+
+        def judge(*_args, **_options):
+            judging.set()
+            assert go_on.wait(30)
+
+        monkeypatch.setattr(wake_word, "_stt", SimpleNamespace(transcribe_audio_file=transcribe))
+        listener = wake_word.BackgroundContinuousListener()
+        listener.start(on_wake_detected=lambda _result: None, on_segment_added=judge)
+        thread = listener._thread
+        try:
+            mic.feed(*range(5001, 5021), *self.SILENCE)
+            assert judging.wait(10)
+            yield SimpleNamespace(listener=listener, recorded=recorded, go_on=go_on)
+        finally:
+            go_on.set()
+            self._stop(listener, mic)
+            thread.join(10)
+
+    def test_speech_that_starts_during_the_judgement_keeps_its_beginning(self, stuck, mic):
+        """判定を待っている間に話し始めても、次の発話は頭から録れる。"""
+        mic.feed(*range(7001, 7021), *self.SILENCE)
+        stuck.go_on.set()
+
+        stuck.recorded.get(timeout=10)
+        assert stuck.recorded.get(timeout=10) == [*range(7001, 7021), *self.SILENCE]
+
+    def test_stop_ends_the_reading_while_the_judgement_is_stuck(self, stuck, mic):
+        """判定が止まったままでも、stop() はマイクを読む糸を終わらせる。"""
+        assert self._is_reading()
+        self._stop(stuck.listener, mic, timeout=0.1)
+        assert not self._is_reading()
+
+    def test_stop_wakes_the_listener_that_waits_for_sound(self, mic, caplog):
+        """音を待っているところで止めても、録音の糸は時間切れにならずに終わる。"""
+        from lab_lounge.wake_word import BackgroundContinuousListener
+
+        listener = BackgroundContinuousListener()
+        listener.start(on_wake_detected=lambda _result: None)
+        mic.feed(0, 0, 0)
+        with caplog.at_level(logging.WARNING, logger="lab_lounge.wake_word"):
+            self._stop(listener, mic)
+
+        assert not self._is_reading()
+        assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+    def test_old_sound_goes_first_when_the_wait_is_too_long(self, monkeypatch, mic, caplog):
+        """読まれないまま上限を超えたら、古いほうから捨てて、ログに 1 回だけ残す。"""
+        from lab_lounge import wake_word
+
+        monkeypatch.setattr(wake_word._SteadyMic, "_MAX_SEC", 10 * _DEFAULT_FRAME_SAMPLES / 16000)  # 10 コマ分
+        with caplog.at_level(logging.WARNING, logger="lab_lounge.wake_word"), \
+                wake_word._SteadyMic(mic, _DEFAULT_FRAME_SAMPLES) as steady:
+            mic.feed(*range(1, 31))
+            mic.feed(RuntimeError("マイクが外れた"))
+            steady._thread.join(5)
+            kept = [int(steady.read(_DEFAULT_FRAME_SAMPLES)[0][0, 0]) for _ in range(9)]
+            with pytest.raises(RuntimeError, match="マイクが外れた"):  # マイクの失敗は、ためた音のあとに届く
+                steady.read(_DEFAULT_FRAME_SAMPLES)
+
+        assert kept == list(range(22, 31))
+        assert len([r for r in caplog.records if "マイクの音が欠けました" in r.getMessage()]) == 1
+
+    def test_listener_ends_when_the_mic_fails(self, mic, caplog):
+        """マイクが失敗したら、録音の糸は、待ち続けずに終わって理由をログに残す。"""
+        from lab_lounge.wake_word import BackgroundContinuousListener
+
+        listener = BackgroundContinuousListener()
+        with caplog.at_level(logging.ERROR, logger="lab_lounge.wake_word"):
+            listener.start(on_wake_detected=lambda _result: None)
+            mic.feed(0, 0, RuntimeError("マイクが外れた"))
+            listener._thread.join(5)
+
+        assert not listener._thread.is_alive()
+        assert any("マイクが外れた" in r.getMessage() for r in caplog.records)
 
 
 class TestBackgroundContinuousListenerOnSegmentAdded:

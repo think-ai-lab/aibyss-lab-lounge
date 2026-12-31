@@ -19,12 +19,15 @@ wake_word.py — Porcupine ウェイクワード検知
   不可能な場合、v4 モデルはスキップしてログ警告する。
 """
 
+import contextlib
 import functools
 import logging
 import os
 import platform
+import queue
 import tempfile
 import threading
+import time
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
@@ -1102,6 +1105,73 @@ class ContinuousListener:
 # ─────────────────────────────────────────────────────────────────
 
 
+class _SteadyMic:
+    """マイクを別の糸で読み続けて、音をためておく。read() は、古い順に 1 コマずつ返す。
+
+    録音の糸からは sd.InputStream と同じに見える (read() の戻り値は (音, overflowed))。
+
+    WHY: 録音の糸は、発話が 1 つ終わるたびに、文字起こしと判定 (LLM) が済むまで 1〜2 秒、マイクを読まない。
+         PortAudio がためておくのは 0.2 秒ほどで、残りは捨てる。その間に次の話が始まると頭が欠けて、呼んだ名前が
+         消える (「……戻り始めました。（2 秒の間）お嬢様、どう映りますか？」の「お嬢様」が聞こえない)。
+    WHY ためる長さに上限: 判定が長く止まったあとで、たまった古い話に順に答えると、いまの話から遅れ続ける。
+         上限を超えたら古いほうから捨てて、新しい話を残す。
+    """
+
+    _MAX_SEC = 15.0
+    _WARN_EVERY_SEC = 10.0  # 音が欠け続けても、ログを埋めない
+
+    def __init__(self, stream: Any, frame_samples: int) -> None:
+        """
+        Args:
+            stream:        開いた sd.InputStream
+            frame_samples: 1 コマのサンプル数 (声の見分けに渡す長さ)
+        """
+        self._stream = stream
+        self._frame_samples = frame_samples
+        self._frames: queue.Queue = queue.Queue(maxsize=int(self._MAX_SEC * _DEFAULT_SAMPLE_RATE / frame_samples))
+        self._closing = threading.Event()
+        self._thread = threading.Thread(target=self._pump, name="BackgroundContinuousListener-mic", daemon=True)
+
+    def __enter__(self) -> "_SteadyMic":
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        """マイクを読む糸を終わらせる。待っている read() は、最後の 1 コマを受け取って戻る。何度呼んでもよい。"""
+        self._closing.set()
+        self._thread.join(timeout=1.0)
+
+    def read(self, _frame_samples: int) -> tuple[Any, bool]:
+        """いちばん古い 1 コマを返す。無ければ、来るまで待つ。マイクが失敗していたら、その例外を投げる。"""
+        item = self._frames.get()
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    def _pump(self) -> None:
+        warned = -self._WARN_EVERY_SEC
+        while True:
+            closing = self._closing.is_set()  # 読む前に見る。合図のあとにも 1 コマ届くので、read() が待ち続けない
+            try:
+                item = self._stream.read(self._frame_samples)
+            except Exception as exc:  # noqa: BLE001 - 録音の糸へ渡して、そこで投げる
+                item = exc
+            lost = not isinstance(item, Exception) and item[1]
+            if self._frames.full():
+                lost = True
+                with contextlib.suppress(queue.Empty):
+                    self._frames.get_nowait()
+            self._frames.put_nowait(item)
+            if lost and time.monotonic() - warned >= self._WARN_EVERY_SEC:
+                warned = time.monotonic()
+                logger.warning("マイクの音が欠けました (読むのが間に合いません。ためている音: %d コマ)", self._frames.qsize())
+            if closing or isinstance(item, Exception):
+                return
+
+
 class BackgroundContinuousListener:
     """
     バックグラウンドスレッドで常時録音 + STT + バッファ蓄積を行うリスナー。
@@ -1181,6 +1251,7 @@ class BackgroundContinuousListener:
         #                  (応答中はメインスレッドが set_routing_paused(True) を呼ぶ)。
         #                  ただし録音とバッファ蓄積は継続する。
         self._thread: threading.Thread | None = None
+        self._mic: _SteadyMic | None = None
         self._stop_event = threading.Event()
         self._routing_paused = threading.Event()
 
@@ -1247,6 +1318,10 @@ class BackgroundContinuousListener:
         if self._thread is None:
             return
         self._stop_event.set()
+        if self._mic is not None:
+            # WHY 録音の糸を待つ前に: 判定が止まっていると、録音の糸は時間内に終わらない。マイクを読む糸まで
+            #     残すと、プロセスが終わるときに、sounddevice の片付けとぶつかる
+            self._mic.close()
         self._thread.join(timeout=timeout)
         if self._thread.is_alive():
             logger.warning(
@@ -1264,6 +1339,9 @@ class BackgroundContinuousListener:
           wake_event 通知は発生しない (segment は ``on_segment_added`` のみで
           通知される)。
         - paused=False: アイドル状態。通常通り wake_event を検知して通知する。
+
+        見るのは、話し始めた時ではなく、判定する時。応答中に話し始めても、判定する時に応答が
+        終わっていれば、ふつうの呼びかけとして扱う。
         """
         if paused:
             self._routing_paused.set()
@@ -1306,13 +1384,14 @@ class BackgroundContinuousListener:
                 dtype="int16",
                 blocksize=self._vad_frame_samples,
                 device=self._device,
-            ) as stream:
+            ) as stream, _SteadyMic(stream, self._vad_frame_samples) as mic:
                 logger.info(
                     "BackgroundContinuousListener: InputStream opened (samplerate=%d, blocksize=%d)",
                     _DEFAULT_SAMPLE_RATE, self._vad_frame_samples,
                 )
+                self._mic = mic
                 while not self._stop_event.is_set():
-                    segment = self._record_one_segment_bg(stream, np_module=np, sf_module=sf)
+                    segment = self._record_one_segment_bg(mic, np_module=np, sf_module=sf)
                     if segment is None:
                         # タイムアウト or 空録音 or stop_event
                         continue
