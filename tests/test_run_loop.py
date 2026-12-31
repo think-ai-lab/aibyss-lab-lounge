@@ -1515,6 +1515,54 @@ class TestPreloadAnthropic:
         assert len(lines) == (1 if expected else 0) and all(expected in line for line in lines), lines
 
 
+class TestPreloadStt:
+    """起動のときに、手元の文字起こしのモデルを読む。どの設定で読むかは、聞き方で決まる。"""
+
+    def test_it_is_loaded_before_the_microphone_opens(self, monkeypatch):
+        from lab_lounge import run_loop as run_loop_mod
+        from lab_lounge.wake_word import BackgroundContinuousListener
+
+        order: list = []
+
+        def open_microphone(self, **_kwargs):
+            order.append("マイク")
+            raise RuntimeError("順番を見れば足りるので、ここで止める")
+
+        monkeypatch.setattr(BackgroundContinuousListener, "start", open_microphone)
+        monkeypatch.setattr(run_loop_mod, "publish", lambda event: None)
+        monkeypatch.setattr(run_loop_mod, "warm_up_stt", lambda provider, **kwargs: order.append(provider))
+        with pytest.raises(RuntimeError, match="順番を見れば足りる"):
+            run_loop_mod.run_loop(max_turns=0, wake_backend="bg-continuous", stt_provider="faster-whisper")
+
+        assert order == ["faster-whisper", "マイク"]
+
+    @pytest.mark.parametrize("backend, env, expected", [
+        ("speech", {}, [("faster-whisper", {})]),
+        ("continuous", {}, [("faster-whisper", {})]),
+        ("bg-continuous", {"L2_STT_PROVIDER": "openai"}, [("faster-whisper", {})]),
+        # 録音した後で書き起こす聞き方は、環境変数の設定で読む
+        ("keyboard", {}, []),
+        ("porcupine", {"L2_USE_REAL_STT": "true"}, [("openai", {"model": None})]),
+        (
+            "keyboard",
+            {"L2_USE_REAL_STT": "true", "L2_STT_PROVIDER": "faster-whisper", "L2_STT_MODEL": "small"},
+            [("faster-whisper", {"model": "small"})],
+        ),
+        ("sherpa", {"L2_USE_REAL_STT": "true"}, []),
+    ])
+    def test_it_follows_the_settings_the_backend_uses(self, monkeypatch, backend, env, expected):
+        from lab_lounge import run_loop as run_loop_mod
+
+        calls: list = []
+        monkeypatch.setattr(run_loop_mod, "warm_up_stt", lambda provider, **kwargs: calls.append((provider, kwargs)))
+        for key, value in env.items():
+            monkeypatch.setenv(key, value)
+
+        run_loop_mod._preload_stt(backend, "faster-whisper")
+
+        assert calls == expected
+
+
 class TestLeftoverBandsAtStart:
     """起動したときに、前の L2 が残した帯を消す知らせを publish する。
 

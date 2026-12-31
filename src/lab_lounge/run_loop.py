@@ -82,6 +82,7 @@ from .log_setup import setup_logging
 from .persona_hash import describe_persona_hashes
 from .pipeline import PipelineResult, _get_tts_mode, run_pipeline
 from .stream_context import load_stream_context
+from .stt import warm_up as warm_up_stt
 from .wake_word import WakeWordResult
 
 setup_logging(session_name="run_loop")
@@ -1477,6 +1478,29 @@ def _preload_anthropic() -> None:
     logger.info("Anthropic の SDK を読み込みました (%.1f 秒)", time.monotonic() - t0)
 
 
+def _preload_stt(backend: str, stt_provider: str) -> None:
+    """手元の文字起こしのモデルを、マイクを開く前に読み込んでおく (faster-whisper のときだけ働く)。
+
+    どの設定で文字起こしするかは、聞き方で違う。実際に使うほうに合わせる。
+      speech / continuous / bg-continuous: 聞き取る側が、起動の引数の provider と、既定のモデルで書き起こす
+      porcupine / keyboard: 録音した後で emitter._transcribe_audio が、環境変数の provider とモデルで書き起こす
+                            (L2_USE_REAL_STT がオフならダミーなので、読まない)
+      sherpa: 自前の認識器を使うので、読まない
+
+    WHY 別のスレッドで読まない: _preload_anthropic と同じ考え方。聞き取りのスレッドが動き出す前に、同じスレッドで読み終える。
+
+    Args:
+        backend:      実際に使う聞き方 (_init_listener が返した名前)
+        stt_provider: 起動の引数で決まった STT プロバイダ
+    """
+    if backend in ("speech", "continuous", "bg-continuous"):
+        warm_up_stt(stt_provider)
+    elif backend in ("porcupine", "keyboard") and os.environ.get("L2_USE_REAL_STT", "false").lower() in (
+        "true", "1", "yes",
+    ):
+        warm_up_stt(os.environ.get("L2_STT_PROVIDER", "openai"), model=os.environ.get("L2_STT_MODEL"))
+
+
 def run_loop(
     *,
     max_turns: int | None = None,
@@ -1507,6 +1531,8 @@ def run_loop(
         tmp_dir=tmp_dir,
         stt_provider=stt_provider,
     )
+    # 聞き方が決まってから読む (聞き方で使う設定が違う)。マイクは、この後の listener が開くまで閉じている
+    _preload_stt(effective_backend, stt_provider)
 
     # OBS WebSocket 初期化（L2_OBS_WS_URL 未設定時は no-op）
     from .obs import init_obs as _init_obs

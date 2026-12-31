@@ -386,6 +386,8 @@ uv run python -m lab_lounge.run_loop --max-turns 1          # 1 ターンで停�
 uv run python -m lab_lounge.run_loop --no-play
 ```
 
+手元の文字起こし（`faster-whisper`）を使うときは、最初の発話を待たせないように、起動のときにモデルを読むので、起動が 5 秒ほど長くなる。
+
 > **wake backend**（`--wake-backend`）: `porcupine`（ウェイクワード、要 `L2_PORCUPINE_ACCESS_KEY` + `porcupine/*.ppn`）/ `speech`（発話で起動）/ `sherpa`（sherpa-onnx 連続認識）/ `continuous`（常時文字起こし + バッファ）/ `bg-continuous`（常時録音 + Dispatcher、応答中も録音継続。**挙手制介入はこのモードのみ**）/ `keyboard`（Enter 手動トリガー）。省略時は `L2_WAKE_BACKEND`、それも無ければ自動選択（`porcupine` を試し、使えなければ（キー未設定など）`speech`、それも使えなければ `keyboard`）。
 
 > **ゲームの後ろでも遅くしない**: Windows は、後ろに回った窓のプログラムを、省電力のコアで控えめに動かすことがある。`run_loop` と irodori のサイドカーは、起動のときに「遅くしなくてよい」と Windows へ伝える（優先度は変えない。測った数字は [`qos.py`](src/lab_lounge/qos.py) の頭にある）

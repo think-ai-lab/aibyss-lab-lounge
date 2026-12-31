@@ -6,7 +6,10 @@ _PROVIDERS dict を pytest.MonkeyPatch で差し替えて検証する。
 """
 
 import builtins
+import logging
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -22,6 +25,83 @@ FAKE_STT_RESULT = STTResult(
     duration_ms=3500,
     words=None,
 )
+
+
+@pytest.fixture
+def fake_whisper(monkeypatch):
+    """faster_whisper を偽物に差し替える (本物のモデルは読まない)。作ったモデルと、書き起こしの引数を残す。"""
+    made: list = []
+
+    class FakeModel:
+        def __init__(self, name, *, device, compute_type):
+            self.key = (name, device, compute_type)
+            self.calls: list = []
+            self.consumed = 0
+            made.append(self)
+
+        def transcribe(self, audio, **kwargs):
+            self.calls.append((audio, kwargs))
+
+            def segments():
+                self.consumed += 1
+                yield SimpleNamespace(text="こんにちは")
+
+            return segments(), SimpleNamespace(duration=1.0, language="ja")
+
+    monkeypatch.setitem(sys.modules, "faster_whisper", SimpleNamespace(WhisperModel=FakeModel))
+    monkeypatch.setattr(stt_mod, "_faster_whisper_cache", {})
+    return made
+
+
+class TestWarmUp:
+    """起動のときに、手元の文字起こしのモデルを読んでおく。"""
+
+    @pytest.mark.parametrize("env, expected", [
+        ({}, ("large-v3", "cuda", "float16")),
+        ({"L2_STT_DEVICE": "cpu"}, ("large-v3", "cpu", "int8")),
+        ({"L2_STT_COMPUTE_TYPE": "int8_float16"}, ("large-v3", "cuda", "int8_float16")),
+    ])
+    def test_the_real_transcription_reuses_the_model(self, monkeypatch, tmp_path, fake_whisper, env, expected):
+        for key, value in env.items():
+            monkeypatch.setenv(key, value)
+        audio = tmp_path / "test.wav"
+        audio.write_bytes(b"")
+
+        stt_mod.warm_up("faster-whisper")
+        transcribe_audio_file(str(audio), provider="faster-whisper")
+
+        (model,) = fake_whisper  # 読むのは 1 回だけ
+        assert model.key == expected
+        silence, _ = model.calls[0]
+        assert len(silence) == 16000 and not silence.any()
+        assert model.consumed == 2  # 先読みでも、書き起こしを最後まで動かしている
+
+    def test_the_given_model_is_loaded(self, fake_whisper):
+        stt_mod.warm_up("faster-whisper", model="small")
+
+        assert [model.key[0] for model in fake_whisper] == ["small"]
+
+    def test_openai_loads_nothing(self, fake_whisper):
+        stt_mod.warm_up("openai")
+
+        assert fake_whisper == []
+
+    def test_the_time_is_logged(self, caplog, fake_whisper):
+        with caplog.at_level(logging.INFO, logger="lab_lounge.stt"):
+            stt_mod.warm_up("faster-whisper")
+
+        assert any("読み込みました" in record.getMessage() for record in caplog.records)
+
+    @pytest.mark.parametrize("broken", [None, SimpleNamespace(WhisperModel=MagicMock(side_effect=RuntimeError("GPU")))])
+    def test_a_failure_only_warns(self, monkeypatch, caplog, broken):
+        """パッケージが無くても (None)、モデルを作れなくても、例外は出さない。"""
+        monkeypatch.setitem(sys.modules, "faster_whisper", broken)
+        monkeypatch.setattr(stt_mod, "_faster_whisper_cache", {})
+        with caplog.at_level(logging.INFO, logger="lab_lounge.stt"):
+            stt_mod.warm_up("faster-whisper")
+
+        assert [record.levelno for record in caplog.records if "先に読めません" in record.getMessage()] == [logging.WARNING]
+        assert not any("読み込みました" in record.getMessage() for record in caplog.records)
 
 
 def _mock_provider(fake: STTResult) -> MagicMock:

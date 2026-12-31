@@ -34,6 +34,7 @@ stt.py — STT アダプタ
 
 import logging
 import os
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -281,6 +282,9 @@ def _file_duration_ms(path: str) -> int:
 
 # ─── faster-whisper ローカル provider ────────────────────────────────
 
+# 文字起こしのモデルの既定
+FASTER_WHISPER_MODEL = "large-v3"
+
 # モデルインスタンスを process 内でキャッシュする
 _faster_whisper_cache: dict = {}
 
@@ -306,11 +310,54 @@ def _get_faster_whisper_model(model_name: str, device: str, compute_type: str):
     return _faster_whisper_cache[key]
 
 
+def _resolve_faster_whisper_runtime(device: str | None = None, compute_type: str | None = None) -> tuple[str, str]:
+    """使う装置と型を決める。引数が無ければ L2_STT_DEVICE / L2_STT_COMPUTE_TYPE、それも無ければ既定。
+
+    WHY 関数にする: 起動のときの先読み (warm_up) と、実際の文字起こしが別の決め方をすると、モデルを 2 回読む。
+
+    Returns:
+        (装置, 型)。装置の既定は "cuda"、型の既定は GPU なら "float16"、CPU なら "int8"
+    """
+    resolved_device = device or os.environ.get("L2_STT_DEVICE", "cuda")
+    default_compute = "float16" if resolved_device == "cuda" else "int8"
+    return resolved_device, compute_type or os.environ.get("L2_STT_COMPUTE_TYPE", default_compute)
+
+
+def warm_up(provider: str, *, model: str | None = None) -> None:
+    """手元の文字起こしのモデルを先に読み、短い無音を 1 回書き起こして、準備を済ませる。
+
+    WHY: モデルの読み込みと、最初の 1 回だけの準備には数秒かかる。そのままだと、起動して最初の発話の反応が
+         その分だけ遅れる。無音は配列で直接渡し、ファイルも書き起こした文も残さない。
+
+    Args:
+        provider: STT プロバイダ。"faster-whisper" のときだけ働く (ほかは手元にモデルが無いので、何もしない)
+        model:    モデル名。省略時は、文字起こしと同じ既定
+
+    失敗しても例外は出さず、警告を残す (最初の発話のときに、いつもの失敗の道へ進む)。
+    """
+    if provider != "faster-whisper":
+        return
+    t0 = time.monotonic()
+    try:
+        import numpy as np
+
+        wmodel = _get_faster_whisper_model(model or FASTER_WHISPER_MODEL, *_resolve_faster_whisper_runtime())
+        # 16 kHz で 1 秒分。temperature=0.0 は、無音で低い温度からのやり直しを繰り返させないため
+        segments, _info = wmodel.transcribe(
+            np.zeros(16000, dtype=np.float32), language="ja", beam_size=5, temperature=0.0,
+        )
+        list(segments)  # 書き起こしは、結果を読み出したときに動く
+    except Exception as exc:  # noqa: BLE001 - 先読みの失敗で起動を止めない
+        logger.warning("文字起こしのモデルを先に読めません (最初の発話のときに、もう一度読みます): %s", exc)
+        return
+    logger.info("文字起こしのモデルを読み込みました (%.1f 秒)", time.monotonic() - t0)
+
+
 def _call_faster_whisper(
     path: str,
     *,
     lang: str,
-    model: str = "large-v3",
+    model: str = FASTER_WHISPER_MODEL,
     device: str | None = None,
     compute_type: str | None = None,
     prompt: str | None = None,
@@ -345,10 +392,7 @@ def _call_faster_whisper(
         prompt:       初期プロンプト (固有名詞等)。initial_prompt に転送。
         beam_size:    ビームサーチ幅 (大きいほど精度向上・速度低下)
     """
-    resolved_device = device or os.environ.get("L2_STT_DEVICE", "cuda")
-    default_compute = "float16" if resolved_device == "cuda" else "int8"
-    resolved_compute = compute_type or os.environ.get("L2_STT_COMPUTE_TYPE", default_compute)
-    wmodel = _get_faster_whisper_model(model, resolved_device, resolved_compute)
+    wmodel = _get_faster_whisper_model(model, *_resolve_faster_whisper_runtime(device, compute_type))
 
     # hallucination 抑止パラメータ (環境変数で上書き可)
     compression_ratio_threshold = float(
