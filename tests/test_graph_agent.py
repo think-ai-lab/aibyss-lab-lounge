@@ -748,6 +748,29 @@ class TestRunAgentChecksTheReply:
         assert any(line.startswith("Agent 実行失敗 [character=mimi]") for line in lines)
         assert not any(line.startswith("Agent 実行完了 ") for line in lines)
 
+    def test_log_tells_where_the_json_breaks(self, caplog):
+        """読めなかった JSON は、崩れの種類と位置をログに残す。答えの文は、この行に書かない。"""
+        from lab_lounge.graph import _run_agent
+
+        broken = _ai('{"response": "彼は"バ"と言った。", "pose": "neutral"}')
+        with patch("lab_lounge.graph.call_llm", return_value=_FALLBACK):
+            _run_agent(_agent_returning(broken), "テスト", "model-x", character_slug="chisame")
+
+        line = next(m for r in caplog.records if (m := r.getMessage()).startswith("Agent 実行失敗 [character=chisame]"))
+        assert "Expecting ',' delimiter" in line
+        assert "彼は" not in line
+
+    def test_raw_newline_in_the_json_is_not_a_failure(self):
+        """文字列の中に生の改行があるだけなら、フォールバックへ落とさず、そのまま答えにする。"""
+        from lab_lounge.graph import _run_agent
+
+        reply = _ai('{"response": "一つめです。\n二つめです。", "pose": "neutral"}')
+        with patch("lab_lounge.graph.call_llm") as fallback:
+            result = _run_agent(_agent_returning(reply), "テスト", "model-x", character_slug="chisame")
+
+        fallback.assert_not_called()
+        assert "二つめです。" in result.text
+
     def test_structured_reply_with_tool_call_finish_is_a_success(self):
         """構造化の応答は最後のメッセージの理由が tool_calls でも完全な応答 (llm.final の finish_reason は stop)。"""
         from lab_lounge.graph import _get_character_response_schema, _run_agent

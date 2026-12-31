@@ -2208,16 +2208,15 @@ def _validate_filler_answer(text: str) -> str | None:
     WHY: max_tokens で切れた JSON は本番の _parse_voicepeak_json を通らず、断片がそのまま読み上げの
          材料になる。一方、プレーンな文やコードブロック付きの JSON は本番でも読めるので通す。
     """
-    stripped = re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip())
-    if not re.match(r'\{\s*"', stripped):
+    from .tts import _read_answer_json
+
+    if not re.match(r'(?:```(?:json)?\s*)?\{\s*"', text.strip()):
         return None
-    try:
-        data = json.loads(stripped)
-    except ValueError:
-        return f"JSON として読めません (len={len(text)})"
-    # {" で始まるので data は必ず dict。null は本番の抽出器が空文字にするので、読み上げる本文がない。
-    response = data.get("response")
-    if not (isinstance(response, str) and response.strip()):
+    answer, problem = _read_answer_json(text)
+    if answer is None:
+        return f"JSON から本文を取り出せません ({problem})"
+    # null は本番の抽出器が空文字にするので、読み上げる本文がない。
+    if not (isinstance(answer["response"], str) and answer["response"].strip()):
         return "JSON に response がありません"
     return None
 

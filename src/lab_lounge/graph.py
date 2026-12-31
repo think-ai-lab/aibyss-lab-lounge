@@ -1311,12 +1311,18 @@ def _unspeakable_reason(spoken: str) -> str | None:
 
     Args:
         spoken: _spoken_text で取り出した本文
+
+    Returns:
+        理由 (ログに出す。JSON の断片なら、崩れの種類と位置も添える。本文は含めない)。読み上げてよければ None
     """
     stripped = spoken.strip()
     if not stripped or stripped == "None":
         return "本文が空です"
     if stripped.startswith(("{", "```")):
-        return "JSON の断片です"
+        from .tts import _read_answer_json
+
+        why = _read_answer_json(stripped)[1]
+        return f"JSON の断片です ({why})" if why else "JSON の断片です"
     if stripped.startswith("[") and _is_list_repr(stripped):
         return "list の repr です"
     if stripped.startswith("エラー:"):

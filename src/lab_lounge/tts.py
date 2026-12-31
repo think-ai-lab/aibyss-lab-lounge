@@ -29,6 +29,7 @@ tts.py — TTS アダプタ
 
 import asyncio
 import concurrent.futures
+import json
 import logging
 import os
 import re
@@ -408,6 +409,46 @@ def _say_lines_of_plain(text: str) -> str:
     return text if text.strip().startswith(_UNSPEAKABLE_HEADS) else _extract_say_lines(text)
 
 
+# 全角へ直した記号 (_normalize_for_voicepeak) を、半角へ戻す表。
+_HALF_WIDTH = str.maketrans({full: half for half, full in _VOICEPEAK_NORMALIZE.items()})
+# 声にする文の記号を、半角へそろえる表。「￥150」の「￥」と「＂」は、文の中では書いたとおりの記号なので変えない。
+_HALF_WIDTH_IN_SPEECH = str.maketrans({
+    full: half for half, full in _VOICEPEAK_NORMALIZE.items() if half not in ("\\", '"')
+})
+
+
+def _read_answer_json(text: str) -> tuple[dict | None, str]:
+    """LLM の応答の頭にある、答えの JSON ({"response": ...}) を取り出す。頭の ```json の囲みは外す。
+
+    言いたいことの変わらない崩れは、そのまま読む:
+      - 文字列の中の、生の改行やタブ (JSON では \\n や \\t と書く決まり)
+      - JSON の後ろに続く文字。ここは読み上げない
+    WHY: 応答の型を渡すのは話し手のときだけなので、協働の相手の答えは、形が少し崩れることがある。
+
+    Returns:
+        (JSON の中身, "")。読めなければ (None, 理由)。理由は崩れの種類と位置だけで、答えの文は入れない。
+        JSON で始まらない応答 (ふつうの文) は、(None, "")
+    """
+    problem = ""
+    # WHY もとの文が先: 記号を半角へ戻すと、正しい JSON の中の「￥150」が「\150」に、「＂」が「"」になって壊れる。
+    #      戻して読むのは、丸ごと全角へ直した JSON のときだけ
+    for candidate in (text, text.translate(_HALF_WIDTH)):
+        before, brace, _ = candidate.partition("{")
+        if not brace or not re.fullmatch(r"(?:```\s*\w*)?", before.strip(), re.ASCII):
+            continue  # ふつうの文。途中に {"response": ...} があっても、話の中の例かもしれない
+        try:
+            answer, _ = json.JSONDecoder(strict=False).raw_decode(candidate, len(before))
+        except json.JSONDecodeError as exc:
+            problem = problem or f"{exc.msg.rstrip(': ')}。{len(candidate)} 文字のうち、{exc.pos} 文字まで読めた"
+        except ValueError:  # 桁の多すぎる数は、位置の無い ValueError になる
+            problem = problem or "読めない数がある"
+        else:
+            if "response" in answer:
+                return answer, ""
+            problem = problem or f"response がない。項目は {len(answer)} 個"
+    return None, problem
+
+
 def _parse_voicepeak_json(
     text: str,
 ) -> tuple[str, dict[str, int] | None, int | None, str | None]:
@@ -417,7 +458,7 @@ def _parse_voicepeak_json(
     対応する JSON 形式:
         {"emotion": {"happy": 50, ...}, "speed": 100, "pose": "happy", "response": "テキスト"}
 
-    全角記号に正規化済みの JSON も半角に戻してからパースを試みる。
+    少し崩れた JSON や、全角記号に正規化済みの JSON も読む (_read_answer_json)。
 
     Phase 0.5-M: response field 抽出後、octamaid の "SAY: ...\\nLOG: ..." 形式から
     SAY 行のみ抽出する (= _extract_say_lines 経由、他キャラは影響なし)。
@@ -441,37 +482,12 @@ def _parse_voicepeak_json(
         JSON でない場合は (say_text, None, None, None)。say_text は SAY: の行だけにした文で、SAY: の行が無い
         応答と、声にできない応答 (切れた JSON など) は元の text のまま。response の無い JSON も、元の text のまま。
     """
-    import json as _json
-
-    # 全角→半角の逆変換テーブル（正規化済み JSON のパース用）
-    _REVERSE_NORMALIZE: dict[str, str] = {v: k for k, v in _VOICEPEAK_NORMALIZE.items()}
-
-    raw = text
-    for src, dst in _REVERSE_NORMALIZE.items():
-        raw = raw.replace(src, dst)
-    raw = raw.strip()
-
-    # マークダウンコードブロック (```json ... ```) を除去
-    if raw.startswith("```"):
-        lines = raw.split("\n")
-        # 先頭の ```json や ``` を除去
-        if lines[0].strip().startswith("```"):
-            lines = lines[1:]
-        # 末尾の ``` を除去
-        if lines and lines[-1].strip() == "```":
-            lines = lines[:-1]
-        raw = "\n".join(lines).strip()
-
-    try:
-        obj = _json.loads(raw)
-    except (ValueError, TypeError):
-        return _say_lines_of_plain(text), None, None, None
-
-    if not isinstance(obj, dict) or "response" not in obj:
-        return text, None, None, None  # 声にできないと、呼び出し側が見分ける (SAY: の行は入りえない)
+    obj, _ = _read_answer_json(text)
+    if obj is None:
+        return _say_lines_of_plain(text), None, None, None  # 声にできないものは、呼び出し側が見分ける
 
     # null は str() すると「None」になる。空文字にして、読み上げの事故を断つ。
-    say_text = "" if obj["response"] is None else str(obj["response"])
+    say_text = "" if obj["response"] is None else str(obj["response"]).translate(_HALF_WIDTH_IN_SPEECH)
     # Phase 0.5-M: octamaid 形式 ("SAY: ...\nLOG: ...") から SAY 行のみ抽出。
     # 他キャラ (mimi/chisame/sakura) は SAY: prefix なしなので変更なし (= 安全側)。
     say_text = _extract_say_lines(say_text)

@@ -8887,6 +8887,11 @@ class TestReadsFlagsLikeProduction:
         ('{"response": null}', False),  # 抽出器が空文字にするので、読み上げるものがない
         ('{"response": ["a"]}', False),  # 本番は "['a']" と読み上げる
         ('{"response": 1}', False),
+        ('```json\n{"response": "こんにちは"}\n```', True),
+        ('{"response": "一つめ。\n二つめ。"}', True),  # 生の改行。本番も読む
+        ('{"response": "こんに', False),  # 切れた JSON
+        ('```json\n{"response": "こんに', False),
+        ("{笑}", True),  # 波かっこで始まる、プレーンな文
     ])
     def test_filler_response_must_be_text(self, text, ok):
         assert (preflight._validate_filler_answer(text) is None) is ok
