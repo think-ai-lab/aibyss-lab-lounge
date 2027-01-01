@@ -9,6 +9,7 @@ OBS WebSocket API v5 では Group は内部的に Scene として扱われるた
 API 呼び出し時の scene_name にはキャラクター slug（グループ名）を渡す。
 """
 
+import re
 import sys
 from unittest.mock import MagicMock, patch
 
@@ -516,3 +517,18 @@ class TestValidPoses:
         """sakura 固有の special pose が含まれる (system_sakura.txt と同期)。"""
         for pose in ("special_whisper", "special_cool"):
             assert pose in obs_mod.VALID_POSES
+
+    def test_contains_every_pose_the_personas_list(self):
+        """どのキャラの設定文にある立ち絵の名前も、OBS へ送れる。
+
+        WHY: 一覧に無い名前は neutral に替えて送るので、設定文だけに足した立ち絵は、画面に出ない。アルカの
+             special_misty がそうなっていた。上の 4 つは名前を並べただけなので、足し忘れに気づけない。
+        """
+        from lab_lounge.characters import CHARACTER_REGISTRY, load_system_prompt
+        missing = {}
+        for slug, config in CHARACTER_REGISTRY.items():
+            listed = re.search(r'"pose"\s*:\s*"<([\w|]+)>"', load_system_prompt(config))
+            names = set(listed[1].split("|")) if listed else set()  # octamaid の設定文には、一覧が無い
+            if names - obs_mod.VALID_POSES:
+                missing[slug] = names - obs_mod.VALID_POSES
+        assert missing == {}

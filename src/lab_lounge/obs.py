@@ -31,6 +31,9 @@ obs.py — OBS WebSocket クライアント（立ち絵切り替え用）
   ├── Group: sakura
   │   ├── sakura_{neutral|happy|angry|sad|fun}
   │   └── sakura_special_{whisper|cool}
+  ├── Group: aruka
+  │   ├── aruka_{neutral|happy|angry|sad|fun}
+  │   └── aruka_special_misty
   ├── Group: ruka
   │   └── ruka_{neutral|happy|angry|sad|fun}
   └── Group: octamaid
@@ -81,6 +84,8 @@ VALID_POSES: frozenset[str] = frozenset({
     "special_overdrive", "special_doya", "special_bosoboso",
     # sakura 固有
     "special_whisper", "special_cool",
+    # aruka 固有
+    "special_misty",
 })
 
 # OBS の返事を待つ上限（秒）。接続にも、依頼の 1 つずつにも使う。
