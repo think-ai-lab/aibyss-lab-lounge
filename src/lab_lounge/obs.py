@@ -89,6 +89,8 @@ VALID_POSES: frozenset[str] = frozenset({
     "special_whisper", "special_cool",
     # aruka 固有
     "special_misty",
+    # サンプルの設定文 (system_prompts/samples/) のもの
+    "special_focus", "special_gentle",
 })
 
 # OBS の返事を待つ上限（秒）。接続にも、依頼の 1 つずつにも使う。

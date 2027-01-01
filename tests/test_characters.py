@@ -20,6 +20,10 @@ from lab_lounge.characters import (
 )
 
 
+# 同梱のサンプルの設定文。実キャラの設定文が無い環境では、どのキャラもこのどちらかで動く
+_SAMPLES = ("sample_logic.md", "sample_empath.md")
+
+
 def _real_prompt_exists(filename: str) -> bool:
     """実キャラ system prompt が在るか (キャラ資産を削除した fork などでは不在。
     本文 assert はその場合スキップする)。"""
@@ -142,14 +146,19 @@ class TestLoadSystemPrompt:
         assert len(prompt) > 100
 
     def test_bundled_samples_exist_with_json_contract(self):
-        """同梱サンプル2体が存在し、応答 JSON 契約 (response/speed/pose) を持つ
-        (キャラ資産を除いた環境での起動を保証する不変条件)。"""
-        for name in ("sample_logic.md", "sample_empath.md"):
+        """同梱サンプル2体が存在し、応答 JSON 契約 (response/speed/pose/changes) を持つ
+        (キャラ資産を除いた環境での起動を保証する不変条件)。
+
+        WHY 協働の道具の名前は書かない: 設定文は、協働の相手として答えるときにも、そのまま渡る。相手はその道具を
+            持たないので、名前が書いてあると、無い道具を使おうとする。使い方は、話し手にだけ渡る共通スキルに書く。
+        """
+        for name in _SAMPLES:
             p = _PROMPTS_DIR / "samples" / name
             assert p.is_file(), f"サンプル {name} が無い"
             text = p.read_text(encoding="utf-8")
-            assert '"response"' in text and '"speed"' in text and '"pose"' in text
-            assert "ask_character" in text  # 委譲バイアスの実演
+            assert '"response"' in text and '"speed"' in text and '"pose"' in text and '"changes"' in text
+            assert "仲間に" in text and "委ね" in text  # 専門外を仲間に任せる書き方の実演
+            assert "ask_character" not in text
 
 
 # ─── 答えの途中で話し方を替える書き方 ──────────────────────────────
@@ -158,18 +167,19 @@ class TestLoadSystemPrompt:
 class TestVoiceChangeRules:
     """設定文の「途中で話し方を替える（changes）」が、受け取る側 (tts._voice_parts) の決まりと合っているかを見る。
 
-    WHY: 書き方は 4 人に同じ文で書いてある。1 人だけ直し忘れると、その人の声だけが替わらなくなるが、答えの型は
-         正しいままなので、ほかのテストでは気づけない。
+    WHY: 書き方は 4 人とサンプルに同じ文で書いてある。1 つだけ直し忘れると、その人の声だけが替わらなくなるが、
+         答えの型は正しいままなので、ほかのテストでは気づけない。
     """
 
     TITLE = "- **途中で話し方を替える（changes）**: "
     EXAMPLE = "  - 使いどころの例: "
 
     def _written(self) -> dict[str, tuple[str, list[str], set[str]]]:
-        """書き方のあるキャラの、(決まりの文, 使いどころの例, 使ってよい立ち絵) を集める。"""
+        """書き方のあるキャラとサンプルの、(決まりの文, 使いどころの例, 使ってよい立ち絵) を集める。"""
+        prompts = {slug: load_system_prompt(config) for slug, config in CHARACTER_REGISTRY.items()}
+        prompts |= {name: (_PROMPTS_DIR / "samples" / name).read_text(encoding="utf-8") for name in _SAMPLES}
         found = {}
-        for slug, config in CHARACTER_REGISTRY.items():
-            prompt = load_system_prompt(config)
+        for slug, prompt in prompts.items():
             if '"changes"' not in prompt:
                 continue
             lines = prompt.split(self.TITLE, 1)[1].splitlines()
@@ -181,7 +191,7 @@ class TestVoiceChangeRules:
         """決まりの文は全員同じで、替えられる数は、受け取る側の上限と同じ。"""
         from lab_lounge.tts import _MAX_CHANGES
         rules = {rule for rule, _, _ in self._written().values()}
-        assert len(rules) <= 1  # 実キャラの設定文が無い環境では 0
+        assert len(rules) == 1
         assert all(f"1 つの答えで {_MAX_CHANGES} つまで" in rule for rule in rules)
 
     def test_examples_use_what_the_character_can_do(self):

@@ -33,6 +33,13 @@ jobs:
     runs-on: windows-latest
     # すべての extra を入れるので、Suite のほかのリポより長めにする。
     timeout-minutes: 30
+    strategy:
+      # 片方が落ちても、もう片方は最後まで流す。
+      fail-fast: false
+      matrix:
+        # WHY samples: このリポを自分のキャラクターで使う人は、実際のキャラの設定文を消し、見本の設定文から始める。
+        #     消しても、全テストが通る状態を保つ。
+        characters: [real, samples]
     defaults:
       run:
         working-directory: aibyss-lab-lounge
@@ -62,6 +69,9 @@ jobs:
         run: uv lock --check
       - name: Install
         run: uv sync --frozen --all-extras
+      - name: Remove the real characters
+        if: matrix.characters == 'samples'
+        run: Remove-Item src/lab_lounge/system_prompts/system_*.txt, src/lab_lounge/character_detail/character_detail_*
       # GitHub の機械には音の出口もマイクも無い。テストは音の装置を差し替えて流す。
       - name: Test
         run: uv run --frozen --all-extras pytest -q

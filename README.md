@@ -234,13 +234,15 @@ GPT を、OpenAI へ直接つなぐ代わりに、自分の Azure（Microsoft Fo
 VOICEPEAK に戻すには `characters.py` の該当キャラの `tts_provider="voicepeak"` ＋ `tts_voice`（Asumi Ririse / Miyamai Moca / Haruno Sora）を編集する。
 
 各キャラのシステムプロンプトは `src/lab_lounge/system_prompts/` に配置。
+ファイルが無いキャラは、同じ場所の `samples/` にある見本で動く。自分のキャラクターを作るときは、見本を写して書き替えるとよい。
+立ち絵の名前を足すときは、設定文の一覧と、`obs.py` の `VALID_POSES` の両方に書く（`VALID_POSES` に無い名前は、`neutral` に替えて送る）。
 ちさめのプロンプトの終わり近くには「答え方のお手本」（問いと答えの組）がある。`gemini-helium` の答えの長さと話の広げ方を、
 前のモデル（`gemini-3.1-pro-preview`）に寄せるためのもので、モデルを替えるときは一緒に見直す。
 お手本を直すときは、問いも答えも本番で送る形（答えは次の JSON を 1 行で）のまま書く（`tests/test_characters.py` が形を見る）。
 
 irodori_vd キャラ（ミミ/ちさめ/さくら/アルカ）は **pose-only**：LLM 出力は `{speed, pose, response}` で、
 pose が話し方に、speed が長さの倍率（duration_scale）に変換される（声の質は、見本の声と seed で固定。emotion は使わない）。
-設定文に `"changes"` の書き方があるキャラ（4 人とも）は、答えの途中で速さ・話し方・立ち絵を 2 か所まで替えられる。どこで替えるかは、LLM が話に合わせて決める:
+設定文に `"changes"` の書き方があるキャラ（4 人とも。見本にもある）は、答えの途中で速さ・話し方・立ち絵を 2 か所まで替えられる。どこで替えるかは、LLM が話に合わせて決める:
 `"changes": [{"start": "替わる文の始めの言葉", "speed": 100, "pose": "neutral"}]`。`start` は文の頭と照らし合わせ、見つからなければ
 替えない。`special_` の立ち絵から戻るときは、立ち絵を先に替えて 0.8 秒の間を置く。
 将来 VOICEPEAK を採用するキャラは `voicepeak_emotion_keys` を持ち emotion を出力する（機構は温存）。

@@ -569,15 +569,17 @@ class TestValidPoses:
             assert pose in obs_mod.VALID_POSES
 
     def test_contains_every_pose_the_personas_list(self):
-        """どのキャラの設定文にある立ち絵の名前も、OBS へ送れる。
+        """どのキャラの設定文にある立ち絵の名前も、OBS へ送れる。同梱のサンプルの設定文も見る。
 
         WHY: 一覧に無い名前は neutral に替えて送るので、設定文だけに足した立ち絵は、画面に出ない。アルカの
              special_misty がそうなっていた。上の 4 つは名前を並べただけなので、足し忘れに気づけない。
         """
-        from lab_lounge.characters import CHARACTER_REGISTRY, load_system_prompt
+        from lab_lounge.characters import _PROMPTS_DIR, CHARACTER_REGISTRY, load_system_prompt
+        prompts = {slug: load_system_prompt(config) for slug, config in CHARACTER_REGISTRY.items()}
+        prompts |= {path.name: path.read_text(encoding="utf-8") for path in (_PROMPTS_DIR / "samples").glob("*.md")}
         missing = {}
-        for slug, config in CHARACTER_REGISTRY.items():
-            listed = re.search(r'"pose"\s*:\s*"<([\w|]+)>"', load_system_prompt(config))
+        for slug, prompt in prompts.items():
+            listed = re.search(r'"pose"\s*:\s*"<([\w|]+)>"', prompt)
             names = set(listed[1].split("|")) if listed else set()  # octamaid の設定文には、一覧が無い
             if names - obs_mod.VALID_POSES:
                 missing[slug] = names - obs_mod.VALID_POSES
