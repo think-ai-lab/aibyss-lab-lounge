@@ -36,6 +36,7 @@ import re
 import threading
 import time
 import uuid
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -520,6 +521,131 @@ def _parse_voicepeak_json(
             pose_val = None
 
     return say_text, emotion, speed_val, pose_val
+
+
+# ─── 答えの途中で話し方を替える ──────────────────────────────────
+#
+# 答えの JSON の "changes" (どこから、どの速さと立ち絵にするか) を読み、本文を話し方ごとの部分に分ける。
+#   {"response": "…。つまり、…。", "speed": 150, "pose": "special_overdrive",
+#    "changes": [{"start": "つまり、", "speed": 100, "pose": "neutral"}]}
+
+_MAX_CHANGES = 2              # 1 つの答えで替える所の数の上限
+_CALM_DOWN_QUIET_SEC = 0.8    # 特別な立ち絵 (special_) から戻る前に置く間。我に返る、ひらめく、の一拍
+_START_PREFIX_CHARS = 8       # start の全部が見つからないときに、照らし合わせる始めの字数
+# 文の切れ目 (文の終わりの記号、閉じかっこ、改行の続き。「！ ……」のように、間に空白が入る形も、まるごと 1 つに読む)。
+# この後の、空白でない最初の字が文の頭。
+_SENTENCE_MARK = r"(?:[。！？!?…♪]+[」』）)\]］】〉》〕｝}”’]*|\n)"
+_SENTENCE_END = re.compile(rf"({_SENTENCE_MARK}(?:[^\S\n]*{_SENTENCE_MARK})*)\s*")
+
+
+@dataclass(frozen=True)
+class VoicePart:
+    """本文のうち、同じ話し方で読む一続き。
+
+    Attributes:
+        text:      この部分の本文。全部の部分をつなげると、もとの本文になる
+        speed:     速さ (SPEED_RANGE の中)。指定が無ければ None
+        pose:      立ち絵の名前 (小文字)。指定が無ければ None
+        quiet_sec: この部分の前に置く間 (秒)。置かなければ None
+    """
+
+    text: str
+    speed: int | None
+    pose: str | None
+    quiet_sec: float | None = None
+
+
+@dataclass(frozen=True)
+class ChunkCue:
+    """答えの途中で話し方が替わる一切れを、再生の側へ伝える印。
+
+    Attributes:
+        pose:      この一切れから見せる立ち絵。指定が無ければ None
+        quiet_sec: この一切れの前に置く間 (秒)。置かなければ None
+    """
+
+    pose: str | None
+    quiet_sec: float | None
+
+
+# 話し方が替わる一切れを on_chunk_ready へ渡している間だけ、値が入る。
+# WHY ContextVar: 呼び出し側の on_chunk_ready は何段も包まれている。引数を増やすと、その全部を変えることになる
+# (voice_notices.quiet_before、filler.ready_made_kind と同じ形)。
+chunk_cue: ContextVar[ChunkCue | None] = ContextVar("chunk_cue", default=None)
+
+
+def _has_voice(text: str) -> bool:
+    """声になる字 (英数字、かな、漢字) が 1 つでもあるか。"""
+    return any(char.isalnum() for char in text)
+
+
+def _voice_parts(text: str, not_found: list[str] | None = None) -> list[VoicePart]:
+    """LLM の答えを、話し方ごとの部分に分ける。
+
+    始めの部分は、答えの speed と pose。"changes" の 1 つごとに、start で始まる文から先を別の部分にする。
+    照らし合わせるのは文の頭だけで、同じ所が 2 つ以上あれば後ろのほうを使う。start の頭の「…」は数えず、
+    文の前に付いた「…」(言いよどみ) は、後ろの部分に入れる。読めない指定は捨てるので、
+    "changes" がどんなに壊れていても例外にしない。
+
+    Args:
+        text:      LLM の応答 (JSON でもふつうの文でもよい)
+        not_found: 渡すと、本文に見つからなかった start を足す (ログに数を出すため)
+
+    Returns:
+        部分の並び (1 つ以上)。替える所が無ければ、本文の全部が 1 つ
+    """
+    say_text, _, speed, pose = _parse_voicepeak_json(text)
+    answer, _ = _read_answer_json(text)
+    changes = answer.get("changes") if answer is not None else None
+    parts = [VoicePart(say_text, speed, pose)]
+    if not isinstance(changes, list):
+        return parts
+
+    # (照らし合わせる所, 切る所) の組。本文の頭 (0 文字目) は切れ目にしないので、入れない。
+    # WHY 2 つに分ける: 我に返る文は「……すみません」のように「…」で始まることが多い。モデルが写す start に
+    #     「…」が付くかは決まらないので、照らし合わせは「…」の後で行い、切るのは「…」の前にする。
+    heads: list[tuple[int, int]] = []
+    for match in _SENTENCE_END.finditer(say_text):
+        if match.end() >= len(say_text):
+            continue
+        kept = match.group(1).rstrip("…")  # 空なら「そうですね……でも」のように、「…」だけで終わる文
+        heads.append((match.end(), match.start() + len(kept) if kept else match.end()))
+    cut = 0  # いちばん後ろの部分が、本文の何文字目から始まるか
+    for change in changes:
+        if len(parts) > _MAX_CHANGES:
+            break
+        start = change.get("start") if isinstance(change, dict) else None
+        if not isinstance(start, str):
+            continue
+        start = start.translate(_HALF_WIDTH_IN_SPEECH).strip().lstrip("…").strip()
+        if not start:
+            continue
+        # WHY 始めの数文字でも探す: モデルは、写すはずの言葉の後ろのほうを、少し言いかえることがある。
+        found = [cut_at for head, cut_at in heads if say_text.startswith(start, head)] or [
+            cut_at for head, cut_at in heads if say_text.startswith(start[:_START_PREFIX_CHARS], head)
+        ]
+        if not found:
+            if not_found is not None:
+                not_found.append(start)
+            continue
+        position, previous = found[-1], parts[-1]
+        if position <= cut:
+            continue
+        new_speed = _as_int_or_none(change.get("speed"))
+        if new_speed is None or not SPEED_RANGE[0] <= new_speed <= SPEED_RANGE[1]:
+            new_speed = previous.speed
+        new_pose = change.get("pose")
+        new_pose = (new_pose.strip().lower() if isinstance(new_pose, str) else "") or previous.pose
+        if (new_speed, new_pose) == (previous.speed, previous.pose):
+            continue
+        before, after = say_text[cut:position], say_text[position:]
+        if not (_has_voice(before) and _has_voice(after)):
+            continue
+        calmed = (previous.pose or "").startswith("special_") and not (new_pose or "").startswith("special_")
+        parts[-1] = VoicePart(before, previous.speed, previous.pose, previous.quiet_sec)
+        parts.append(VoicePart(after, new_speed, new_pose, _CALM_DOWN_QUIET_SEC if calmed else None))
+        cut = position
+    return parts
 
 
 # ─── VOICEPEAK テキスト分割 ──────────────────────────────────────
@@ -1695,6 +1821,9 @@ def _call_irodori(
       - 140 字でチャンク分割し、各チャンクを個別合成 + on_chunk_ready 通知
       - 結合 WAV は作らず chunk_audio_urls で全チャンクを返す
 
+    答えに "changes" があれば、話し方ごとの部分 (_voice_parts) に分けてから、部分ごとにチャンクにする。
+    2 つめからの部分の始めのチャンクは、chunk_cue を置いた状態で on_chunk_ready へ渡す。
+
     声と話し方の指示は、サイドカーの版ごとに作って 1 つの依頼に入れる (_irodori_payload)。
 
     Args:
@@ -1703,16 +1832,27 @@ def _call_irodori(
     out_dir = Path(output_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # JSON 応答から本文 / speed / pose を分離 (emotion は irodori では未使用)。
-    say_text, _json_emotion, json_speed, json_pose = _parse_voicepeak_json(text)
-    effective_speed = json_speed if json_speed is not None else speed
+    # JSON 応答から本文 / speed / pose を、話し方ごとの部分にして読む (emotion は irodori では未使用)。
+    not_found: list[str] = []
+    parts = _voice_parts(text, not_found)
+    say_text = "".join(part.text for part in parts)
+    effective_speeds = [part.speed if part.speed is not None else speed for part in parts]
+    effective_speed, json_pose = effective_speeds[0], parts[0].pose
     url = _irodori_url()
 
-    chunks = _split_text_for_voicepeak(say_text)
-    # 喋る文の直しと声の指示は、依頼の中だけ。画面の文 (on_chunk_ready に渡す chunk_text) は元のまま。
-    payloads = [
-        _irodori_payload(_irodori_spoken_text(chunk, voice), voice, json_pose, effective_speed) for chunk in chunks
-    ]
+    chunks: list[str] = []
+    cues: list[ChunkCue | None] = []  # chunks と同じ並び。話し方が替わる一切れだけ、値がある
+    payloads: list[dict] = []
+    for i, (part, part_speed) in enumerate(zip(parts, effective_speeds)):
+        # WHY 分けたときだけ strip: 部分の終わりの空白や改行が残ると、後ろに付ける絵文字が離れる。
+        #     分けない答えは、1 バイトも変えずに渡す。
+        part_chunks = _split_text_for_voicepeak(part.text if len(parts) == 1 else part.text.strip())
+        chunks += part_chunks
+        cues += [ChunkCue(part.pose, part.quiet_sec) if i else None] + [None] * (len(part_chunks) - 1)
+        # 喋る文の直しと声の指示は、依頼の中だけ。画面の文 (on_chunk_ready に渡す chunk_text) は元のまま。
+        payloads += [
+            _irodori_payload(_irodori_spoken_text(chunk, voice), voice, part.pose, part_speed) for chunk in part_chunks
+        ]
     # ds と emoji は vd の値、v5_ds は v5 の値 (v5 の設定が無ければ None)。
     logger.info(
         "irodori チャンク分割: speaker=%s %d 個 (元 %d 文字) ds=%.3f pose=%s emoji=%r v5_ds=%s",
@@ -1720,6 +1860,13 @@ def _call_irodori(
         json_pose, _irodori_control(voice, json_pose)[0],
         _speed_to_duration_scale(effective_speed, _V5_MIN_SCALE) if "v5" in irodori_versions(voice) else None,
     )
+    if len(parts) > 1 or not_found:
+        # 本文と start の文字は書かない。「0 か所」は、替えるつもりの所が 1 つも見つからなかった答え。
+        logger.info(
+            "irodori 話し方の切れ目: speaker=%s %d か所 speed=%s pose=%s 見つからなかった start=%d",
+            speaker or "(unknown)", len(parts) - 1, "→".join(str(value) for value in effective_speeds),
+            "→".join(str(part.pose) for part in parts), len(not_found),
+        )
 
     chunk_paths: list[Path] = []
     chunk_durations: list[int] = []
@@ -1733,7 +1880,11 @@ def _call_irodori(
         sample_rate = sr
         if on_chunk_ready:
             # chunk_text は元テキスト (絵文字なし) を渡す: HUD/ログ表示を綺麗に保つ。
-            on_chunk_ready(filepath.as_uri(), chunk_text, i == len(chunks) - 1, speaker)
+            mark = chunk_cue.set(cues[i])
+            try:
+                on_chunk_ready(filepath.as_uri(), chunk_text, i == len(chunks) - 1, speaker)
+            finally:
+                chunk_cue.reset(mark)
 
     audio_url = chunk_paths[0].as_uri() if chunk_paths else ""
     total_duration = sum(chunk_durations)

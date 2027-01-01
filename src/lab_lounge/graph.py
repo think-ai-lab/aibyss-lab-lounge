@@ -322,7 +322,7 @@ def _get_character_response_schema(character_slug: str):
     で応答することを強制する::
 
         {"response": "...", "emotion": {<キャラ別キー>: 0-100, ...},
-         "speed": 50-200, "pose": "..."}
+         "speed": 50-200, "pose": "...", "changes": [{"start": "...", "speed": 50-200, "pose": "..."}]}
 
     Markdown コードブロック (```json ... ```) や絵文字、装飾文字 (`**`、`：` 等)
     の混入を構造的に防ぐ。VOICEPEAK CLI の引数破壊バグ (実走 2026-05-08 で観測)
@@ -330,6 +330,7 @@ def _get_character_response_schema(character_slug: str):
 
     voicepeak_emotion_keys が空のキャラは emotion フィールド無しのスキーマを返す。そのうち、設定文に
     立ち絵の一覧が無いキャラ (octamaid) は、pose フィールドも無い (立ち絵は neutral のまま)。
+    changes (答えの途中で話し方を替える所) は、emotion の無いキャラのうち、設定文に "changes" の字があるキャラだけ。
 
     speed と emotion の範囲は、JSON Schema の minimum / maximum としてモデルに伝えるだけで、受け取りでは断らない。
     WHY: 範囲の外の数が 1 つあるだけで断ると、本文が正しくても答えを丸ごと作り直し、1 往復ぶん待つ。
@@ -378,8 +379,23 @@ def _get_character_response_schema(character_slug: str):
         # 立ち絵の名前は、設定文に一覧 ("pose" : "<neutral|…>") があるキャラにだけ書かせる。octamaid には無い。
         # WHY: 一覧を知らせずに書かせると、モデルが名前を作る (gpt-6-luna は、15 回のうち 14 回)。立ち絵は
         #      neutral に戻るだけだが、HUD の状態の画面には、作った名前がそのまま出る。
-        if '"pose"' in load_system_prompt(char):
+        prompt = load_system_prompt(char)
+        if '"pose"' in prompt:
             fields["pose"] = (str, Field(default="neutral", description="OBS 立ち絵 pose"))
+        # 途中で話し方を替える所も、設定文で書き方を知らせたキャラにだけ書かせる (tts._voice_parts が読む)。
+        if '"changes"' in prompt:
+            # WHY どの欄にも既定の値: 欄が 1 つ欠けただけで、答えを丸ごと作り直さない。
+            #     speed の None と pose の空は、受け取った側が「前の値のまま」と読む。
+            change = create_model(
+                f"{character_slug.capitalize()}Change",
+                start=(str, Field(default="", description="話し方が替わる文の始めの言葉を、response からそのまま写す。")),
+                speed=(int | None, Field(default=None, json_schema_extra=speed_range, description="そこからの発話速度。")),
+                pose=(str, Field(default="", description="そこからの OBS 立ち絵 pose。")),
+            )
+            fields["changes"] = (
+                list[change],
+                Field(default_factory=list, description="答えの途中で話し方を替える所。替えなければ空の配列。"),
+            )
         return create_model(f"{character_slug.capitalize()}Response", **fields)
 
     # キャラ別の emotion フィールドを動的構築

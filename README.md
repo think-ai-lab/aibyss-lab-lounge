@@ -240,6 +240,9 @@ VOICEPEAK に戻すには `characters.py` の該当キャラの `tts_provider="v
 
 irodori_vd キャラ（ミミ/ちさめ/さくら/アルカ）は **pose-only**：LLM 出力は `{speed, pose, response}` で、
 pose が話し方に、speed が長さの倍率（duration_scale）に変換される（声の質は、見本の声と seed で固定。emotion は使わない）。
+設定文に `"changes"` の書き方を足したキャラは、答えの途中で速さ・話し方・立ち絵を 2 か所まで替えられる:
+`"changes": [{"start": "替わる文の始めの言葉", "speed": 100, "pose": "neutral"}]`。`start` は文の頭と照らし合わせ、見つからなければ
+替えない。`special_` の立ち絵から戻るときは、立ち絵を先に替えて 0.8 秒の間を置く。
 将来 VOICEPEAK を採用するキャラは `voicepeak_emotion_keys` を持ち emotion を出力する（機構は温存）。
 
 声の設定は、サイドカーの版ごとに 1 ファイルで、`reference_voices/` に見本の声と一緒に置く（公開はしていない）。

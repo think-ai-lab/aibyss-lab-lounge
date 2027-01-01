@@ -580,6 +580,27 @@ def _degraded_speaker(speaker_hint: str | None) -> str:
     return get_default_character().slug
 
 
+def _apply_voice_change(task: dict) -> None:
+    """答えの途中で話し方が替わる一切れ (tts.chunk_cue) なら、再生の列に入れる task へ、立ち絵と間を書きこむ。
+
+    立ち絵は、予約の値より優先する。再生の側は "voice_change" の印を見て、立ち絵を替えてから間を置く。
+    TTS の合成が on_chunk_ready を呼んでいるスレッドで呼ぶこと (ContextVar なので、ほかのスレッドからは見えない)。
+
+    Args:
+        task: 再生の列に入れる dict (書きかえる)
+    """
+    from .tts import chunk_cue
+
+    cue = chunk_cue.get()
+    if cue is None:
+        return
+    task["voice_change"] = True
+    if cue.pose:
+        task["pose"] = cue.pose
+    if cue.quiet_sec is not None:
+        task["quiet_sec"] = cue.quiet_sec
+
+
 def _queue_degraded_line(speaker_hint: str | None, on_tts_chunk) -> str:
     """ターンが例外で終わったとき (最後の砦) に、キャラの定型句を再生キューへ渡す。
 
@@ -689,10 +710,12 @@ class _SideVoice:
         with self._lock:
             if not self._given_up:
                 played = threading.Event()
-                self._queue.put({
+                task = {
                     "url": url, "text": chunk_text, "character": character, "pose": None, "done_event": played,
                     **self._task(is_last),
-                })
+                }
+                _apply_voice_change(task)  # 知らせの声も LLM の答えをそのまま読むので、途中で話し方が替わる
+                self._queue.put(task)
                 self._played.append(played)
                 logger.info("%sを再生キューに投入 [character=%s]: is_last=%s", self._label, character, is_last)
                 return True
@@ -1133,6 +1156,7 @@ def _run_playback_worker(
        - 間を置く。不調の知らせの最初の一切れ ("quiet_sec" がある) は、最後の音が鳴り終わってからその秒数に
          足りない分だけ。それ以外は、話す人が替わるときに 0.5 秒
        - キャラクターが変わったら set_pose_fn で立ち絵切替 (再生直前、正確なタイミング)
+       - 答えの途中で話し方が替わる一切れ ("voice_change" がある) だけは、立ち絵を先に替えてから間を置く
        - 前に話していた人の最後のチャンクに is_last の印が無く (声が途中で切れた)、立ち絵が neutral で
          ないままなら、その人を done_delay_seconds 秒後に neutral へ戻す
        - その人の声の不調の帯が残っていれば消す (voice_paths.about_to_play。作り置きの声では消さない)
@@ -1159,7 +1183,8 @@ def _run_playback_worker(
                         "pose": str (optional),
                         "ready_made": str (optional。作り置きの声の種類),
                         "quiet_sec": float (optional。最後の音からこれだけ間を空けて鳴らす),
-                        "made_at": int (本編と協働の声だけ。その声ができた時の voice_paths.made_now())}
+                        "made_at": int (本編と協働の声だけ。その声ができた時の voice_paths.made_now()),
+                        "voice_change": bool (optional。答えの途中で話し方が替わる一切れ)}
         publish_bubble_fn:   (character: str, step: str, text: str) -> None
         play_audio_fn:       (url: str) -> None  — ブロッキング再生
         cleanup_audio_fn:    (url: str) -> None  — 再生後のファイル削除等
@@ -1342,13 +1367,22 @@ def _run_playback_worker(
         character = task["character"]
         speaker_changed = prev_played_character is not None and character != prev_played_character
         quiet_sec = task.get("quiet_sec")
-        if quiet_sec is not None:
-            # 知らせの前の間。話す人が替わる間もこの中に入っているので、足し合わせない。
-            pause = voice_notices.quiet_left(quiet_sec, started_at)
-        else:
-            pause = 0.5 if speaker_changed else 0.0
-        if pause > 0:
-            time.sleep(pause)
+        # 答えの途中で話し方が替わる一切れは、間を立ち絵の切り替えの後に置く (下)。
+        # WHY: 顔が先に変わり、一拍おいて話すほうが「我に返った」と見える。
+        voice_change = bool(task.get("voice_change"))
+
+        def _pause_before_voice() -> None:
+            """この一切れの前の間を置く (足りない分だけ待つ)。"""
+            if quiet_sec is not None:
+                # 知らせや話し方が替わる前の間。話す人が替わる間もこの中に入っているので、足し合わせない。
+                pause = voice_notices.quiet_left(quiet_sec, started_at)
+            else:
+                pause = 0.5 if speaker_changed else 0.0
+            if pause > 0:
+                time.sleep(pause)
+
+        if not voice_change:
+            _pause_before_voice()
         if speaker_changed:
             # WHY もう一度見る: 相手の答えの合成は裏で進んでいて、この間に失敗することがある。見ないと、不調の帯が
             # 出た直後に、つなぎが鳴る。
@@ -1401,6 +1435,8 @@ def _run_playback_worker(
                 publish_bubble_fn(character, "pose_change", f"pose: {new_pose}")
                 current_pose_character = character
                 current_pose = new_pose
+        if voice_change:
+            _pause_before_voice()
         # speaking publish → 再生 → クリーンアップ → done_event 通知
         # task["text"] が空文字の場合は speaking publish をスキップする。
         # ask_character の target bridge filler が「テロップを出さず直前の
@@ -2128,6 +2164,7 @@ def run_loop(
                     quiet_sec = voice_notices.quiet_before.get()
                     if quiet_sec is not None:
                         task["quiet_sec"] = quiet_sec  # 不調の知らせ。鳴らす直前に、前の音からの間を空ける
+                    _apply_voice_change(task)  # 答えの途中で話し方が替わる一切れ
                     # Phase 3: done_event があれば task に付与 (ask_character 導入セリフ同期用)
                     try:
                         from .mcp_servers.ask_character import _chunk_done_event_var
