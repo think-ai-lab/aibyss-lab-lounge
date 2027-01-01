@@ -473,7 +473,8 @@ def _build_agent_graph(
     - ToolStrategy (型を道具として渡し、必ずどれかを呼ばせる): ほかのモデル。Gemini 3 より前もこちら
       (道具と API の構造化出力を、1 つの要求で一緒に使えない)
 
-    1 つの応答に「ほかのキャラに聞く」が並んでも、声が重ならないように 1 つずつ動かす (agent_middleware)。
+    1 つの応答に「ほかのキャラに聞く」が並んでも、声が重ならないように 1 つずつ動かす。道具を動かすのは 1 回の返事で
+    3 回まで (どちらも agent_middleware)。
 
     Args:
         provider:        LLM プロバイダ (openai/anthropic/google)
@@ -489,7 +490,7 @@ def _build_agent_graph(
             "langchain (v1+) が必要です。"
             " uv sync --extra llm でインストールしてください。"
         ) from exc
-    from .agent_middleware import one_voice_at_a_time
+    from .agent_middleware import limit_tool_calls, one_voice_at_a_time
 
     # ログ強化 L-2: character_slug を渡して、ツール登録ログにキャラ情報を含める
     # バグ 3 修正: disable_tools を伝播して fallback パスでは ask_character を除外
@@ -521,7 +522,8 @@ def _build_agent_graph(
     )
 
     # WHY bind_tools した LLM を渡さない: create_agent は道具を自分で bind し直すので、先に付けた引数は要求に残らない。
-    middleware: list = [one_voice_at_a_time]
+    # 順番が大事: 回数の上限は内側。見送った「聞く」は、回数に届かない。
+    middleware: list = [one_voice_at_a_time, limit_tool_calls(frozenset(t.name for t in tools))]
     kwargs: dict = {
         "model": _get_llm_for_agent(provider, model),
         "tools": tools,

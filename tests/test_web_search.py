@@ -165,6 +165,8 @@ class TestSearchFailure:
 
     def test_fixed_sentence_says_the_search_did_not_work(self):
         assert "検索できませんでした" in self._fixed()
+        # 次にすることも書く。書かないと、モデルが言葉を変えて何度も探し直す。
+        assert "もう一度は探さずに" in self._fixed()
 
     def test_error_dict_becomes_the_fixed_sentence(self, caplog):
         error = ValueError("Error 401: Unauthorized SECRETBODY")

@@ -1389,7 +1389,8 @@ def _run_collaboration_agent(
     """
     協働先の Agent を組み立てて実行する。
 
-    話し手の Agent (graph._build_agent_graph) と同じ create_agent で作る。違うのは次の 2 つ。
+    話し手の Agent (graph._build_agent_graph) と同じ create_agent で作る。道具を 3 回までにする決まり
+    (agent_middleware.limit_tool_calls) も同じ。違うのは次の 2 つ。
 
     - 道具は検索 (web_search) と記憶 (retrieve_memory) だけ。ask_character は、協働先がさらに聞きに行かないように外す。
       残る道具は声を出さないので、1 つの応答に並んだら同時に動いてよい (1 つずつ動かす決まりは付けない)
@@ -1405,6 +1406,7 @@ def _run_collaboration_agent(
     """
     from langchain.agents import create_agent
 
+    from ..agent_middleware import limit_tool_calls
     from ..graph import (
         _load_mcp_tools,
         _get_llm_for_agent,
@@ -1436,6 +1438,7 @@ def _run_collaboration_agent(
 
     agent = create_agent(
         model=_get_llm_for_agent(provider, model), tools=collab_tools, system_prompt=combined_prompt,
+        middleware=[limit_tool_calls(frozenset(t.name for t in collab_tools))],
     )
 
     # Agent 実行 (BubbleToolCallbackHandler で bubble.update を発行)

@@ -28,6 +28,14 @@ import os
 
 logger = logging.getLogger(__name__)
 
+# 記憶の検索が失敗したときに LLM へ返す固定文。preflight は文の頭で失敗を見分ける (_MEMORY_ERROR_PREFIX)。
+# WHY 例外の文を入れない: 接続先などが混じりうる。LLM が読むと、配信で声になる (web_search と同じ理由)。
+# WHY 次にすることも書く: モデルが言葉を変えて何度も探し直すと、その間キャラが黙る。
+MEMORY_FAILED_TEXT = (
+    "記憶検索でエラーが発生しました。もう一度は探さずに、いま分かっていることで答えてください。"
+    "思い出せないことは、思い出せないと言ってください。"
+)
+
 # ─── セッションコンテキスト (contextvars) ────────────────────────────
 # _generation_node がターンごとにセットし、ツール関数が読む。
 # Agent は道具を別のスレッドで動かすが、呼び出しごとに context が写されるので、ここでセットした値が道具から読める。
@@ -127,7 +135,7 @@ def _retrieve_memory_impl(query: str, top_k: int = 5) -> str:
         docs = retriever.retrieve(query, top_k=rag_top_k)
     except Exception as exc:
         logger.warning("記憶検索失敗: %s", exc)
-        return f"記憶検索でエラーが発生しました: {exc}"
+        return MEMORY_FAILED_TEXT
 
     if not docs:
         logger.info("記憶検索完了: %r → 結果なし", query)

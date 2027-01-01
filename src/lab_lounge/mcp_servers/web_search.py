@@ -40,7 +40,11 @@ logger = logging.getLogger(__name__)
 DEFAULT_TIMEOUT_SEC = 8.0
 
 # 検索できなかったときに LLM へ返す固定文。検索結果のふりをさせない。
-SEARCH_FAILED_TEXT = "検索できませんでした。"
+# WHY 次にすることも書く: 「できませんでした」だけだと、モデルが言葉を変えて何度も探し直し、その間キャラが黙る。
+SEARCH_FAILED_TEXT = (
+    "検索できませんでした。もう一度は探さずに、いま知っていることで答えてください。"
+    "分からないことは、分からないと言ってください。"
+)
 
 # langchain_tavily が HTTP エラーを包む ValueError の書き出し（"Error 401: ..."）。status だけを読む。
 _ERROR_STATUS = re.compile(r"Error (\d{3})\b")

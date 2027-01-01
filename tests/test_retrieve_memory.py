@@ -64,7 +64,19 @@ class TestRetrieveMemoryImpl:
             result = _retrieve_memory_impl("テスト")
 
         assert "エラー" in result
-        assert "C2 接続失敗" in result
+        assert "C2 接続失敗" not in result  # 例外の文は LLM へ渡さない (配信で声になりうる)
+
+    def test_failure_text_is_fixed_and_preflight_recognizes_it(self):
+        """失敗の文は固定で、次にすることも書く。preflight は文の頭で失敗を見分ける。"""
+        from lab_lounge.mcp_servers.retrieve_memory import MEMORY_FAILED_TEXT
+        from lab_lounge.preflight import _MEMORY_ERROR_PREFIX
+
+        with patch("lab_lounge.graph._build_retriever_from_env", side_effect=RuntimeError("redis://secret")):
+            result = _retrieve_memory_impl("テスト")
+
+        assert result == MEMORY_FAILED_TEXT
+        assert MEMORY_FAILED_TEXT.startswith(_MEMORY_ERROR_PREFIX)
+        assert "もう一度は探さずに" in MEMORY_FAILED_TEXT
 
     def test_uses_contextvars_for_stream_id(self):
         """set_retrieval_context で設定した stream_id が retriever に渡ること。"""

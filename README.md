@@ -733,7 +733,7 @@ uv run --frozen --all-extras python -m lab_lounge.stream_record --day 2027-01-05
 - **キャラクター・ルーティング** (`router.py`) — wake hint → 文字列一致 → LLM router（`L2_USE_LLM_ROUTER`）→ default の優先順で担当キャラを決定。「桜が咲いた」や「ミミズ」のように、名前と同じ文字が入ったふだんの言葉は、文字列一致で数えない（言葉の一覧は `characters.py` の `not_calls`）。
 - **挙手制自発介入 / Dispatcher** (`dispatcher.py`) — `bg-continuous` 上で「呼ばれていないが自分の関心領域に触れた」発話に対しキャラが自発的に挙手し、ルカが承認/却下する。発話ごとに「挙がっている手への返事か（「さくらさん、どうぞ」）→ 名前を呼んだ文か → 新しく手を挙げるキャラがいるか」の順に見るので、名前を呼べば本人が答え、ほかのキャラの挙手には変わらない（だれかの応答中に見るのは、手への返事と挙手だけ）。名前が話に出ただけの文では、手を挙げるキャラがいるかも見る（`L2_USE_INTENT_GATE` がオフのときは見分けず、名前があれば呼びかけとする）。状態機械は IDLE / RESPONDING / HANDRAISING。承認/却下/lapse（既定 300 秒）で解消し、`bubble.update`（raisehand 系）と `dispatcher.*` イベントで HUD に可視化。`L2_USE_HANDRAISE` で on/off。
 - **CharacterStatusManager** (`character_status.py`) — 全キャラの内部状態を 7 値（READY / THINKING / TOOL_CALLING / RAISEHAND / RAISEHAND_PROGRESSING / RAISEHAND_READY / TALKING）で一元管理。変化時に `character.status.update` を発行し、V2 の `/status` dashboard が可視化する。
-- **Agent モード / MCP ツール** (`graph.py`, `mcp_servers/`) — `L2_ENABLE_TOOLS=true` で LangGraph の ReAct エージェントが `ask_character`（他キャラへ質問。1 ターンに 2 回まで。3 回目からは相手を呼ばずに返す。LLM が 2 人へ同時に聞こうとしても、声が重ならないように 1 人ずつ動かす）/ `web_search`（Tavily。ニュースのように新しさが大事なときは、LLM が `time_range` で直近の 1 日・1 週間・1 か月・1 年に絞れる）/ `retrieve_memory`（C2 会話メモリ）を呼ぶ。検索は補助なので、`web_search` は 8 秒（`L2_WEB_SEARCH_TIMEOUT_SEC`）で打ち切り、時間切れや API のエラーでは、エラーの本文を渡さずに「検索できませんでした」と返して会話を続ける。
+- **Agent モード / MCP ツール** (`graph.py`, `mcp_servers/`) — `L2_ENABLE_TOOLS=true` で LangGraph の ReAct エージェントが `ask_character`（他キャラへ質問。1 ターンに 2 回まで。3 回目からは相手を呼ばずに返す。LLM が 2 人へ同時に聞こうとしても、声が重ならないように 1 人ずつ動かす）/ `web_search`（Tavily。ニュースのように新しさが大事なときは、LLM が `time_range` で直近の 1 日・1 週間・1 か月・1 年に絞れる）/ `retrieve_memory`（C2 会話メモリ）を呼ぶ。検索は補助なので、`web_search` は 8 秒（`L2_WEB_SEARCH_TIMEOUT_SEC`）で打ち切り、時間切れや API のエラーでは、エラーの本文を渡さずに「検索できませんでした。もう一度は探さずに…」という固定の文を返して会話を続ける（`retrieve_memory` の失敗も同じ形）。道具を動かすのは 1 回の返事で 3 回まで（聞かれた側のキャラも同じ）。4 回めは動かさずに断りの文を返し、それを読んだ後もまだ呼ぶときは、道具なしのフォールバックが答える。
 - **Retriever** (`retriever.py`) — `LocalRetriever`（seed corpus を numpy コサイン類似度で検索）/ `C2Retriever`（C2 の `/retrieve` を HTTP で叩く）/ `CompositeRetriever`（両者を RRF でマージ）。`L2_ENABLE_RAG` / `L2_USE_C2_RETRIEVER` で構成。
 - **フィラー** (`filler.py`) — 「えーっと」等のつなぎ発話を事前生成・キャッシュし、LLM 応答までの沈黙を埋める。VOICEPEAK キャラは emotion 付き。
 - **失敗のときの定型句と劣化の帯** (`filler.py`, `graph.py`, `degradation.py`) — LLM や TTS が失敗しても（課金切れ、429、拒否、出力の打ち切りなど）、API のエラー文や `None` を読み上げず、無音でターンを消さない。提供元が混雑を理由に長く待つよう求めても、60 秒を超える待ちには従わない。代わりにキャラの定型句（`data/filler_phrases/<slug>.txt` の `[degraded]` の節）を話す。定型句は前もって WAV を作っておけば合成せずに鳴る（`scripts/generate_filler_cache.py`）。ただし、話し手の声（irodori と VOICEVOX）だけが作れなかったときは、定型句を鳴らさず、決まった役が知らせる（下の「声が地上に届かないとき」）。失敗の連続は `system.degraded` として V2 の `/status` に赤い帯で出す。
@@ -949,7 +949,7 @@ aibyss-lab-lounge/
     voice_notices.py      # 声の不調の知らせ。文、呼び方の入れ方、LLM で作った文の確かめ、声にするまで、復旧の声
     pipeline.py           # utterance/llm/tts を順に発行
     graph.py              # LangGraph（simple node ｜ ReAct agent）
-    agent_middleware.py   # Agent の道具の動かし方の決まり（ほかのキャラに聞くのは、1 つの応答で 1 人ずつ）
+    agent_middleware.py   # Agent の道具の動かし方の決まり（ほかのキャラに聞くのは 1 人ずつ、道具は 1 回の返事で 3 回まで）
     llm.py / stt.py / tts.py    # LLM / STT / TTS アダプタ（複数プロバイダ）
     llm_routes.py         # GPT を、OpenAI へ直接つなぐか、Azure から呼ぶかを決める
     audio_io.py           # 録音・再生・VAD
