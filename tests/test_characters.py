@@ -3,6 +3,7 @@ test_characters.py — CharacterConfig レジストリのテスト
 """
 
 import dataclasses
+import itertools
 import json
 import re
 
@@ -149,6 +150,49 @@ class TestLoadSystemPrompt:
             text = p.read_text(encoding="utf-8")
             assert '"response"' in text and '"speed"' in text and '"pose"' in text
             assert "ask_character" in text  # 委譲バイアスの実演
+
+
+# ─── 答えの途中で話し方を替える書き方 ──────────────────────────────
+
+
+class TestVoiceChangeRules:
+    """設定文の「途中で話し方を替える（changes）」が、受け取る側 (tts._voice_parts) の決まりと合っているかを見る。
+
+    WHY: 書き方は 4 人に同じ文で書いてある。1 人だけ直し忘れると、その人の声だけが替わらなくなるが、答えの型は
+         正しいままなので、ほかのテストでは気づけない。
+    """
+
+    TITLE = "- **途中で話し方を替える（changes）**: "
+    EXAMPLE = "  - 使いどころの例: "
+
+    def _written(self) -> dict[str, tuple[str, list[str], set[str]]]:
+        """書き方のあるキャラの、(決まりの文, 使いどころの例, 使ってよい立ち絵) を集める。"""
+        found = {}
+        for slug, config in CHARACTER_REGISTRY.items():
+            prompt = load_system_prompt(config)
+            if '"changes"' not in prompt:
+                continue
+            lines = prompt.split(self.TITLE, 1)[1].splitlines()
+            examples = [line for line in itertools.takewhile(lambda line: line.startswith("  "), lines[1:])]
+            found[slug] = lines[0], examples, set(re.search(r'"pose"\s*:\s*"<([\w|]+)>"', prompt)[1].split("|"))
+        return found
+
+    def test_the_rule_is_the_same_for_everyone(self):
+        """決まりの文は全員同じで、替えられる数は、受け取る側の上限と同じ。"""
+        from lab_lounge.tts import _MAX_CHANGES
+        rules = {rule for rule, _, _ in self._written().values()}
+        assert len(rules) <= 1  # 実キャラの設定文が無い環境では 0
+        assert all(f"1 つの答えで {_MAX_CHANGES} つまで" in rule for rule in rules)
+
+    def test_examples_use_what_the_character_can_do(self):
+        """使いどころの例にある立ち絵と速さは、そのキャラの一覧と、速さの決まりの中にある。"""
+        from lab_lounge.tts import SPEED_RANGE
+        for slug, (_, examples, poses) in self._written().items():
+            assert examples and all(line.startswith(self.EXAMPLE) for line in examples), slug
+            for line in examples:
+                named = {word for word in re.findall(r"[a-z_]+", line) if word not in ("speed", "pose")}
+                assert named and named <= poses, (slug, named - poses)
+                assert all(SPEED_RANGE[0] <= int(n) <= SPEED_RANGE[1] for n in re.findall(r"\d+", line)), slug
 
 
 # ─── 答え方のお手本 ─────────────────────────────────────────────────────────

@@ -310,16 +310,16 @@ class TestGetCharacterResponseSchema:
     """
 
     def test_irodori_characters_schema_pose_only(self):
-        """irodori 化したキャラ (mimi/chisame/sakura) は emotion 軸オフ → pose-only スキーマ。
+        """irodori 化したキャラは emotion 軸オフ → pose-only スキーマ。
 
-        途中で話し方を替える欄 (changes) は、設定文に書き方があるちさめだけが、さらに持つ。
+        4 人とも設定文に書き方があるので、途中で話し方を替える欄 (changes) も持つ。
         """
         from lab_lounge.graph import _get_character_response_schema
-        for slug, cls, extra in (("mimi", "MimiResponse", set()), ("chisame", "ChisameResponse", {"changes"}),
-                                 ("sakura", "SakuraResponse", set())):
+        for slug, cls in (("mimi", "MimiResponse"), ("chisame", "ChisameResponse"), ("sakura", "SakuraResponse"),
+                          ("aruka", "ArukaResponse")):
             schema = _get_character_response_schema(slug)
             assert schema.__name__ == cls
-            assert set(schema.model_fields.keys()) == {"response", "speed", "pose"} | extra
+            assert set(schema.model_fields.keys()) == {"response", "speed", "pose", "changes"}
             assert "emotion" not in schema.model_fields
 
     def test_emotion_character_schema_has_emotion_field(self, monkeypatch):

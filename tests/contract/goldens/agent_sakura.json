@@ -40,8 +40,47 @@
         "effort": "<str>",
         "format": {
           "schema": {
+            "$defs": {
+              "SakuraChange": {
+                "additionalProperties": false,
+                "properties": {
+                  "pose": {
+                    "description": "<str>",
+                    "title": "Pose",
+                    "type": "string"
+                  },
+                  "speed": {
+                    "anyOf": [
+                      {
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "<str>",
+                    "title": "Speed"
+                  },
+                  "start": {
+                    "description": "<str>",
+                    "title": "Start",
+                    "type": "string"
+                  }
+                },
+                "title": "SakuraChange",
+                "type": "object"
+              }
+            },
             "additionalProperties": false,
             "properties": {
+              "changes": {
+                "description": "<str>",
+                "items": {
+                  "$ref": "<str>"
+                },
+                "title": "Changes",
+                "type": "array"
+              },
               "pose": {
                 "description": "<str>",
                 "title": "Pose",

@@ -104,7 +104,7 @@ def test_agent_sends_the_table_and_gets_a_structured_reply(agent_env, caplog, mo
 
     result = _run_agent_turn(agent_env, model)
 
-    assert json.loads(result.text) == {"response": "こんにちは", "speed": 100, "pose": "neutral"}
+    assert json.loads(result.text) == {"response": "こんにちは", "speed": 100, "pose": "neutral", "changes": []}
     (sent,) = agent_env.llm.requests_for("anthropic", model)  # 1 回だけ = フォールバックへ流れていない
     _assert_settings(sent.body, model)
     assert sent.body["max_tokens"] == 4096
