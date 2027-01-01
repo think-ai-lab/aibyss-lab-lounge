@@ -61,14 +61,11 @@ class CharacterStatus(str, Enum):
       RAISEHAND:             挙手中 (Phase 0.5-A 系の互換維持用、enum 値として残すが
                              Phase 0.5-D-d 以降の新規コードでは RAISEHAND_PROGRESSING
                              / RAISEHAND_READY を使う)
-      RAISEHAND_PROGRESSING: 挙手中 + BG LLM 推論中 (Phase 0.5-D-d、
-                             Dispatcher._start_handraise で反映)。HUD では「先行思考中」
-                             ローディング表示の根拠 → ルカは approval 早すぎを目で避け
-                             られる。
-      RAISEHAND_READY:       挙手中 + BG LLM 完了済 (Phase 0.5-D-d、
-                             Dispatcher._bg_set_result の bg_completed.set() 直後に反映)。
-                             HUD では「承認待ち (準備完了 ✓)」表示で、ルカが approval
-                             ボタンを押す視覚的タイミング材料。
+      RAISEHAND_PROGRESSING: 挙手した直後 (Dispatcher._start_handraise で反映)。
+                             すぐに RAISEHAND_READY へ進むので、この状態は一瞬で終わる。
+      RAISEHAND_READY:       挙手中で承認待ち (Dispatcher._start_handraise で、
+                             PROGRESSING に続けて反映)。答えは承認されてから作る。
+                             HUD の表示は、ルカが承認するタイミングの目印になる。
       TALKING:               TTS chunk 物理再生中 (run_loop の _on_tts_chunk 第 1
                              chunk + _spawn_handraise_response_playback で反映、
                              _bg_cleanup_pipeline / worker finally で Ready に戻る、

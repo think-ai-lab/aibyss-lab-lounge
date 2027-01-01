@@ -69,8 +69,8 @@ class TestConcurrentCharacterStates:
         # Step 2: 並行で mimi が挙手
         d.on_interjection_candidate("mimi", transcript_snapshot=None)
 
-        # 両キャラの状態が独立に保持されていること (Phase 0.5-D-d-1: bg_runner=None
-        # なので mimi は RAISEHAND_READY、bg_completed 即 set 済の経路)
+        # 両キャラの状態が独立に保持されていること
+        # (mimi は挙手の処理の中で RAISEHAND_READY まで進む)
         assert manager.get_status("chisame") == CharacterStatus.TALKING
         assert manager.get_status("mimi") == CharacterStatus.RAISEHAND_READY
 
@@ -96,8 +96,8 @@ class TestConcurrentCharacterStates:
         # snapshot で全キャラ取得
         snap = manager.get_snapshot()
 
-        # 3 キャラすべて含まれる (Phase 0.5-D-d-1: bg_runner=None なので mimi は
-        # raisehand_ready、bg_completed 即 set 済の経路)
+        # 3 キャラすべて含まれる (mimi は
+        # 挙手の処理の中で raisehand_ready まで進む)
         assert set(snap.keys()) == {"chisame", "mimi", "sakura"}
         assert snap["chisame"]["status"] == "talking"
         assert snap["chisame"]["metadata"]["pose"] == "smile"
@@ -186,7 +186,7 @@ class TestPublishOrder:
         d.on_interjection_candidate("mimi", transcript_snapshot=None)
 
         # 順序 (Phase 0.5-D-d-1): status.update (raisehand_progressing) →
-        # status.update (raisehand_ready, bg_runner=None で即遷移) →
+        # status.update (raisehand_ready, 挙手の処理の中で即遷移) →
         # bubble.update(handraise) → handraise.update
         assert publish_log == [
             "status.update:mimi:raisehand_progressing",

@@ -569,7 +569,6 @@ class TestDispatcherHandraiseUpdate:
                 "target_slug": "mimi",
                 "started_at_age_sec": 12.5,
                 "phrase": "ちょっと、いい?",
-                "bg_completed": False,
                 "trace_id": "11111111-2222-4333-8444-555555555555",
                 "utterance_count_since": 2,
             },
@@ -611,7 +610,7 @@ class TestDispatcherHandraiseUpdate:
 
     def test_payload_contents(self):
         states = [{"target_slug": "mimi", "started_at_age_sec": 1.0,
-                   "phrase": "ねぇ", "bg_completed": False,
+                   "phrase": "ねぇ",
                    "trace_id": "t", "utterance_count_since": 0}]
         cooldowns = {"chisame": {"consecutive_denials": 2,
                                   "cooldown_until_sec_remaining": 0.0,
@@ -636,7 +635,7 @@ class TestDispatcherHandraiseUpdate:
         """events.py は handraise_states / cooldowns の中身に介入せず、そのまま payload に載せる。"""
         # events.py が想定外のキーを足したり消したりしないことを確認
         states = [{"target_slug": "mimi", "extra_field": "xxx",
-                   "started_at_age_sec": 0.0, "phrase": "", "bg_completed": True,
+                   "started_at_age_sec": 0.0, "phrase": "",
                    "trace_id": "", "utterance_count_since": 0}]
         ev = build_dispatcher_handraise_update(
             handraise_states=states, cooldowns={}, **COMMON,

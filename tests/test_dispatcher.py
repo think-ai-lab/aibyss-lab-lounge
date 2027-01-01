@@ -408,14 +408,6 @@ class TestHandraiseStateInit:
         assert s1.cancel_event.is_set()
         assert not s2.cancel_event.is_set()
 
-    def test_bg_completed_independent_per_instance(self):
-        """bg_completed も独立 (default_factory パターン)。"""
-        s1 = HandraiseState(target_slug="mimi", started_at=0.0)
-        s2 = HandraiseState(target_slug="chisame", started_at=0.0)
-        s1.bg_completed.set()
-        assert s1.bg_completed.is_set()
-        assert not s2.bg_completed.is_set()
-
 
 # ─── TestCooldownStateInit (Phase 0.5-A で導入) ───────────────────
 
@@ -497,76 +489,6 @@ class TestDispatcherEnvVarOverride:
         monkeypatch.setenv("L2_HANDRAISE_LAPSE_UTTERANCE_COUNT", "3")
         d = Dispatcher()
         assert d._lapse_utterance_count == 3
-
-    # ─── Phase 0.5-D-e-1: bg_completed timeout 環境変数化 ──────────────
-
-    def test_approval_bg_completed_timeout_default_60s(self, monkeypatch):
-        """L2_APPROVAL_BG_TIMEOUT_SEC 未設定で default 60.0 秒。
-
-        Phase 0.5-D-e-1: 中間実走 11 回目で 30s が構造的に不足することを発見。
-        chisame Gemini (49s) / mimi 多段階 (50-60s) を救済するため 60s に延長。
-        """
-        monkeypatch.delenv("L2_APPROVAL_BG_TIMEOUT_SEC", raising=False)
-        d = Dispatcher()
-        assert d._approval_bg_completed_timeout == 60.0
-
-    def test_approval_bg_completed_timeout_env_override(self, monkeypatch):
-        """L2_APPROVAL_BG_TIMEOUT_SEC で任意秒数に上書きできる。
-
-        配信運用で別 LLM provider 採用時にコード変更なしで調整できるよう、
-        環境変数 override を可能にしている (= D-e-1 設計)。
-        """
-        monkeypatch.setenv("L2_APPROVAL_BG_TIMEOUT_SEC", "90.0")
-        d = Dispatcher()
-        assert d._approval_bg_completed_timeout == 90.0
-
-    def test_approval_bg_completed_timeout_invalid_env_falls_back(self, monkeypatch):
-        """不正値 (= 数値変換不能) では 60.0 にフォールバック。
-
-        配信中断回避優先の設計。warning ログ + default 値で動作継続する。
-        """
-        monkeypatch.setenv("L2_APPROVAL_BG_TIMEOUT_SEC", "not-a-number")
-        d = Dispatcher()
-        assert d._approval_bg_completed_timeout == 60.0
-
-    # ─── Phase 0.5-D-e-4-2: 起動時 timeout 値ログ ───────────────────────
-
-    def test_init_logs_timeout_value(self, monkeypatch, caplog):
-        """Dispatcher 起動時に bg_completed_timeout 値が INFO ログに出る。
-
-        Phase 0.5-D-e-4-2 (= 中間実走 12 検分): 環境変数 typo / 不正値 fallback
-        / 運用ミスでの 30s 戻り等を実走で早期発見できるよう、起動時 1 行だけ
-        現在の解決値 + 環境変数の生値を出す。
-        """
-        import logging as _logging
-        monkeypatch.delenv("L2_APPROVAL_BG_TIMEOUT_SEC", raising=False)
-        caplog.set_level(_logging.INFO, logger="lab_lounge.dispatcher")
-        Dispatcher()
-        matched = [
-            r for r in caplog.records
-            if "bg_completed_timeout=60.0s" in r.message
-            and "(未設定)" in r.message
-        ]
-        assert matched, (
-            f"Dispatcher 設定ログが出ていない: "
-            f"{[r.message for r in caplog.records]}"
-        )
-
-    def test_init_logs_timeout_value_with_env_override(self, monkeypatch, caplog):
-        """環境変数 override 時には override 値が起動時ログに出る。"""
-        import logging as _logging
-        monkeypatch.setenv("L2_APPROVAL_BG_TIMEOUT_SEC", "90")
-        caplog.set_level(_logging.INFO, logger="lab_lounge.dispatcher")
-        Dispatcher()
-        matched = [
-            r for r in caplog.records
-            if "bg_completed_timeout=90.0s" in r.message
-            and "L2_APPROVAL_BG_TIMEOUT_SEC=90" in r.message
-        ]
-        assert matched, (
-            f"override timeout ログが出ていない: "
-            f"{[r.message for r in caplog.records]}"
-        )
 
 
 # ─── Phase 0.5-A 用テストヘルパー ──────────────────────────────────
@@ -706,14 +628,6 @@ class TestDispatcherInterjectionFlow:
         assert trace_id != ""
         assert len(trace_id) == 36  # UUID4 標準形式
 
-    def test_bg_completed_set_in_phase_5(self, monkeypatch):
-        """フェーズ 5 では bg_completed が即座に set されている (no-op placeholder)。"""
-        _patch_filler(monkeypatch, slug="mimi")
-        d = Dispatcher()
-        _patch_lapse_timer(monkeypatch, d)
-        d.on_interjection_candidate("mimi", transcript_snapshot="t")
-        assert d._handraise_states["mimi"].bg_completed.is_set()
-
 
 # ─── TestDispatcherApprovalFlow (Phase 0.5-A) ─────────────────────
 
@@ -789,7 +703,7 @@ class TestDispatcherApprovalFlow:
         self._setup_handraise(monkeypatch, d)
         bubble_calls.clear()  # handraise bubble を捨てて approved だけ確認
         d.on_approval_granted("mimi")
-        # daemon thread の完了を polling で待つ (bg_completed 即 set 済なので 10-20ms)
+        # 承認の続きは裏のスレッドで動くので、終わるまで polling で待つ
         for _ in range(50):
             if len(bubble_calls) >= 1:
                 break
@@ -1564,8 +1478,7 @@ class TestDispatcherHandraisePublish:
         d.on_interjection_candidate("mimi", transcript_snapshot="t")
         d.on_approval_granted("mimi")
         # Phase 0.5-D-d-2: on_approval_granted が daemon thread 化されたため、
-        # _approve_after_bg_complete 完了 (= 2 回目の publish) を polling で待つ。
-        # bg_runner=None で bg_completed 即 set 済なので 10-20ms で抜ける。
+        # _finish_approval 完了 (= 2 回目の publish) を polling で待つ。
         for _ in range(50):
             if len(calls) >= 2:
                 break
@@ -1975,21 +1888,15 @@ class TestDispatcherStatusManager:
         assert d._status_manager is None
 
     def test_start_handraise_sets_raisehand_progressing(self, monkeypatch):
-        """_start_handraise で RAISEHAND_PROGRESSING が反映される (Phase 0.5-D-d-1)。
+        """_start_handraise は RAISEHAND_PROGRESSING に続けて RAISEHAND_READY を反映する。
 
-        bg_runner=None の場合、bg_completed が即 set 済になり、_start_handraise の
-        末尾で RAISEHAND_PROGRESSING → RAISEHAND_READY への即時遷移が走る (= 構造的に
-        テスト経路 / 起動失敗時のフォールバック経路を維持)。本テストは bg_runner=None で
-        最終状態が RAISEHAND_READY になることを確認する (= 旧テストの RAISEHAND 期待値
-        の置換、5 → 7 値拡張)。
-
-        実 BG LLM 経路 (= bg_runner 注入で bg_completed が _bg_set_result まで未 set)
-        の挙動は test_bg_set_result_transitions_to_raisehand_ready で別途検証する。
+        本テストは最終状態が RAISEHAND_READY になることを確認する (遷移の順番は
+        test_callback_fires_on_raisehand_to_ready で確認する)。
         """
         manager = CharacterStatusManager()
         d = self._make_dispatcher(manager, monkeypatch)
         d.on_interjection_candidate("mimi", transcript_snapshot=None)
-        # bg_runner=None なので bg_completed 即 set 済 → 最終状態は RAISEHAND_READY
+        # 挙手の処理の中で READY まで進むので、待たずに確認できる
         assert manager.get_status("mimi") == CharacterStatus.RAISEHAND_READY
 
     def test_approval_granted_resets_to_ready(self, monkeypatch):
@@ -1999,7 +1906,7 @@ class TestDispatcherStatusManager:
         d.on_interjection_candidate("mimi", transcript_snapshot=None)
         d.on_approval_granted("mimi")
         # Phase 0.5-D-d-2: daemon thread 完了 (= READY 反映) を polling で待つ。
-        # bg_runner=None で bg_completed 即 set 済なので 10-20ms で抜ける。
+        # 承認の続きは裏のスレッドで動くので、終わるまで待つ。
         for _ in range(50):
             if manager.get_status("mimi") == CharacterStatus.READY:
                 break
@@ -2027,9 +1934,8 @@ class TestDispatcherStatusManager:
     def test_callback_fires_on_raisehand_to_ready(self, monkeypatch):
         """Manager の on_status_changed callback が遷移で発火する (metadata=None)。
 
-        Phase 0.5-D-d-1: bg_runner=None の場合、bg_completed 即 set 済で
-        RAISEHAND_PROGRESSING → RAISEHAND_READY への即時遷移が走るため、callback は
-        3 回発火する (ready → raisehand_progressing → raisehand_ready → ready)。
+        挙手の処理で RAISEHAND_PROGRESSING → RAISEHAND_READY と続けて遷移するため、
+        承認まで含めて callback は 3 回発火する (ready → raisehand_progressing → raisehand_ready → ready)。
         """
         callback = MagicMock()
         manager = CharacterStatusManager(on_status_changed=callback)
@@ -2038,14 +1944,14 @@ class TestDispatcherStatusManager:
         d.on_approval_granted("mimi")
         # Phase 0.5-D-d-2: on_approval_granted が daemon thread 化されたため、
         # 3 回目の callback (= raisehand_ready → ready) を polling で待つ。
-        # bg_runner=None で bg_completed 即 set 済なので 10-20ms で抜ける。
+        # 承認の続きは裏のスレッドで動くので、終わるまで待つ。
         for _ in range(50):
             if callback.call_count >= 3:
                 break
             time.sleep(0.01)
         # 3 回 callback 発火 (Phase 0.5-D-d-1):
         #   ready → raisehand_progressing
-        #   raisehand_progressing → raisehand_ready (bg_completed 即 set 済)
+        #   raisehand_progressing → raisehand_ready (挙手の処理の中で続けて)
         #   raisehand_ready → ready (承認時)
         assert callback.call_count == 3
         first_call = callback.call_args_list[0]
@@ -2111,20 +2017,18 @@ class TestDispatcherStatusManager:
 
         d.on_interjection_candidate("mimi", transcript_snapshot=None)
 
-        # 期待: RAISEHAND_PROGRESSING → RAISEHAND_READY に遷移 (Phase 0.5-D-d-1、
-        # bg_runner=None なので bg_completed 即 set 済 → 即遷移、β-3-3 ガード未抵触)
+        # 期待: RAISEHAND_PROGRESSING → RAISEHAND_READY に遷移
+        # (talking ではないので、挙手を除外するガードには当たらない)
         assert manager.get_status("mimi") == CharacterStatus.RAISEHAND_READY
         assert "mimi" in d._handraise_states
 
     # ─── Phase 0.5-D-d-2: daemon thread + on_approval_progressing テスト ────
 
-    def test_approval_granted_bg_completed_already_set_runs_synchronously(self, monkeypatch):
-        """bg_completed 即 set 済 (= bg_runner=None) で on_approval_granted を呼ぶと、
-        daemon thread の wait は即 return → state pop 即実行 (Phase 0.5-D-d-2)。
+    def test_approval_granted_removes_state_in_background_thread(self, monkeypatch):
+        """on_approval_granted のあと、裏のスレッドで挙手状態が取り除かれる。
 
-        既存テスト (test_granted_removes_state 等) と同じシナリオだが、daemon thread
-        化されたことを polling pattern で明示的に検証する。bg_completed.wait() は即
-        return するため、polling は通常 10-20ms で抜ける。
+        test_granted_removes_state と同じ流れだが、承認の続きが別のスレッドで動くことを
+        前提に、終わるまで polling で待って確認する。
         """
         manager = CharacterStatusManager()
         d = self._make_dispatcher(manager, monkeypatch)

@@ -420,14 +420,15 @@ def build_dispatcher_handraise_update(
                             {"target_slug": str,
                              "started_at_age_sec": float,
                              "phrase": str,
-                             "bg_completed": bool,
-                             "trace_id": str,
-                             "utterance_count_since": int}
+                             "se_pending": bool,
+                             "utterance_count_since": int,
+                             "trace_id": str}
                           (events.py は中身に介入せず、payload にそのまま載せる)
         cooldowns:        slug → cooldown 状態の dict。各値は次を含む想定:
-                            {"consecutive_denials": int,
-                             "cooldown_until_sec_remaining": float,
+                            {"cooldown_until": float,
+                             "consecutive_denials": int,
                              "threshold_multiplier": float}
+                          cooldown_until は L2 の time.monotonic() の時刻で、残りの秒数ではない。
                           Phase 0.5-A は threshold_multiplier=1.0 固定で発行する。
     """
     event: dict[str, Any] = {

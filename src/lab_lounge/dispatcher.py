@@ -171,8 +171,6 @@ class HandraiseState:
       started_at:            time.monotonic() 基準の開始時刻 (HUD 表示用 age 算出)
       transcript_snapshot:   挙手判定時の TranscriptBuffer snapshot (承認時 replay 経路に渡す)
       cancel_event:          却下/lapse 時に set (= 既存の cleanup シグナル経路維持)
-      bg_completed:          F-4-d 以降は _start_handraise で即時 set されるため、
-                             承認時 wait は実質 no-op (= 環境変数 timeout 維持の整合のみ)
       phrase:                bubble.text 用、handraise wav と同じテキスト
       phrase_path:           handraise wav パス
       se_pending:            応答中なら True (= on_pipeline_complete 後 release 発火)
@@ -185,7 +183,6 @@ class HandraiseState:
     started_at: float
     transcript_snapshot: Any = None         # TranscriptBuffer (循環 import 回避で Any)
     cancel_event: threading.Event = field(default_factory=threading.Event)
-    bg_completed: threading.Event = field(default_factory=threading.Event)
     phrase: str = ""
     phrase_path: Path | None = None
     se_pending: bool = False
@@ -326,19 +323,6 @@ class Dispatcher:
         self._status_manager = status_manager
         self._max_events = max_events
         self._max_age_sec = max_age_sec
-        # 承認されたあと、答えの用意ができた合図 (HandraiseState.bg_completed) を待つ上限 (秒)。
-        # WHY いまは待たない: 手が挙がると同時に、裏で答えを作り始めていたころの設定 (そのころのモデルは、答えに
-        # 50〜60 秒かかることがあった)。いまは、承認のあとに呼びかけと同じ道で作るので、合図は手が挙がった時点で
-        # 立っている。値を変えても、動きは変わらない。数でない値は 60 として扱う (この設定で配信を止めない)。
-        _bg_timeout_raw = os.environ.get("L2_APPROVAL_BG_TIMEOUT_SEC", "60.0")
-        try:
-            self._approval_bg_completed_timeout: float = float(_bg_timeout_raw)
-        except ValueError:
-            logger.warning(
-                "L2_APPROVAL_BG_TIMEOUT_SEC=%r は数値ではないため 60.0 にフォールバックします",
-                _bg_timeout_raw,
-            )
-            self._approval_bg_completed_timeout = 60.0
 
         # Phase 0.5-A: 挙手機能の設定 (環境変数から 1 回だけ読み込む)
         # テストでは monkeypatch.setenv した後に Dispatcher() を生成すれば反映される
@@ -346,16 +330,6 @@ class Dispatcher:
         self._use_handraise: bool = cfg["use_handraise"]
         self._lapse_sec: float = cfg["lapse_sec"]
         self._lapse_utterance_count: int = cfg["lapse_utterance_count"]
-
-        # Phase 0.5-D-e-4-2 (= 中間実走 12 検分):
-        # 起動時に解決された timeout 値 + 環境変数の生値を INFO 出力。
-        # 環境変数 typo / 不正値 fallback / 運用ミスでの 30s 戻り等を実走で
-        # 早期発見できるようにする (= 起動時 1 行だけ出して noise を抑える)。
-        logger.info(
-            "Dispatcher 設定: bg_completed_timeout=%.1fs (env L2_APPROVAL_BG_TIMEOUT_SEC=%s)",
-            self._approval_bg_completed_timeout,
-            os.environ.get("L2_APPROVAL_BG_TIMEOUT_SEC", "(未設定)"),
-        )
 
     # ─── 状態取得 (テスト・デバッグ用) ────────────────────────────────
 
@@ -682,9 +656,6 @@ class Dispatcher:
     #   4. on_approval_denied():  却下音声 → 状態解除 + cooldown 加算 + bubble denied
     #   5. on_lapse_timeout():    時間/utterance lapse → 状態解除 + bubble lapsed
     #
-    # フェーズ 5 では bg_thread = None / bg_completed.set() 即時呼び (no-op)。
-    # フェーズ 7 で BG LLM 本体 + handraise wav 再生を組み込む。
-    #
     # 関連 Notion: 346e38612fe88190a79cd07c0d9c1484
     # ──────────────────────────────────────────────────────────
 
@@ -843,9 +814,8 @@ class Dispatcher:
 
         冪等性: target_slug が既に handraising 中なら no-op。
 
-        F-4-d で旧 BG LLM 起動経路 (= bg_runner) を完全廃止。`state.bg_completed.set()`
-        を即時呼び、承認時の wait は no-op で即 return → `on_approval_replay` (案 R)
-        で callout 経路に統合される。
+        挙手の時点では答えを作らない。承認されてから ``on_approval_replay`` (案 R) で、
+        呼びかけと同じ経路を通して作る。
 
         bubble.update(handraise) は ttl_ms=None で発行 (承認/却下/lapse まで保持)。
         ``on_handraise_started`` callback は Lock 解除後に発火し、run_loop が
@@ -892,9 +862,6 @@ class Dispatcher:
                 # (フェーズ 7: on_pipeline_complete で release callback を発火する経路)
                 se_pending=(self._state == DispatcherState.RESPONDING),
             )
-            # F-4-d で旧 bg_runner 経路廃止 (案 R = `on_approval_replay`)。bg_completed
-            # を即時 set して承認時の wait を即 return させ、callout 経路に統合する。
-            state.bg_completed.set()
             # lapse_timer 起動 (委譲メソッド経由でテスト容易性確保)
             state.lapse_timer = self._create_lapse_timer(target_slug, self._lapse_sec)
             state.lapse_timer.start()
@@ -908,15 +875,13 @@ class Dispatcher:
         # publish 順序: status.update → bubble.update(handraise) → handraise.update。
         # HUD 側は status.update を先に観察してから bubble の詳細を処理する流れと整合。
         #
-        # Phase 0.5-D-d-1: RAISEHAND_PROGRESSING → RAISEHAND_READY 遷移。
-        # F-4-d で bg_runner 経路廃止 → bg_completed は常に即 set 済のため、
-        # PROGRESSING の直後に READY も反映する (= 「PROGRESSING → READY」の自然遷移を
-        # 維持、HUD で「準備完了」表示に進める)。
+        # RAISEHAND_PROGRESSING → RAISEHAND_READY の順で続けて反映する。
+        # 挙手の時点で待つ準備は無いが、HUD が受け取る状態の順番を保ち、
+        # 「準備完了」の表示まで進める。
         if self._status_manager is not None:
             self._status_manager.set_status(
                 target_slug, CharacterStatus.RAISEHAND_PROGRESSING,
             )
-            # bg_completed は _start_handraise 内で常に即 set 済 → READY 反映
             self._status_manager.set_status(
                 target_slug, CharacterStatus.RAISEHAND_READY,
             )
@@ -958,52 +923,37 @@ class Dispatcher:
                          応答の経路へ渡す
 
         handraising 状態を解除し、cooldown の consecutive_denials をリセット。
-        実際の TTS / 再生 + bubble.update("answering") はフェーズ 7 で run_loop が
-        引き取る (BG LLM 結果 or 最新 buffer での再生成と TTS 開始タイミングを
-        同期させるため、dispatcher 側では bubble の next step を発行しない)。
+        答えの生成と再生は run_loop の役目。dispatcher は挙手状態を取り除いたあと、
+        ``on_approval_replay`` (案 R) callback で run_loop に引き渡し、run_loop は
+        呼びかけと同じ ``run_pipeline`` で答えを作る。
 
-        Phase 0.5-A フェーズ 7 → F-4-d/f-2 で簡素化: state pop + transcript_snapshot
-        抽出 → Lock 解除後に ``on_approval_replay`` (案 R) callback で run_loop に
-        引き渡す。run_loop は callout 経路と同じ ``run_pipeline`` で承認応答を生成する。
-
-        【daemon thread 化 (Phase 0.5-D-d-2)】
-        本メソッドは daemon thread 内で ``_approve_after_bg_complete`` を呼ぶ設計を
-        維持 (= wake_event 処理スレッドのブロック回避)。F-4-d で bg_runner 廃止に
-        伴い ``bg_completed`` は常に即 set 済 → wait() は即 return する。
-        ``_approval_bg_completed_timeout`` は環境変数 (`L2_APPROVAL_BG_TIMEOUT_SEC`)
-        との後方互換維持のため残してあるが、実質 no-op。
+        【裏のスレッドで続きを行う理由】
+        このメソッドは wake_event を処理するスレッドから呼ばれる。承認の続き
+        (状態の更新や callback の呼び出し) でそのスレッドを止めないように、
+        ``_finish_approval`` は daemon thread で実行する。そのため、本メソッドから
+        戻った時点では、まだ状態が解除されていないことがある。
         """
         if not self._use_handraise:
             return
         with self._lock:
-            state = self._handraise_states.get(target_slug)
-            if state is None:
+            if target_slug not in self._handraise_states:
                 return  # 冪等 (既に granted/denied/lapse 済)
-            bg_completed_event = state.bg_completed
-
-        # F-4-f-2: progressing 経路 + on_approval_progressing 廃止 (= bg_runner も
-        # _start_handraise で即 set されるため bg_completed_event は wait() で即 return)。
-        # bg_completed_event は下の wait() で使うため残す。
-        timeout_sec = self._approval_bg_completed_timeout
-
-        def _wait_and_approve() -> None:
-            bg_completed_event.wait(timeout=timeout_sec)
-            self._approve_after_bg_complete(target_slug, said)
 
         threading.Thread(
-            target=_wait_and_approve,
+            target=self._finish_approval,
+            args=(target_slug, said),
             name=f"approval-wait-{target_slug}",
             daemon=True,
         ).start()
 
-    def _approve_after_bg_complete(self, target_slug: str, said: str = "") -> None:
-        """bg_completed.wait 完了後の本処理 (Phase 0.5-D-d-2 → F-4-f-2 で簡素化)。
+    def _finish_approval(self, target_slug: str, said: str = "") -> None:
+        """承認の続きを行う (``on_approval_granted`` が起こすスレッドで動く)。
 
         state pop + cancel_event.set + cooldown reset + READY 反映 +
         handraise.update publish + on_approval_replay callback 発火を行う。
 
-        ``state is None`` の場合は冪等 no-op (= wait 中に granted/denied/lapse が別
-        経路で発生した場合の race ガード)。
+        ``state is None`` の場合は冪等 no-op (= スレッドが動き出す前に、別の経路で
+        granted/denied/lapse が済んでいた場合の race ガード)。
 
         F-4-f-2 で `on_handraise_approved` 経路 + `bg_result` 抽出を完全削除。
         承認時の応答経路は `on_approval_replay` (案 R) が唯一の経路。
@@ -1012,7 +962,7 @@ class Dispatcher:
         with self._lock:
             state = self._handraise_states.get(target_slug)
             if state is None:
-                return  # 冪等 (wait 中に別経路で削除された)
+                return  # 冪等 (先に別の経路で削除された)
             state.cancel_event.set()  # BG LLM ベストエフォート cleanup
             if state.lapse_timer is not None:
                 state.lapse_timer.cancel()
