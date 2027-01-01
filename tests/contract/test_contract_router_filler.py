@@ -8,8 +8,7 @@ finish_reason）をログに出し、2 回続くと V2 の帯（router_none / fi
 偽の LLM サーバへ向けて、次の 2 種類を確かめる。
 
 - 挙動のテスト: 今の正常な結果が出る。SDK の更新で壊れたら赤くなる
-- 方針のテスト: 送ってはいけないものを送らない、壊れた応答で黙らない。直すまで xfail(strict) にする。
-  reason には finding ID と直す中身を書く。直した commit で XPASS になって落ちるので、印を外し忘れない
+- 方針のテスト: 送ってはいけないものを送らない、壊れた応答で黙らない
 
 1 つのテストで router と filler の両方を呼ぶ。WHY: 2 つは同じ形の分岐（モデル名でプロバイダを選び、
 同じ読み方で本文を取り出す）で、SDK の更新は両方に同時に効く。どちらが外れたかは assert の文面で分かる。
@@ -39,13 +38,16 @@ _PROVIDERS: dict[str, dict[str, Any]] = {
         "max_out": lambda body: body["max_completion_tokens"],
     },
     "google": {
-        "model": "gemini-3.1-flash-lite",
+        "model": "gemini-3.5-flash-lite",
         # google-genai は設定を generationConfig にまとめ、名前を camelCase にして送る。
         "max_out": lambda body: body["generationConfig"]["maxOutputTokens"],
     },
 }
 
 _LOGGERS = {"router": "lab_lounge.router", "filler": "lab_lounge.filler"}
+
+# 答えの選び方の設定（送ってはいけないもの）。topP と topK は、google-genai が送るときの名前。
+_SAMPLING_KEYS = frozenset({"temperature", "top_p", "top_k", "topP", "topK"})
 
 
 def _call_both(model: str) -> dict[str, str | None]:
@@ -89,7 +91,7 @@ def test_normal_reply_is_returned(fake_llm, provider):
 
     WHY 大文字と空白を混ぜる: router の後段は slug と完全一致で比べるので、strip と lower を SDK の
     応答のどこに掛けるか（本文の取り出し方）まで、この結果で確かめられる。
-    Anthropic のこのテストは、SDK が temperature を受け付けなくなったとき（CL-01）に赤くなる要でもある。
+    SDK が、渡している引数を受け付けなくなったときも、ここが赤くなる（例外が None に変わるので、答えが出ない）。
     """
     spec = _PROVIDERS[provider]
     fake_llm.scene(provider, "ok", text="  Mimi\n")
@@ -176,18 +178,23 @@ def test_anthropic_refusal_logs_stop_reason(fake_llm, caplog):
     _assert_silent_none_is_explained(_call_both(_PROVIDERS["anthropic"]["model"]), caplog, "stop_reason=refusal")
 
 
-@pytest.mark.xfail(
-    raises=AssertionError,
-    reason="CL-01: Anthropic へ temperature を送っている。新しい API と SDK は受け付けないので、送らない",
-)
-def test_anthropic_does_not_send_temperature(fake_llm):
-    """Anthropic への要求に temperature を入れない。"""
-    results = _call_both(_PROVIDERS["anthropic"]["model"])
+@pytest.mark.parametrize("provider", list(_PROVIDERS))
+def test_no_sampling_settings_are_sent(fake_llm, provider):
+    """どの提供元への要求にも、temperature、top_p、top_k を入れない（CL-01）。
 
-    sent = fake_llm.requests_for("anthropic")
+    WHY 3 社とも見る: router と filler のモデルは、環境変数と characters.py の 1 行で、ほかの提供元へ替えられる。
+         新しい世代のモデルは、この 3 つを 400 で断るか、無視する。断られても None になるだけで声は止まらないので、
+         送っていることに配信では気づけない。
+    """
+    results = _call_both(_PROVIDERS[provider]["model"])
+
+    sent = fake_llm.requests_for(provider)
     assert len(sent) == 2, f"要求の数: {[r.path for r in fake_llm.requests]} / 結果: {results}"
     for which, req in zip(_LOGGERS, sent):
-        assert "temperature" not in req.body, f"{which}: temperature={req.body['temperature']!r}"
+        # google-genai だけは、設定を generationConfig の中へ、名前を camelCase にして入れる。
+        settings = {**req.body, **req.body.get("generationConfig", {})}
+        found = {key: value for key, value in settings.items() if key in _SAMPLING_KEYS}
+        assert not found, f"{which}: {found}"
 
 
 def test_openai_empty_length_logs_finish_reason(fake_llm, caplog):

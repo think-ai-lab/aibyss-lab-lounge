@@ -88,8 +88,8 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 # 1 グループで流す回数の既定。WHY 30: p90 を 3 件目に見られる最小の数。これ未満では最大と区別がつかない。
 DEFAULT_N = 30
 
-# filler を測るキャラ。filler_model がキャラごとに違う（gpt-5.4-mini、gemini-3.1-flash-lite、claude-haiku-4-5、
-# 既定の gpt-5.4-nano）ので、4 社のモデルがそろう。
+# filler を測るキャラ。つなぎのモデルがキャラごとに違う（gpt-5.4-mini、gemini-3.5-flash-lite、claude-haiku-4-5、
+# gpt-6-luna）ので、3 社のモデルがそろう。
 FILLER_CHARACTERS = ("mimi", "chisame", "sakura", "octamaid")
 
 # {other}（別のパネリストの呼びかけ）の相手。キャラごとに固定にして、回をまたいで同じ入力にする。
@@ -102,7 +102,7 @@ _SDKS = ("anthropic", "openai", "google-genai", "langchain-anthropic", "langchai
          "langchain-google-genai", "langgraph", "httpx", "httpx2")
 _PLACEHOLDER = re.compile(r"\{([^{}]*)\}")
 _ENV_IN_META = ("L2_LLM_ROUTER_MODEL", "L2_INTENT_GATE_MODEL", "L2_LLM_FILLER_MODEL", "L2_LLM_MAX_RETRIES",
-                "L2_ROUTER_LLM_TIMEOUT_SEC", "L2_LLM_MAX_OUTPUT_TOKENS")
+                "L2_ROUTER_LLM_TIMEOUT_SEC", "L2_LLM_MAX_OUTPUT_TOKENS", "L2_AZURE_MODELS")
 
 
 def measure_sets_dir() -> Path:
@@ -545,11 +545,9 @@ def print_summary(name: str, summary: dict[str, Any]) -> None:
 def raw_meta(label: str, args: argparse.Namespace, *, pools: dict[str, int], inputs_sha: str) -> dict[str, Any]:
     """raw の meta。値は設定と版と数だけ（本文なし）。"""
     from .characters import get_character
+    from .filler import effective_filler_model
 
-    filler_models = {}
-    for slug in FILLER_CHARACTERS:
-        char = get_character(slug)
-        filler_models[slug] = char.filler_model or os.environ.get("L2_LLM_FILLER_MODEL", "gpt-5.4-nano")
+    filler_models = {slug: effective_filler_model(get_character(slug)) for slug in FILLER_CHARACTERS}
     return {
         "tool": "raw", "label": label, "started": datetime.now(UTC).isoformat(timespec="seconds"),
         "commit": git_commit(), "uv_lock_sha": file_sha(_REPO_ROOT / "uv.lock"), "sdk": sdk_versions(),
@@ -712,7 +710,8 @@ _CANNED_BASE = ("深海には光がほとんど届かず、多くの生き物が
 
 # meta に値を残す環境変数（Agent の組み立てと時間に効くもの）。
 _AGENT_ENV_IN_META = (*_ENV_IN_META, "L2_ENABLE_TOOLS", "L2_ENABLE_RAG", "L2_AGENT_INVOKE_TIMEOUT_SEC",
-                      "L2_AGENT_RECURSION_LIMIT", "L2_LLM_REASONING_EFFORT", "L2_LLM_TIMEOUT_SEC")
+                      "L2_AGENT_RECURSION_LIMIT", "L2_LLM_REASONING_EFFORT", "L2_LLM_TIMEOUT_SEC",
+                      "L2_PROMPT_CACHE_TTL")
 
 _TOOL_NAME_OK = re.compile(r"[A-Za-z0-9_\-]{1,64}")
 

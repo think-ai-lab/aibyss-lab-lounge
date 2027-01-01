@@ -281,7 +281,8 @@ class Dispatcher:
                 None 時は通知スキップ (= 後方互換、Phase 0.5-A 以前と同じ挙動)。
             on_approval_replay: 承認 (``on_approval_granted``) 時に呼ばれる callback
                 (Phase 0.5-F-1 で導入、F-3 で wiring されて以降は唯一の承認経路)。引数
-                ``(target_slug, transcript_snapshot)``。run_loop は内部で
+                ``(target_slug, transcript_snapshot)``。後ろは、挙手したときの話に、
+                そのあとの話 (承認の発話まで) を足した文字列。run_loop は内部で
                 ``dispatcher.on_wake_detected(WakeWordResult(transcript=...))`` を
                 呼んで callout 経路と統合する想定。None 時は承認時に no-op (= 後方互換)。
             status_manager: 全キャラのステータス (Ready/Thinking/ToolCalling/Raisehand/
@@ -325,23 +326,10 @@ class Dispatcher:
         self._status_manager = status_manager
         self._max_events = max_events
         self._max_age_sec = max_age_sec
-        # Phase 0.5-D-e-1 (= 中間実走 11 回目修正、timeout 30s 不足対処):
-        # bg_completed.wait の timeout 値 (秒)。テスト時には monkeypatch で
-        # 0.1s 等に短縮して時間効率を保つ。
-        #
-        # 【WHY: 30s → 60s に延長】
-        # 中間実走 11 回目で観察された実測レイテンシ:
-        #   - chisame 単段 (Gemini gemini-3.1-pro-preview): 49 秒
-        #   - mimi 多段階 ask_character ×2 (gpt-5.5): 50-60 秒
-        # 30s では構造的に間に合わず、毎回 fallback パスへ落ち、buffer drain で
-        # mimi 導入セリフ + bridge filler + chisame chunk 1 が破棄される。
-        # 60s に延長することで多段階 / Gemini を救済 (= bg_result=ready 確率向上)。
-        #
-        # 【環境変数 L2_APPROVAL_BG_TIMEOUT_SEC で override 可能】
-        # 配信運用で動的調整できるよう環境変数化。別キャラ追加 / 別 LLM 採用時に
-        # コード変更なしで調整できる柔軟性を確保。値は Dispatcher() 生成時に
-        # 評価されるため、配信開始時には決定する。
-        # 不正値 (= 数値変換不能) は 60.0 にフォールバック (= 配信中断回避優先)。
+        # 承認されたあと、答えの用意ができた合図 (HandraiseState.bg_completed) を待つ上限 (秒)。
+        # WHY いまは待たない: 手が挙がると同時に、裏で答えを作り始めていたころの設定 (そのころのモデルは、答えに
+        # 50〜60 秒かかることがあった)。いまは、承認のあとに呼びかけと同じ道で作るので、合図は手が挙がった時点で
+        # 立っている。値を変えても、動きは変わらない。数でない値は 60 として扱う (この設定で配信を止めない)。
         _bg_timeout_raw = os.environ.get("L2_APPROVAL_BG_TIMEOUT_SEC", "60.0")
         try:
             self._approval_bg_completed_timeout: float = float(_bg_timeout_raw)
@@ -686,7 +674,8 @@ class Dispatcher:
     # 挙手フロー:
     #   1. on_segment_added(): BG Listener が segment 追加時に呼ぶ (フェーズ 6 で接続)
     #      - handraising キャラがあれば check_approval を試す
-    #      - 該当なし or なければ check_intent (interjection_candidate モード)
+    #      - 名前を呼んだ文なら、挙手の判定をしない (呼ばれた本人が答える)
+    #      - どちらでもなければ check_intent (interjection_candidate モード)
     #      - 結果に応じて on_interjection_candidate / on_approval_*
     #   2. on_interjection_candidate(): _start_handraise() を呼んで挙手状態を作る
     #   3. on_approval_granted(): 承認音声 → 状態解除 + cooldown リセット
@@ -703,6 +692,8 @@ class Dispatcher:
         self,
         segment: Any,            # TranscriptSegment (循環 import 回避で Any)
         buffer_full_text: str,
+        *,
+        is_call: Callable[[], bool] | None = None,
     ) -> bool:
         """BG Listener から segment 追加時に呼ばれる callback (Phase 0.5-A)。
 
@@ -715,28 +706,37 @@ class Dispatcher:
           2. handraising キャラあり → ``check_approval`` を試す
              - granted/denied なら on_approval_granted/denied を呼ぶ
              - None (関係ない発話) → utterance_count_since 加算 (lapse 判定)
-          3. 上記で確定しなければ ``check_intent(text, character_slug=None)`` で
+          3. 名前を呼んだ文 (``is_call()`` が True) なら、呼ばれた本人が答えるので、
+             挙手の判定をせずに False を返す
+          4. 上記で確定しなければ ``check_intent(text, character_slug=None)`` で
              interjection_candidate 判定を試す
              - interjection_candidate なら on_interjection_candidate を呼ぶ
 
         Args:
             segment:           TranscriptSegment (現状未使用、フェーズ 7 で
                               segment.text などを使う可能性あり)
-            buffer_full_text:  TranscriptBuffer.full_text() (LLM 判定対象テキスト)
+            buffer_full_text:  TranscriptBuffer.full_text() (LLM 判定対象テキスト)。承認のときは、
+                              挙手したときの話の後ろに足して、本人にも渡す
+            is_call:           この発話が、キャラクターへの呼びかけかを返す関数 (LLM を
+                              使うので、要るときに 1 回だけ呼ぶ)。応答中と、名前の無い
+                              発話では None で、呼びかけかどうかを見ない
 
         Returns:
             bool: True=本 segment を「挙手系処理として確定的に消費」した。
-                  Listener 側で ``_evaluate_wake`` を skip して wake_event 経路への
+                  Listener 側は、同じ発話を呼びかけとしては扱わず、wake_event 経路への
                   二重発火を防止する (= 案 W'-2)。
 
                   True を返す経路:
                     - granted: check_approval が承認 (= 「(キャラ名)、どうぞ」)
                     - denied:  check_approval が却下 (= 「いや、いいわ」)
                     - 自動 lapse 発火: 今回の発話で utterance_count が閾値到達
+                      (呼びかけを除く)
                     - interjection_candidate 新規挙手確定
 
                   False を返す経路:
                     - 機能 off (= L2_USE_HANDRAISE=false)
+                    - 名前を呼んだ文。同じ発話で手が下がった (lapse) ときも False。
+                      True にすると、呼びかけが消えて、だれも答えない
                     - handraising キャラあり / approval=None / lapse 発火なし
                       (= +1 加算のみ。自然な雑談中に名前呼びで別ターンを発火させたい)
                     - interjection_candidate 既存の slug への重複 (= 冪等 no-op、
@@ -747,7 +747,7 @@ class Dispatcher:
               snappy-bentley 実走で観察された 3 重発火パターンでは、ルカが
               「さくらさん、どうぞ」と発話した瞬間、その同一 segment が:
                 (a) 本関数で check_approval=granted → on_approval_granted 呼出
-                (b) 同時に Listener._evaluate_wake → router.route(name_hint=sakura)
+                (b) 同時に Listener の呼びかけの判定 → router.route(name_hint=sakura)
                     → wake_event_queue 投入 → run_loop の (3) 通常応答ターン発火
               という二重消費を起こしていた。Dispatcher が「発話を一意に解釈して
               状態遷移を行った」segment と、「Dispatcher が触らなかった」segment を
@@ -771,7 +771,11 @@ class Dispatcher:
             approval = _router.check_approval(buffer_full_text, candidate_slugs)
             if approval is not None:
                 if approval.granted:
-                    self.on_approval_granted(approval.target_slug)
+                    # WHY 挙手のあとの話も渡す: 「ちさめさん、これを初めての人に整理して伝えて」のように、新しい
+                    #     お願いで取り上げることがある。挙手したときの話だけを渡すと、お願いが本人に届かない。
+                    # WHY この発話だけでなくバッファの全文: 間を置いて話すと、お願いと「ちさめさん、どうぞ」が別の
+                    #     発話に分かれる。バッファは挙手のときに空になるので、挙手したときの話とは重ならない。
+                    self.on_approval_granted(approval.target_slug, said=buffer_full_text)
                 else:
                     self.on_approval_denied(approval.target_slug)
                 return True  # 承認/却下確定 → wake skip (W'-2)
@@ -792,6 +796,13 @@ class Dispatcher:
                 # ただし「+1 加算のみで lapse なし」は processed=False のまま (= 自然な
                 # 雑談中に名前呼びで別ターンを発火させたい設計)。
                 processed = True
+
+        # 名前を呼んだ文は、呼ばれた本人が答える。挙手の判定へ進むのは、呼びかけではないと分かったときだけ。
+        # WHY 挙手より先: 挙手の判定は話題を見るので、「アルカ、AI と話すのが怖いという人に…」をさくらさんの挙手に変え、
+        #     アルカが黙ったままになった (判定に渡す名前も、手を挙げるキャラクターの分だけ)。
+        # WHY 承認より後: 「ちさめさん、どうぞ」も名前を呼んだ文なので、先に聞くと、挙手の続きが新しい問いになる。
+        if is_call is not None and is_call():
+            return False
 
         # interjection_candidate 判定 (handraising キャラ無し or 該当発話なし)
         intent = _router.check_intent(buffer_full_text, character_slug=None)
@@ -938,8 +949,13 @@ class Dispatcher:
             return
         self._start_handraise(target_slug, transcript_snapshot)
 
-    def on_approval_granted(self, target_slug: str) -> None:
+    def on_approval_granted(self, target_slug: str, *, said: str = "") -> None:
         """ルカの「〇〇、どうぞ」承認音声で呼ばれる (Phase 0.5-A)。
+
+        Args:
+            target_slug: 承認されたキャラクターの slug
+            said:        挙手のあとに話した文 (承認の発話まで)。挙手したときの話の後ろに足して、
+                         応答の経路へ渡す
 
         handraising 状態を解除し、cooldown の consecutive_denials をリセット。
         実際の TTS / 再生 + bubble.update("answering") はフェーズ 7 で run_loop が
@@ -972,7 +988,7 @@ class Dispatcher:
 
         def _wait_and_approve() -> None:
             bg_completed_event.wait(timeout=timeout_sec)
-            self._approve_after_bg_complete(target_slug)
+            self._approve_after_bg_complete(target_slug, said)
 
         threading.Thread(
             target=_wait_and_approve,
@@ -980,7 +996,7 @@ class Dispatcher:
             daemon=True,
         ).start()
 
-    def _approve_after_bg_complete(self, target_slug: str) -> None:
+    def _approve_after_bg_complete(self, target_slug: str, said: str = "") -> None:
         """bg_completed.wait 完了後の本処理 (Phase 0.5-D-d-2 → F-4-f-2 で簡素化)。
 
         state pop + cancel_event.set + cooldown reset + READY 反映 +
@@ -1004,6 +1020,8 @@ class Dispatcher:
             if target_slug in self._cooldowns:
                 self._cooldowns[target_slug].consecutive_denials = 0
             transcript_snapshot = state.transcript_snapshot
+            if said:
+                transcript_snapshot = "\n".join(str(text) for text in (transcript_snapshot, said) if text)
             del self._handraise_states[target_slug]
 
         logger.info("Dispatcher.on_approval_granted: slug=%s", target_slug)

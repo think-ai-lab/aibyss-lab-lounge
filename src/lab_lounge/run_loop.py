@@ -72,7 +72,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-from . import degradation, voice_notices, voice_paths
+from . import degradation, qos, voice_notices, voice_paths
 from .audio_io import RecordError, SilenceError, play_audio_file, record_to_file
 from .bus import publish
 from .character_status import CharacterStatus, CharacterStatusManager
@@ -82,6 +82,7 @@ from .log_setup import setup_logging
 from .persona_hash import describe_persona_hashes
 from .pipeline import PipelineResult, _get_tts_mode, run_pipeline
 from .stream_context import load_stream_context
+from .stt import warm_up as warm_up_stt
 from .wake_word import WakeWordResult
 
 setup_logging(session_name="run_loop")
@@ -225,8 +226,8 @@ def _spawn_handraise_phrase_playback(
             from .filler import should_skip_ready_made
             if should_skip_ready_made(slug, "handraise"):
                 return
-            play_audio_fn(str(phrase_path))
-            voice_notices.note_sound_ended()
+            with voice_notices.sounding(slug):
+                play_audio_fn(str(phrase_path))
         except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "handraise phrase 再生失敗: slug=%s err=%s", slug, exc,
@@ -328,11 +329,16 @@ def _create_replay_runner_and_callbacks(
     def on_handraise_phrase_pending_release(
         slug: str, phrase_path: "Path | None",
     ) -> None:
-        """RESPONDING → IDLE 遷移時の保留 wav リリース (= 既存と同等)。"""
+        """答えの途中で挙がった手の一言を、答えが鳴り終わってから鳴らす。
+
+        答えに続けて聞こえないように、間を置く (L2_HANDRAISE_RESPONDING_PADDING_SEC)。
+        """
         if phrase_path is None:
             return
         try:
-            _spawn_handraise_phrase_playback(slug, phrase_path)
+            _spawn_handraise_phrase_playback(
+                slug, phrase_path, padding_sec=_get_handraise_responding_padding_sec(),
+            )
             logger.info(
                 "挙手 phrase pending release [character=%s]: %s",
                 slug, phrase_path.name,
@@ -375,7 +381,8 @@ def _create_replay_runner_and_callbacks(
 
         Args:
             slug:                承認された target キャラ slug
-            transcript_snapshot: 挙手判定時の TranscriptBuffer 文字列
+            transcript_snapshot: 挙手判定時の TranscriptBuffer 文字列に、そのあとの話
+                                 (承認の発話まで) を足したもの
                                  (= 通常 callout の wake_word 転写と同じ役割)
         """
         if dispatcher_ref is None or dispatcher_ref[0] is None:
@@ -1404,8 +1411,8 @@ def _run_playback_worker(
             publish_bubble_fn(character, "speaking", chunk_text)
             speaking_published = True
             last_character = character
-        play_audio_fn(task["url"])
-        voice_notices.note_sound_ended()
+        with voice_notices.sounding(character):
+            play_audio_fn(task["url"])
         if voices_heard is not None and not task.get("ready_made"):
             voices_heard.add(character)
         cleanup_audio_fn(task["url"])
@@ -1449,6 +1456,51 @@ def _run_playback_worker(
             done_event.set()
 
 
+def _preload_anthropic() -> None:
+    """Anthropic の SDK を、マイクを開く前に読み込んでおく。
+
+    WHY: SDK の読み込みは、開発機で 2 秒あまりかかる (2.x は型の定義だけで 3,000 を超えるファイルがある)。読み込みは
+         最初に使う所で起きるので、そのままだと、起動して最初の発話の判定 (呼びかけかどうか、誰が答えるか) が、
+         その分だけ遅れる。
+    WHY 別のスレッドで読まない: 読み込みの途中で、判定のスレッドが同じ SDK を読み始めると、読みかけの部品に触れて
+         落ちることがある (google.genai で起きた。router.py の先頭のコメントを参照)。
+
+    鍵 (ANTHROPIC_API_KEY) が無い環境では呼ばれないので、何もしない。パッケージが無くても起動は続ける。
+    """
+    if not os.environ.get("ANTHROPIC_API_KEY"):
+        return
+    t0 = time.monotonic()
+    try:
+        import anthropic  # noqa: F401 - 読み込むことだけが目的
+    except ImportError as exc:
+        logger.warning("Anthropic の SDK を読み込めません (Anthropic のモデルを使う判定と応答が動きません): %s", exc)
+        return
+    logger.info("Anthropic の SDK を読み込みました (%.1f 秒)", time.monotonic() - t0)
+
+
+def _preload_stt(backend: str, stt_provider: str) -> None:
+    """手元の文字起こしのモデルを、マイクを開く前に読み込んでおく (faster-whisper のときだけ働く)。
+
+    どの設定で文字起こしするかは、聞き方で違う。実際に使うほうに合わせる。
+      speech / continuous / bg-continuous: 聞き取る側が、起動の引数の provider と、既定のモデルで書き起こす
+      porcupine / keyboard: 録音した後で emitter._transcribe_audio が、環境変数の provider とモデルで書き起こす
+                            (L2_USE_REAL_STT がオフならダミーなので、読まない)
+      sherpa: 自前の認識器を使うので、読まない
+
+    WHY 別のスレッドで読まない: _preload_anthropic と同じ考え方。聞き取りのスレッドが動き出す前に、同じスレッドで読み終える。
+
+    Args:
+        backend:      実際に使う聞き方 (_init_listener が返した名前)
+        stt_provider: 起動の引数で決まった STT プロバイダ
+    """
+    if backend in ("speech", "continuous", "bg-continuous"):
+        warm_up_stt(stt_provider)
+    elif backend in ("porcupine", "keyboard") and os.environ.get("L2_USE_REAL_STT", "false").lower() in (
+        "true", "1", "yes",
+    ):
+        warm_up_stt(os.environ.get("L2_STT_PROVIDER", "openai"), model=os.environ.get("L2_STT_MODEL"))
+
+
 def run_loop(
     *,
     max_turns: int | None = None,
@@ -1472,12 +1524,15 @@ def run_loop(
         tmp_dir:        録音一時ファイルの保存先
         wake_backend:   "porcupine" | "speech" | "keyboard" | None (自動選択)
     """
+    _preload_anthropic()
     listener, effective_backend = _init_listener(
         backend=wake_backend,
         audio_device=audio_device,
         tmp_dir=tmp_dir,
         stt_provider=stt_provider,
     )
+    # 聞き方が決まってから読む (聞き方で使う設定が違う)。マイクは、この後の listener が開くまで閉じている
+    _preload_stt(effective_backend, stt_provider)
 
     # OBS WebSocket 初期化（L2_OBS_WS_URL 未設定時は no-op）
     from .obs import init_obs as _init_obs
@@ -2203,8 +2258,8 @@ def run_loop(
                         # 非ストリーミング fallback: 再生直前に speaking publish
                         # → 再生 → 5 秒後に done publish
                         _publish_bubble_safe(result.speaker, "speaking", fallback_text)
-                        play_audio_file(audio_url)
-                        voice_notices.note_sound_ended()
+                        with voice_notices.sounding(result.speaker):
+                            play_audio_file(audio_url)
                         time.sleep(5.0)
                         _publish_bubble_safe(result.speaker, "done", "")
             elif skip_playback:
@@ -2329,6 +2384,13 @@ def main(argv: list[str] | None = None) -> None:
     raw_device = args.device or os.environ.get("L2_AUDIO_DEVICE")
     if raw_device is not None:
         device = int(raw_device) if raw_device.lstrip("-").isdigit() else raw_device
+
+    # 配信中、L2 の窓はいつもゲームの後ろにある。後ろでも、文字起こしを遅くしない
+    told = qos.keep_full_speed()
+    if told:
+        logger.info("後ろの窓でも遅くしないように、Windows へ伝えました")
+    elif told is False:
+        logger.warning("Windows に「後ろの窓でも遅くしない」と伝えられませんでした。ゲームの後ろでは、文字起こしが遅くなることがあります")
 
     run_loop(
         max_turns=args.max_turns,

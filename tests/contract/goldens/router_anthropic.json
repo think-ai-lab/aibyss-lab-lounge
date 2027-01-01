@@ -5,12 +5,12 @@
       "accept",
       "accept-encoding",
       "anthropic-version",
+      "authorization",
       "connection",
       "content-length",
       "content-type",
       "host",
       "user-agent",
-      "x-api-key",
       "x-stainless-arch",
       "x-stainless-async",
       "x-stainless-lang",
@@ -23,7 +23,7 @@
       "x-stainless-timeout"
     ],
     "headers": {
-      "anthropic-version": "2023-06-01",
+      "anthropic-version": "2026-10-21",
       "content-type": "application/json"
     },
     "body": {
@@ -35,8 +35,7 @@
         }
       ],
       "model": "claude-haiku-4-5",
-      "system": "<str>",
-      "temperature": 0
+      "system": "<str>"
     }
   }
 ]

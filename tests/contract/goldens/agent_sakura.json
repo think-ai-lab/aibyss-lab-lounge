@@ -5,12 +5,12 @@
       "accept",
       "accept-encoding",
       "anthropic-version",
+      "authorization",
       "connection",
       "content-length",
       "content-type",
       "host",
       "user-agent",
-      "x-api-key",
       "x-stainless-arch",
       "x-stainless-async",
       "x-stainless-lang",
@@ -35,11 +35,48 @@
           "role": "user"
         }
       ],
-      "model": "claude-sonnet-4-6",
-      "system": "<str>",
-      "tool_choice": {
-        "type": "any"
+      "model": "claude-sonnet-5-6",
+      "output_config": {
+        "effort": "<str>",
+        "format": {
+          "schema": {
+            "additionalProperties": false,
+            "properties": {
+              "pose": {
+                "description": "<str>",
+                "title": "Pose",
+                "type": "string"
+              },
+              "response": {
+                "description": "<str>",
+                "title": "Response",
+                "type": "string"
+              },
+              "speed": {
+                "description": "<str>",
+                "title": "Speed",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "response"
+            ],
+            "title": "SakuraResponse",
+            "type": "object"
+          },
+          "type": "json_schema"
+        }
       },
+      "system": [
+        {
+          "cache_control": {
+            "ttl": "1h",
+            "type": "ephemeral"
+          },
+          "text": "<str>",
+          "type": "text"
+        }
+      ],
       "tools": [
         {
           "description": "<str>",
@@ -47,6 +84,24 @@
             "properties": {
               "query": {
                 "type": "string"
+              },
+              "time_range": {
+                "anyOf": [
+                  {
+                    "enum": [
+                      "day",
+                      "week",
+                      "month",
+                      "year"
+                    ],
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "<str>"
               }
             },
             "required": [
@@ -74,34 +129,6 @@
             "type": "object"
           },
           "name": "ask_character_tool"
-        },
-        {
-          "description": "<str>",
-          "input_schema": {
-            "properties": {
-              "pose": {
-                "default": "<str>",
-                "description": "<str>",
-                "type": "string"
-              },
-              "response": {
-                "description": "<str>",
-                "type": "string"
-              },
-              "speed": {
-                "default": 100,
-                "description": "<str>",
-                "maximum": 200,
-                "minimum": 50,
-                "type": "integer"
-              }
-            },
-            "required": [
-              "response"
-            ],
-            "type": "object"
-          },
-          "name": "SakuraResponse"
         }
       ]
     }

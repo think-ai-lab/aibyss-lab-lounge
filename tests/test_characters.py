@@ -3,6 +3,7 @@ test_characters.py — CharacterConfig レジストリのテスト
 """
 
 import dataclasses
+import json
 import re
 
 import pytest
@@ -148,6 +149,85 @@ class TestLoadSystemPrompt:
             text = p.read_text(encoding="utf-8")
             assert '"response"' in text and '"speed"' in text and '"pose"' in text
             assert "ask_character" in text  # 委譲バイアスの実演
+
+
+# ─── 答え方のお手本 ─────────────────────────────────────────────────────────
+
+_EXAMPLES_TITLE = "## 答え方のお手本"
+
+
+def _split_examples(prompt: str) -> tuple[str, list[tuple[str, str]]]:
+    """設定文から「答え方のお手本」の節を取り出し、(前置き, [(問い, 答え), ...]) にする。
+
+    Args:
+        prompt: 設定文の全体
+
+    Returns:
+        前置きの文と、お手本の並び。答えは、空行のあとの 1 行（本番の答えと同じ JSON）
+    """
+    section = prompt.split(f"\n{_EXAMPLES_TITLE}\n", 1)[1].split("\n---\n", 1)[0]
+    lead, *parts = re.split(r"^### 例 \d+\n", section, flags=re.MULTILINE)
+    return lead.strip(), [tuple(part.strip().rsplit("\n\n", 1)) for part in parts]
+
+
+@pytest.mark.skipif(
+    not _real_prompt_exists("system_chisame.txt"),
+    reason="実キャラ prompt が無い環境 (キャラ資産を削除した fork 等)",
+)
+class TestAnswerExamples:
+    """設定文に入れた「答え方のお手本」が、本番の問いと答えの形のままかを見る。
+
+    WHY: モデルは、お手本の形ごとまねる。鍵や表情の名前が 1 つ違うだけで、本番の答えも同じように崩れうる。
+         文は人が直すので、形だけを機械で見る (文の良し悪しは見ない)。
+    """
+
+    def _load(self) -> tuple[str, str, list[tuple[str, str]]]:
+        prompt = load_system_prompt(get_character("chisame"))
+        return prompt, *_split_examples(prompt)
+
+    def test_count_matches_the_lead(self):
+        """前置きの「次の N つ」と、お手本の数が同じ。"""
+        _, lead, examples = self._load()
+        assert int(re.search(r"次の (\d+) つ", lead)[1]) == len(examples) > 0
+
+    def test_question_has_the_production_form(self):
+        """問いは、本番と同じ「[ルカからの発言]」の前置きつきで書いてある。"""
+        from lab_lounge.probe import tag_speaker
+        _, _, examples = self._load()
+        for number, (asked, _) in enumerate(examples, 1):
+            _, _, said = asked.partition("\n")
+            assert said and asked == tag_speaker(said), f"例 {number} の問いの前置きが、本番と違う"
+
+    def test_answer_has_the_production_form(self):
+        """答えは、本番の答えの型の JSON 1 行で、速さと表情も決まりの中にある。"""
+        from lab_lounge.graph import _get_character_response_schema
+        from lab_lounge.tts import SPEED_RANGE
+        prompt, _, examples = self._load()
+        fields = set(_get_character_response_schema("chisame").model_fields)
+        poses = set(re.findall(r"^  - (\w+) : ", prompt, re.MULTILINE))  # 設定文にある、使ってよい表情の一覧
+        assert "neutral" in poses
+        for number, (_, answer) in enumerate(examples, 1):
+            data = json.loads(answer)
+            assert set(data) == fields, f"例 {number} の鍵が、本番の答えの型と違う"
+            assert SPEED_RANGE[0] <= data["speed"] <= SPEED_RANGE[1], f"例 {number} の速さが、決まりの外"
+            assert data["pose"] in poses, f"例 {number} の表情が、設定文の一覧に無い"
+
+    def test_answer_is_spoken_text(self):
+        """答えの本文は、声に出す文だけでできている (設定文が禁じている箇条書きや記号を、お手本が破らない)。"""
+        _, _, examples = self._load()
+        for number, (_, answer) in enumerate(examples, 1):
+            said = json.loads(answer)["response"]
+            broken = re.search(r"\n|\*\*|^\s*(?:[-・#]|\d+\.)", said) is not None
+            assert said.strip() and not broken, f"例 {number} の本文が空か、箇条書きや記号が入っている"
+
+    def test_closing_statement_stays_last(self):
+        """人格を言い切る締めの段は、お手本のあとに残っている。
+
+        WHY: 聴き比べで選んだのは、お手本のあとに締めの段が来る並び。並びが変わると、答え方も変わりうる。
+        """
+        prompt, _, _ = self._load()
+        closing = prompt.rsplit("\n---\n", 1)[1].strip()
+        assert closing.startswith("あなたは「波心 ちさめ」です。"), "お手本のあとの、締めの段が無い"
 
 
 # ─── 呼び方の表 (call_names / get_call_name) ────────────────────────────────

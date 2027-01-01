@@ -28,7 +28,7 @@ from .characters import (
     get_default_character,
 )
 from . import decision_log, degradation
-from .llm import get_llm_timeout_config, get_model_settings, read_sdk_reply
+from .llm import get_llm_timeout_config, get_model_settings, open_anthropic, open_openai, read_sdk_reply
 
 # Phase 0.5-J: filler.py と同じく google.genai を module top で eager import する。
 # router.py の _call_router_llm でも google branch があり、filler との並列実行で
@@ -107,6 +107,21 @@ def _all_names(c: CharacterConfig) -> list[str]:
     return names
 
 
+def _is_called(c: CharacterConfig, text: str) -> bool:
+    """text に、キャラクターを呼ぶ名前があるかを返す（花の「桜」や「ミミズ」は、名前と数えない）。
+
+    名前と、呼びかけと数えない言葉（not_calls）を一緒に、長いほうから先に当てる。「さくらさん」は「さくら」より先に
+    当たるので呼びかけになり、「ミミズ」は「ミミ」より先に当たるので数えない。
+    """
+    # 伸ばした「さくらさーん」も、「さくらさん」と読む
+    text = re.sub("さ[ーぁあ〜～]+ん", "さん", text)
+    words = sorted({*_all_names(c), *c.not_calls}, key=len, reverse=True)
+    # 数えない言葉は、カタカナが続かないときだけ当てる。「アルカ、ナイスです」は、読点なしで「アルカナイスです」と
+    # 書かれることがあり、「アルカナ」に当てると、呼んでも届かなくなる
+    pattern = "|".join(re.escape(word) + ("(?![ァ-ヺー])" if word in c.not_calls else "") for word in words)
+    return any(word not in c.not_calls for word in re.findall(pattern, text))
+
+
 def _find_all_matches(text: str, characters: list[CharacterConfig]) -> list[CharacterConfig]:
     """テキスト内で名前が出現するキャラクターを全て返す（重複なし、出現順）。"""
     seen: set[str] = set()
@@ -114,11 +129,9 @@ def _find_all_matches(text: str, characters: list[CharacterConfig]) -> list[Char
     for c in characters:
         if c.slug in seen:
             continue
-        for name in _all_names(c):
-            if name in text:
-                seen.add(c.slug)
-                result.append(c)
-                break
+        if _is_called(c, text):
+            seen.add(c.slug)
+            result.append(c)
     return result
 
 
@@ -195,13 +208,20 @@ def _call_router_llm(
     応答は llm.read_sdk_reply で読む（先頭の thinking は飛ばし、本文だけをつなぐ）。本文の無い応答
     （thinking だけで max_tokens、拒否、Gemini の MAX_TOKENS や SAFETY）は None を返し、WARNING に
     ``stop_reason=<値>`` / ``finish_reason=<値>`` を出す。本文があれば、max_tokens で切れていても成功とする
-    （max_tokens=20 で答えの先頭の語を読むのが正常の経路。後段は先頭の語で判定する）。
+    （max_tokens=20 で答えの先頭の語を読むのが正常の経路。後段は _first_word で先頭の 1 語だけを読む）。
 
     None を返すときは degradation の router_none に数える（2 回続くと V2 の帯に出る）。成功で回復する。
 
-    Anthropic のモデルごとの設定（考える量、考えない設定、temperature を送るか）は llm.get_model_settings の
-    表に従う。ただし Sonnet 5.6（claude-sonnet-5-6）は、ルーターに使わない。考えるのを切れないモデルなので、
+    モデルごとの設定（考える量、考えない設定）は llm.get_model_settings の表に従い、表にないモデルには何も足さない。
+    ただし、少しでも考えるモデル（claude-sonnet-5-6、gpt-6.2-sol、gemini-4-neon など）は、ルーターに使わない。
     上限の 20 tokens を考える分が使い切り、答えの本文が出ないおそれがある（実 API では確かめていない）。
+
+    temperature は、どの提供元にも送らない（各社の既定に任せる）。
+    WHY: 新しい世代のモデルは、temperature を 400 で断るか、無視する。Anthropic の新しい API の版と SDK は、
+         どのモデルでも受け付けない。ここでは失敗がすべて None になるので、送ったままモデルや SDK を新しくすると、
+         呼びかけ、挙手、承認の判定が黙って弱くなる。
+    嬉しくない点: どちらとも取れる発話では、同じ入力でも答えが変わることがある。判定のモデルや指示を変えるときは、
+         同じ日に前と後を何回か流して比べる（replay.py）。
 
     Returns:
         小文字にして前後の空白を除いた応答。失敗（例外、本文なし）は None
@@ -216,22 +236,18 @@ def _call_router_llm(
     # (短め timeout) を使い、stall 時に早期復帰させる。timeout 無しだと判定 LLM の
     # ハングが dispatcher を固め、配信全体が停止する (実走 20260522 で観測した 529 も同経路)。
     _timeout, _max_retries = get_llm_timeout_config("router")
+    settings = get_model_settings(model)
 
     try:
         if provider == "anthropic":
-            import anthropic
-            client = anthropic.Anthropic(timeout=_timeout, max_retries=_max_retries)
-            settings = get_model_settings(model)
-            options = settings.request_options()
-            if settings.send_temperature:
-                options["temperature"] = 0
-            resp = client.messages.create(
-                model=model,
-                max_tokens=20,
-                system=system_prompt,
-                messages=[{"role": "user", "content": user_text}],
-                **options,
-            )
+            with open_anthropic(timeout=_timeout, max_retries=_max_retries) as client:
+                resp = client.messages.create(
+                    model=model,
+                    max_tokens=20,
+                    system=system_prompt,
+                    messages=[{"role": "user", "content": user_text}],
+                    **settings.request_options(),
+                )
 
         elif provider == "google":
             # Phase 0.5-J: module top の eager import を参照 (= 旧 lazy import を削除)。
@@ -252,19 +268,21 @@ def _call_router_llm(
                 config=_GOOGLE_GENAI_TYPES.GenerateContentConfig(
                     system_instruction=system_prompt,
                     max_output_tokens=20,
-                    temperature=0,
+                    # None なら、SDK は要求に書かない。
+                    thinking_config=(
+                        _GOOGLE_GENAI_TYPES.ThinkingConfig(thinking_level=settings.effort) if settings.effort else None
+                    ),
                 ),
             )
 
         else:
-            import openai
-            client = openai.OpenAI(timeout=_timeout, max_retries=_max_retries)
-            resp = client.chat.completions.create(
-                model=model,
-                messages=messages,
-                max_completion_tokens=20,
-                temperature=0,
-            )
+            with open_openai(model=model, timeout=_timeout, max_retries=_max_retries) as client:
+                resp = client.chat.completions.create(
+                    model=model,
+                    messages=messages,
+                    max_completion_tokens=20,
+                    **({"reasoning_effort": settings.effort} if settings.effort else {}),
+                )
 
         text, reason = read_sdk_reply(provider, resp)
 
@@ -288,6 +306,28 @@ def _call_router_llm(
         return None
     degradation.record_ok("router_none")
     return text.lower()
+
+
+# 判定の答えの 1 語から外す飾り。「1 語だけで答える」と指示しても、句読点、引用符、かっこ、Markdown の太字を
+# 付けて返すことがある。
+_WORD_HEAD_DECORATION = "`'\"*（(【「"
+_WORD_TAIL_DECORATION = "。.,、!?:;-`'\"*）)】」"
+
+
+def _first_word(answer: str) -> str:
+    """判定の LLM の答えから、先頭の 1 語を、前後の飾りを外して返す。答えが空なら空文字を返す。
+
+    呼びかけか言及か、挙手の候補、承認、複数の名前の振り分けの 4 つとも、この 1 語で決める。
+
+    WHY 先頭の 1 語で読むか: 「1 語だけ」と指示しても、「mention」の後に改行して「**理由**: …」と続けることがある
+         （temperature を送らないと、少し増える）。答えの全体で照合すると、正しく答えているのに「読めない」になる。
+         呼びかけの判定では、読めない答えを呼びかけとして通すので、名前が出ただけのキャラが答え始めてしまう。
+    WHY 2 語目から先を見ないか: 理由の文に出てくる別の答えを、間違って拾わないため。
+    """
+    words = answer.split()
+    if not words:
+        return ""
+    return words[0].rstrip(_WORD_TAIL_DECORATION).lstrip(_WORD_HEAD_DECORATION)
 
 
 def _route_by_llm(
@@ -343,12 +383,13 @@ def _route_by_llm(
         answer, model, _text_preview(text),
     )
 
-    if answer == "none":
+    choice = _first_word(answer)
+    if choice == "none":
         _log("none")
         return "none"
 
     for c in candidates:
-        if answer == c.slug:
+        if choice == c.slug:
             _log(c.slug)
             return c
 
@@ -369,6 +410,16 @@ def _route_by_llm(
 _ROUTING_EXCLUDED_SLUGS: frozenset[str] = frozenset({"ruka"})
 
 
+def _callable_characters() -> list[CharacterConfig]:
+    """呼びかけの相手になるキャラクターを返す。配信者本人 (ruka) は除く (誤トリガー防止)。"""
+    return [c for c in get_all_characters() if c.slug not in _ROUTING_EXCLUDED_SLUGS]
+
+
+def names_someone(text: str) -> bool:
+    """text に、キャラクターの名前があるかを返す。LLM は使わない (呼びかけか、話に出ただけかは分からない)。"""
+    return bool(_find_all_matches(text, _callable_characters()))
+
+
 def route(
     text: str,
     *,
@@ -386,11 +437,7 @@ def route(
     Returns:
         RoutingDecision (speaker slug + reason)
     """
-    # 配信者本人 (ruka) はルーティング/ウェイク対象から除外する (誤トリガー防止)。
-    characters = [
-        c for c in get_all_characters()
-        if c.slug not in _ROUTING_EXCLUDED_SLUGS
-    ]
+    characters = _callable_characters()
 
     # ログ強化 L-3: ルーティング系ログに発話 text preview を含めて「どの発話に対する
     # 判定か」を識別容易にする (= 連続するルーティング呼出を log で trace しやすく)
@@ -451,7 +498,8 @@ def route(
 
     # 複数名でも LLM 無効/失敗時、または 0 マッチ時 → 従来ロジック
     if all_matches:
-        matched = _match_by_text(text, characters)
+        # 候補の中からだけ選ぶ（全員から探すと、「アルカリ」の中の「アルカ」にも当たる）
+        matched = _match_by_text(text, all_matches)
         if matched:
             logger.info(
                 "ルーティング: テキストマッチ → %s (text=%s)",
@@ -598,9 +646,10 @@ def _check_intent_for_character(
         answer, model, character_slug, _text_preview(text),
     )
 
-    if answer == "callout":
+    choice = _first_word(answer)
+    if choice == "callout":
         return _finish(IntentResult(intent="callout", target_slug=character_slug, confidence=1.0))
-    if answer == "mention":
+    if choice == "mention":
         return _finish(IntentResult(intent="mention", target_slug=character_slug, confidence=1.0))
 
     logger.warning("意図ゲート: 予期しない応答 %r → unknown (fail-open)", answer)
@@ -735,15 +784,7 @@ def _check_intent_interjection_candidate(text: str) -> IntentResult:
         answer, model, candidate_slugs, _text_preview(text),
     )
 
-    # Phase 0.5-A フェーズ 8 実走対応: LLM が指示を完全には守らず理由付きで返すケース
-    # (例: "none\n\n**理由**: ...") に備えて、最初のトークンで候補を判定する。
-    # 空白 / 改行で split → 句読点 / 装飾文字を rstrip → 候補と照合。
-    stripped = answer.strip()
-    first_token = ""
-    if stripped:
-        first_token = stripped.split()[0].rstrip(
-            "。.,、!?:;-`'\"*）)】」"
-        ).lstrip("`'\"*（(【「")
+    first_token = _first_word(answer)
     logger.debug("interjection_candidate: first_token=%r", first_token)
 
     if first_token == "none":
@@ -848,13 +889,14 @@ def check_approval(
         answer, model, candidate_slugs, _text_preview(text),
     )
 
-    if answer == "none":
+    # 「granted: mimi」のように、コロンの前後に空白が入る答えもある。空白を詰めてから、先頭の 1 語を読む。
+    choice = _first_word(re.sub(r"\s*:\s*", ":", answer))
+
+    if choice == "none":
         return _finish(None)
 
-    if ":" in answer:
-        verdict, _, slug = answer.partition(":")
-        slug = slug.strip()
-        verdict = verdict.strip()
+    if ":" in choice:
+        verdict, _, slug = choice.partition(":")
         if slug not in candidate_slugs:
             logger.warning("check_approval: 候補外 slug %r → None", slug)
             return _finish(None)

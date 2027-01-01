@@ -289,11 +289,11 @@ class TestHandraise:
     def test_only_while_the_voice_is_heard(self, mimi_is_heard):
         assert self._play() == (["handraise_00.wav"] if mimi_is_heard else [])
 
-    def test_a_notice_waits_from_the_end_of_it(self, monkeypatch):
-        """列を通らずに鳴る声なので、鳴り終わった時刻を自分で残す。"""
-        noted = []
-        monkeypatch.setattr(run_loop.voice_notices, "note_sound_ended", lambda: noted.append(True))
-        assert self._play() and noted == [True]
+    def test_a_notice_waits_from_the_end_of_it(self):
+        """列を通らずに鳴る声なので、鳴らしたことを自分で残す。"""
+        assert self._play()
+        [sound] = run_loop.voice_notices._sounds
+        assert sound.speaker == "mimi" and sound.ended_at < float("inf")
 
     def test_decided_just_before_playing(self, monkeypatch):
         """鳴らすまで待つ間に壊れたら、鳴らさない。"""

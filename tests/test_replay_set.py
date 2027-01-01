@@ -10,14 +10,17 @@ replay_set.py（実走ログからの組み直し、判定ログの混ぜ方、�
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
+import sys
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from lab_lounge import log_setup, preflight, replay_set, router
+from lab_lounge import log_setup, preflight, replay_set, router, wake_word
 from lab_lounge.characters import get_character
 from lab_lounge.transcript_buffer import TranscriptBuffer, TranscriptSegment
 
@@ -137,12 +140,43 @@ class TestFormatsStillExistInTheSource:
     def test_source_has_the_format(self, module, text):
         assert text in (_SRC / module).read_text(encoding="utf-8")
 
-    def test_wake_logs_the_buffer_before_judging(self):
-        """BG の行の直後に、同じバッファの全文で判定する順番（組み直しの前提）。"""
-        source = (_SRC / "wake_word.py").read_text(encoding="utf-8")
-        start = source.index(f'"{replay_set.BG_BUFFER_FORMAT}"')
-        assert source.index("self._buffer.add(segment)") < start
-        assert start < source.index("self._on_segment_added(segment, self._buffer.full_text())", start)
+    def test_wake_logs_the_buffer_before_judging(self, monkeypatch):
+        """BG の行を出した直後に、その発話まで足したバッファの全文で判定する順番（組み直しの前提）。
+
+        録音の輪を 2 発話ぶん回し、BG の行と、2 つの判定へ渡った文の並びを見る。
+        """
+        first, second = f"{_SENTINEL} 一つめ", f"{_name('mimi')}、{_SENTINEL} 二つめ"
+        heard = [first, second]
+        steps: list[tuple[str, str]] = []
+        listener = wake_word.BackgroundContinuousListener()
+
+        def record(stream, **modules):
+            if heard:
+                return TranscriptSegment(text=heard.pop(0), timestamp=1.0, duration_ms=0)
+            listener._stop_event.set()
+
+        def log(message, *args, **options):
+            if message == replay_set.BG_BUFFER_FORMAT:
+                steps.append(("BG の行", args[0]))
+
+        def judge_call(text, slug):
+            steps.append(("呼びかけ", text))
+            return router.IntentResult(intent="mention", target_slug=slug, confidence=1.0)
+
+        monkeypatch.setenv("L2_USE_INTENT_GATE", "true")
+        microphone = SimpleNamespace(InputStream=lambda **settings: contextlib.nullcontext())
+        monkeypatch.setitem(sys.modules, "sounddevice", microphone)
+        monkeypatch.setattr(wake_word.logger, "info", log)
+        monkeypatch.setattr(router, "check_intent", judge_call)
+        monkeypatch.setattr(listener, "_record_one_segment_bg", record)
+        listener._on_segment_added = lambda segment, full_text, is_call: steps.append(("挙手と承認", full_text))
+        listener._run_loop()
+
+        both = f"{first}\n{second}"
+        assert steps == [
+            ("BG の行", first), ("挙手と承認", first),
+            ("BG の行", second), ("挙手と承認", both), ("呼びかけ", both),
+        ]
 
     def test_judgment_prefixes_are_known_kinds(self):
         assert set(replay_set.JUDGMENT_PREFIXES.values()) == set(replay_set.KINDS)

@@ -34,7 +34,7 @@ def _result(*, usage=None, meta=None, llm_output=None) -> LLMResult:
     return LLMResult(generations=[[ChatGeneration(message=message)]], llm_output=llm_output)
 
 
-# 4 つの形。usage_metadata は LangChain が 3 社で揃えた形、response_metadata はプロバイダごとに違う。
+# 提供元と道ごとの形。usage_metadata は LangChain が 3 社で揃えた形、response_metadata はプロバイダごとに違う。
 OPENAI_CHAT = _result(
     usage={
         "input_tokens": 12, "output_tokens": 3, "total_tokens": 15,
@@ -43,7 +43,13 @@ OPENAI_CHAT = _result(
     },
     meta={"model_name": "gpt-5.5-2026-01-01", "finish_reason": "stop"},
 )
-# Responses API は finish_reason を持たず、status だけを持つ。
+# 今の Responses API は、finish_reason に状態の名前、normalized_finish_reason に LangChain がそろえた理由が入る。
+OPENAI_RESPONSES_NOW = _result(
+    usage={"input_tokens": 12, "output_tokens": 3, "total_tokens": 15, "input_token_details": {"cache_creation": 8}},
+    meta={"model_name": "gpt-6.2-sol", "status": "completed", "finish_reason": "completed",
+          "normalized_finish_reason": "tool_call"},
+)
+# 古い langchain-openai の Responses API は finish_reason を持たず、status だけを持つ。
 OPENAI_RESPONSES = _result(
     usage={
         "input_tokens": 12, "output_tokens": 3, "total_tokens": 15,
@@ -56,6 +62,15 @@ ANTHROPIC = _result(
     usage={
         "input_tokens": 12, "output_tokens": 3, "total_tokens": 15,
         "input_token_details": {"cache_read": 5, "cache_creation": 7},
+    },
+    meta={"model_name": "claude-sonnet-5-5", "stop_reason": "end_turn"},
+)
+# 覚える長さごとの内訳が付くと、書いた量はそちらに入り、cache_creation は 0 になる。
+ANTHROPIC_HOUR = _result(
+    usage={
+        "input_tokens": 12, "output_tokens": 3, "total_tokens": 15,
+        "input_token_details": {"cache_read": 0, "cache_creation": 0,
+                                "ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 9},
     },
     meta={"model_name": "claude-sonnet-5-5", "stop_reason": "end_turn"},
 )
@@ -79,14 +94,18 @@ class TestExtractLlmUsage:
                                finish="stop", model="gpt-5.5-2026-01-01")),
             (OPENAI_RESPONSES, dict(input=12, output=3, reasoning=2, cache_read=0, cache_creation=0,
                                     finish="completed", model="gpt-5.5-2026-01-01")),
+            (OPENAI_RESPONSES_NOW, dict(input=12, output=3, reasoning=0, cache_read=0, cache_creation=8,
+                                        finish="tool_call", model="gpt-6.2-sol")),
             (ANTHROPIC, dict(input=12, output=3, reasoning=0, cache_read=5, cache_creation=7,
                              finish="end_turn", model="claude-sonnet-5-5")),
+            (ANTHROPIC_HOUR, dict(input=12, output=3, reasoning=0, cache_read=0, cache_creation=9,
+                                  finish="end_turn", model="claude-sonnet-5-5")),
             (GEMINI, dict(input=12, output=3, reasoning=3, cache_read=0, cache_creation=0,
                           finish="MAX_TOKENS", model="gemini-3-flash")),
         ],
-        ids=["openai-chat", "openai-responses", "anthropic", "gemini"],
+        ids=["openai-chat", "openai-responses-old", "openai-responses", "anthropic", "anthropic-1h", "gemini"],
     )
-    def test_four_provider_shapes(self, response, expected):
+    def test_provider_shapes(self, response, expected):
         assert _extract_llm_usage(response) == expected
 
     def test_falls_back_to_llm_output_without_usage_metadata(self):

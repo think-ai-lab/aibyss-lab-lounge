@@ -28,13 +28,17 @@ WHY 偽の HTTP サーバか（ほかの手では SDK の中身を通らない�
       どちらでもなければ本文だけ（"text" と同じ）
     - ``script(model, [reply, ...])``: そのモデルへの応答を、呼ばれた順に並べる。使い切ったら scene に戻る。
       reply は scene の名前（文字列）、``(名前, {params})`` の組、または ``Reply`` そのもの。
-      道具を呼ばせるときは ``("tool_call", {"name": "ask_character_tool", "args": {...}})``
+      道具を呼ばせるときは ``("tool_call", {"name": "ask_character_tool", "args": {...}})``。1 つの応答に並べるときは
+      ``("tool_calls", {"calls": [(名前, 引数), ...]})``
     - ``requests`` / ``requests_for(provider, model)``: 記録した要求。鍵の値は残さない（ヘッダの名前だけ残す）
     - 公式の拒否の規則（``official_rejection``）は、場面と台本より先に見る。当たれば、場面に関わらず 400
 
 受ける道:
     - Anthropic: POST /v1/messages
-    - OpenAI:    POST /v1/chat/completions, POST /v1/responses
+    - OpenAI:    POST /v1/chat/completions, POST /v1/responses、POST /v1/embeddings（埋め込み）、
+      POST /v1/audio/transcriptions（書き起こし）。後の 2 つは、場面の "embedding" と "transcription" で答える
+    - Azure:     POST /openai/v1/chat/completions, POST /openai/v1/responses。中身は OpenAI と同じなので、provider は
+      "openai"。Azure で来たことは RecordedRequest.azure に残す
     - Gemini:    POST /v1*/models/{model}:generateContent
     それ以外の道は 404 を返し、provider="unknown" として記録する（SDK が道を変えたことに気づけるように）。
 
@@ -44,9 +48,12 @@ OS にポートを選ばせるので、網の内側で動く。
 
 from __future__ import annotations
 
+import base64
+import email
 import itertools
 import json
 import re
+import struct
 import threading
 import traceback
 from collections import defaultdict, deque
@@ -66,8 +73,11 @@ RECORDED_HEADER_VALUES = frozenset({
 
 # 契約テストが入れるダミーの鍵。鍵の形（sk-、AIza で始まるもの）にしない。
 DUMMY_API_KEY = "dummy-not-a-real-key"
+# WHY 別の値: OpenAI の鍵を Azure へ送る（またはその逆の）誤りを見分けるため。
+DUMMY_AZURE_KEY = "dummy-not-a-real-key-for-azure"
 
 _GEMINI_PATH = re.compile(r"^/v1[^/]*/models/(?P<model>[^/:]+):(?P<method>[A-Za-z]+)$")
+_AZURE_PREFIX = "/openai"
 
 
 @dataclass
@@ -79,9 +89,12 @@ class RecordedRequest:
         path:         送られたパス（クエリを含む、そのままの形）
         route:        クエリを除いたパス
         model:        要求のモデル名（Gemini はパスから、ほかは本文から読む）。読めなければ None
-        body:         本文の JSON。JSON でなければ {"_raw": 文字列}
+        body:         本文の JSON。ファイルを送る形（multipart）なら、欄の名前と値（ファイルは名前と長さだけ）。
+                      どちらでもなければ {"_raw": 文字列}
         header_names: 送られたヘッダの名前（小文字、並べ替え済み）。値は残さない
         headers:      RECORDED_HEADER_VALUES にあるヘッダだけの、名前と値
+        azure:        Azure の道で来たか
+        azure_key:    Azure のダミーの鍵で来たか（鍵の値は残さない）
     """
 
     provider: str
@@ -91,14 +104,17 @@ class RecordedRequest:
     body: dict[str, Any]
     header_names: list[str] = field(default_factory=list)
     headers: dict[str, str] = field(default_factory=dict)
+    azure: bool = False
+    azure_key: bool = False
 
 
 @dataclass
 class Reply:
-    """サーバが返す 1 回の応答。"""
+    """サーバが返す 1 回の応答。headers は、本文の種類と長さのほかに付ける見出し（Retry-After など）。"""
 
     status: int
     body: dict[str, Any]
+    headers: dict[str, str] = field(default_factory=dict)
 
 
 # ─── 応答の場面 ───────────────────────────────────────────────────
@@ -120,8 +136,8 @@ def _error_body(provider: str, status: int, message: str) -> dict[str, Any]:
     return {"error": {"code": status, "message": message, "status": "INVALID_ARGUMENT"}}
 
 
-def _anthropic_text(req: RecordedRequest, *, text: str = "ok") -> Reply:
-    """Anthropic Messages API の、本文 1 つの正常な応答。"""
+def _anthropic_text(req: RecordedRequest, *, text: str = "ok", usage: dict[str, Any] | None = None) -> Reply:
+    """Anthropic Messages API の、本文 1 つの正常な応答。usage には、足したい項目（キャッシュの読み書きなど）を渡す。"""
     return Reply(200, {
         "id": "msg_fake",
         "type": "message",
@@ -130,8 +146,14 @@ def _anthropic_text(req: RecordedRequest, *, text: str = "ok") -> Reply:
         "content": [{"type": "text", "text": text}],
         "stop_reason": "end_turn",
         "stop_sequence": None,
-        "usage": {"input_tokens": _USAGE_IN, "output_tokens": _USAGE_OUT},
+        "usage": {"input_tokens": _USAGE_IN, "output_tokens": _USAGE_OUT, **(usage or {})},
     })
+
+
+# Responses API の応答の ID。会話の中で重ならないように、プロセスで 1 つずつ増やす。
+# WHY: LangChain は、これをメッセージの ID に使う。同じ ID を返すと、LangGraph が前の応答を後の応答で書き換え、
+#      道具を呼んだ記録が消える（実 API の ID は、応答ごとに違う）。
+_response_ids = itertools.count(1)
 
 
 def _openai_text(req: RecordedRequest, *, text: str = "ok") -> Reply:
@@ -139,7 +161,7 @@ def _openai_text(req: RecordedRequest, *, text: str = "ok") -> Reply:
     model = req.model or "gpt-fake"
     if req.route.endswith("/responses"):
         return Reply(200, {
-            "id": "resp_fake",
+            "id": f"resp_fake_{next(_response_ids)}",
             "object": "response",
             "created_at": 0,
             "model": model,
@@ -254,6 +276,13 @@ def _openai_empty_length(req: RecordedRequest) -> Reply:
     return reply
 
 
+def _openai_responses_cut(req: RecordedRequest, *, output: list[dict[str, Any]]) -> Reply:
+    """出力の上限で切れた Responses の応答を返す（status が incomplete）。output は、そこまでに出た項目。"""
+    reply = _openai_text(req)
+    reply.body.update(status="incomplete", incomplete_details={"reason": "max_output_tokens"}, output=output)
+    return reply
+
+
 def _openai_refusal(req: RecordedRequest) -> Reply:
     """安全上の理由で応答を拒んだ応答を返す（content が null で、message.refusal に拒否の文）。
 
@@ -288,10 +317,12 @@ def _google_safety(req: RecordedRequest) -> Reply:
 
 
 def _http_error(provider: str) -> Callable[..., Reply]:
-    """HTTP のエラーを返す場面を作る。既定は 400。"""
+    """HTTP のエラーを返す場面を作る。既定は 400。headers で、応答の見出し（Retry-After など）を足せる。"""
 
-    def scene(req: RecordedRequest, *, status: int = 400, message: str = "fake error") -> Reply:
-        return Reply(status, _error_body(provider, status, message))
+    def scene(
+        req: RecordedRequest, *, status: int = 400, message: str = "fake error", headers: dict[str, str] | None = None,
+    ) -> Reply:
+        return Reply(status, _error_body(provider, status, message), dict(headers or {}))
 
     return scene
 
@@ -301,7 +332,7 @@ def _http_error(provider: str) -> Callable[..., Reply]:
 # Agent（langchain の create_agent）は、応答の型（MimiResponse など）を 2 通りで強制する。
 #   - ToolStrategy: 型を「道具」として tools に足し、tool_choice で必ずどれかを呼ばせる（OpenAI、Anthropic）
 #   - ProviderStrategy: 型の JSON Schema を API の構造化出力に渡す（Gemini の responseJsonSchema、
-#     道具の強制を受け付けない Anthropic のモデルの output_config.format）
+#     道具の強制を受け付けない Anthropic のモデルの output_config.format、GPT-6 の世代の text.format）
 # 既定の "ok" は、要求にどちらかがあれば、その JSON Schema から妥当な値を作って返す。無ければ本文だけを返す。
 # WHY: テストが台本を書かなくても、Agent が 1 往復で構造化の応答に着く。
 
@@ -371,6 +402,23 @@ def google_response_schema(req: RecordedRequest) -> dict[str, Any] | None:
     return config.get("responseJsonSchema") or config.get("responseSchema") or {}
 
 
+def google_thinking_level(req: RecordedRequest) -> str | None:
+    """Gemini の要求に書かれた考える量（大文字）を返す。無ければ None。
+
+    google-genai は、generationConfig の中のここだけを thinking_level の綴りで送る。綴りが変わっても読めるように、
+    両方を見る（実 API がどちらの綴りも受け付けるかは、ここでは確かめていない）。
+    """
+    thinking = (req.body.get("generationConfig") or {}).get("thinkingConfig") or {}
+    level = thinking.get("thinkingLevel") or thinking.get("thinking_level")
+    return str(level).upper() if level else None
+
+
+def openai_response_schema(req: RecordedRequest) -> dict[str, Any] | None:
+    """OpenAI の Responses の要求が構造化出力（ProviderStrategy、text.format）なら、その JSON Schema を返す。"""
+    form = (req.body.get("text") or {}).get("format") or {}
+    return form.get("schema") if form.get("type") == "json_schema" else None
+
+
 def anthropic_response_schema(req: RecordedRequest) -> dict[str, Any] | None:
     """Anthropic の要求が構造化出力（ProviderStrategy、output_config.format）なら、その JSON Schema を返す。"""
     form = (req.body.get("output_config") or {}).get("format") or {}
@@ -425,6 +473,59 @@ def _scene_tool_call(provider: str) -> Callable[..., Reply]:
     return scene
 
 
+# 場面 "tool_calls" で、道具の名前の代わりに書く印。応答の型の道具（MimiResponse など）で答える。
+STRUCTURED_REPLY = "<応答の型>"
+
+
+def _call_blocks(provider: str, reply: Reply) -> list[Any]:
+    """道具を呼ぶ応答の中の、呼び出しが入っている list を返す（Chat Completions、Responses、Messages、generateContent の形）。"""
+    if provider == "anthropic":
+        return reply.body["content"]
+    if provider == "openai":
+        return reply.body["output"] if "output" in reply.body else reply.body["choices"][0]["message"]["tool_calls"]
+    return reply.body["candidates"][0]["content"]["parts"]
+
+
+def _scene_tool_calls(provider: str) -> Callable[..., Reply]:
+    """1 つの応答に、道具の呼び出しを並べる場面を作る。
+
+    台本では ("tool_calls", {"calls": [(名前, 引数), ...]}) の形で使う。名前を STRUCTURED_REPLY にすると、要求にある
+    応答の型の道具を呼ぶ（引数は {"text": 本文}）。
+    """
+
+    def scene(req: RecordedRequest, *, calls: list[tuple[str, dict[str, Any]]]) -> Reply:
+        replies = []
+        for name, args in calls:
+            if name == STRUCTURED_REPLY:
+                name = structured_tool_name(req) or ""
+                args = example_from_schema(tool_schemas(req)[name], **args)
+            replies.append(_tool_call(provider, req, name, args))
+        for other in replies[1:]:
+            _call_blocks(provider, replies[0]).extend(_call_blocks(provider, other))
+        return replies[0]
+
+    return scene
+
+
+def _openai_embedding(req: RecordedRequest, *, vector: tuple[float, ...] = (1.0, 0.0)) -> Reply:
+    """OpenAI の埋め込みの応答。base64 を求められたら（SDK の既定）、float32 を詰めた base64 で返す。"""
+    packed = base64.b64encode(struct.pack(f"<{len(vector)}f", *vector)).decode("ascii")
+    return Reply(200, {
+        "object": "list",
+        "model": req.model,
+        "data": [{
+            "object": "embedding", "index": 0,
+            "embedding": packed if req.body.get("encoding_format") == "base64" else list(vector),
+        }],
+        "usage": {"prompt_tokens": _USAGE_IN, "total_tokens": _USAGE_IN},
+    })
+
+
+def _openai_transcription(req: RecordedRequest, *, text: str = "ok") -> Reply:
+    """OpenAI の書き起こしの応答（gpt-transcribe の json）。欄は、実 API に送って確かめた（2026-12-31）。"""
+    return Reply(200, {"text": text, "languages": [{"code": "ja"}], "usage": {"type": "duration", "seconds": 2}})
+
+
 def _scene_ok(provider: str) -> Callable[..., Reply]:
     """既定の正常な応答の場面を作る。構造化の要求には構造化で、ほかは本文で答える。"""
     text_reply = {"anthropic": _anthropic_text, "openai": _openai_text, "google": _google_text}[provider]
@@ -433,8 +534,10 @@ def _scene_ok(provider: str) -> Callable[..., Reply]:
         name = structured_tool_name(req)
         if name is not None:
             return _tool_call(provider, req, name, example_from_schema(tool_schemas(req)[name], text=text))
-        read_schema = {"google": google_response_schema, "anthropic": anthropic_response_schema}.get(provider)
-        schema = read_schema(req) if read_schema is not None else None
+        read_schema = {
+            "google": google_response_schema, "anthropic": anthropic_response_schema, "openai": openai_response_schema,
+        }[provider]
+        schema = read_schema(req)
         if schema is not None:
             value = example_from_schema(schema, text=text, required_only=provider == "anthropic")
             return text_reply(req, text=json.dumps(value, ensure_ascii=False))
@@ -452,6 +555,33 @@ def _anthropic_after_thinking(scene: Callable[..., Reply]) -> Callable[..., Repl
     def wrapped(req: RecordedRequest, *, thinking: str = "", signature: str = "fake-signature", **params: Any) -> Reply:
         reply = scene(req, **params)
         reply.body["content"].insert(0, {"type": "thinking", "thinking": thinking, "signature": signature})
+        return reply
+
+    return wrapped
+
+
+def _openai_after_reasoning(scene: Callable[..., Reply]) -> Callable[..., Reply]:
+    """場面の応答の先頭に、考えた跡（reasoning の項目）を足した場面を作る。Responses の要求だけに使える。
+
+    store=False で送ると、実 API は考えの中身を暗号（encrypted_content）で返し、次の要求に積み直すことを求める。
+    """
+
+    def wrapped(req: RecordedRequest, *, encrypted: str = "fake-encrypted", **params: Any) -> Reply:
+        reply = scene(req, **params)
+        reply.body["output"].insert(
+            0, {"type": "reasoning", "id": "rs_fake", "summary": [], "encrypted_content": encrypted},
+        )
+        return reply
+
+    return wrapped
+
+
+def _google_signed(scene: Callable[..., Reply]) -> Callable[..., Reply]:
+    """場面の応答の最初の部品に、考えた跡の署名（thoughtSignature。base64）を付けた場面を作る。"""
+
+    def wrapped(req: RecordedRequest, *, signature: str = "ZmFrZQ==", **params: Any) -> Reply:
+        reply = scene(req, **params)
+        reply.body["candidates"][0]["content"]["parts"][0]["thoughtSignature"] = signature
         return reply
 
     return wrapped
@@ -484,6 +614,7 @@ SCENES: dict[str, dict[str, Callable[..., Reply]]] = {
         "ok": _scene_ok("anthropic"),
         "text": _anthropic_text,
         "tool_call": _scene_tool_call("anthropic"),
+        "tool_calls": _scene_tool_calls("anthropic"),
         "thinking_first": _anthropic_thinking_first,
         "thinking_ok": _anthropic_after_thinking(_scene_ok("anthropic")),
         "thinking_tool_call": _anthropic_after_thinking(_scene_tool_call("anthropic")),
@@ -497,14 +628,21 @@ SCENES: dict[str, dict[str, Callable[..., Reply]]] = {
         "ok": _scene_ok("openai"),
         "text": _openai_text,
         "tool_call": _scene_tool_call("openai"),
+        "tool_calls": _scene_tool_calls("openai"),
+        "thinking_tool_call": _openai_after_reasoning(_scene_tool_call("openai")),
         "empty_length": _openai_empty_length,
+        "responses_cut": _openai_responses_cut,
         "refusal": _openai_refusal,
+        "embedding": _openai_embedding,
+        "transcription": _openai_transcription,
         "http_error": _http_error("openai"),
     },
     "google": {
         "ok": _scene_ok("google"),
         "text": _google_text,
         "tool_call": _scene_tool_call("google"),
+        "tool_calls": _scene_tool_calls("google"),
+        "thinking_tool_call": _google_signed(_scene_tool_call("google")),
         "max_tokens_no_text": _google_max_tokens_no_text,
         "safety": _google_safety,
         "http_error": _http_error("google"),
@@ -573,8 +711,44 @@ _ANTHROPIC_MODEL_RULES: dict[str, _ModelRules] = {
 }
 
 
+# GPT-6 の世代が受け付ける、考える量。モデル名の先頭で引く。
+# 公式（2026-12-27 に読んだ、モデルごとの資料。送って確かめていない。400 の文は、形だけを真似て作った）
+_GPT_6_EFFORTS: dict[str, frozenset[str]] = {
+    "gpt-6.3-astra": frozenset({"low", "medium", "high", "xhigh", "max"}),
+    "gpt-6.2-sol": frozenset({"low", "medium", "high", "xhigh", "max"}),
+    "gpt-6.1-terra": frozenset({"none", "low", "medium", "high", "xhigh", "max"}),
+    "gpt-6-luna": frozenset({"none", "low", "medium", "high", "xhigh", "max"}),
+}
+
+
+def _openai_rejection(req: RecordedRequest) -> Reply | None:
+    """GPT-6 の世代の拒否。受け付けない考える量と、Chat Completions での道具（Luna が考えないときだけ通る）。"""
+    model, body = req.model or "", req.body
+    efforts = next((e for prefix, e in _GPT_6_EFFORTS.items() if model.startswith(prefix)), None)
+    if efforts is None:
+        return None
+    chat = req.route.endswith("/chat/completions")
+    effort = body.get("reasoning_effort") if chat else (body.get("reasoning") or {}).get("effort")
+    if effort is not None and effort not in efforts:
+        return Reply(400, _error_body("openai", 400, f"Unsupported reasoning effort for this model: {effort}"))
+    if chat and body.get("tools") and not (model.startswith("gpt-6-luna") and effort == "none"):
+        return Reply(400, _error_body("openai", 400, "Tool calling requires the Responses API for this model."))
+    return None
+
+
+def _google_rejection(req: RecordedRequest) -> Reply | None:
+    """Gemini 4 Neon の拒否。考える量の minimal を受け付けない（公式。送って確かめていない）。"""
+    if (req.model or "").startswith("gemini-4-neon") and google_thinking_level(req) == "MINIMAL":
+        return Reply(400, _error_body("google", 400, "Thinking level MINIMAL is not supported for this model."))
+    return None
+
+
 def official_rejection(req: RecordedRequest) -> Reply | None:
     """公式の拒否の規則に当たれば 400 の応答を、当たらなければ None を返す。"""
+    if req.provider == "openai":
+        return _openai_rejection(req)
+    if req.provider == "google":
+        return _google_rejection(req)
     if req.provider != "anthropic":
         return None
     body = req.body
@@ -604,7 +778,9 @@ def _classify(route: str, body: dict[str, Any]) -> tuple[str, str | None]:
     """パスからプロバイダを、パスか本文からモデル名を読む。"""
     if route == "/v1/messages":
         return "anthropic", body.get("model")
-    if route in ("/v1/chat/completions", "/v1/responses"):
+    # WHY Azure に埋め込みと書き起こしを入れない: L2 は、この 2 つをいつも OpenAI へ直接送る。
+    if route in ("/v1/chat/completions", "/v1/responses", "/v1/embeddings", "/v1/audio/transcriptions",
+                 f"{_AZURE_PREFIX}/v1/chat/completions", f"{_AZURE_PREFIX}/v1/responses"):
         return "openai", body.get("model")
     match = _GEMINI_PATH.match(route)
     if match and match["method"] == "generateContent":
@@ -713,8 +889,12 @@ class FakeLLMServer:
     def _serve(self, handler: BaseHTTPRequestHandler) -> Reply:
         """要求を読んで記録し、返す応答を決める。"""
         raw = _read_body(handler)
+        content_type = handler.headers.get("Content-Type") or ""
         try:
-            body = json.loads(raw) if raw else {}
+            if content_type.startswith("multipart/form-data"):
+                body = _parse_multipart(content_type, raw)
+            else:
+                body = json.loads(raw) if raw else {}
         except ValueError:
             body = {"_raw": raw.decode("utf-8", "replace")}
         if not isinstance(body, dict):
@@ -731,6 +911,8 @@ class FakeLLMServer:
             body=body,
             header_names=names,
             headers={k.lower(): v for k, v in handler.headers.items() if k.lower() in RECORDED_HEADER_VALUES},
+            azure=route.startswith(f"{_AZURE_PREFIX}/"),
+            azure_key=handler.headers.get("authorization") == f"Bearer {DUMMY_AZURE_KEY}",
         )
         with self._lock:
             self.requests.append(recorded)
@@ -745,6 +927,8 @@ class FakeLLMServer:
             handler.send_response(reply.status)
             handler.send_header("Content-Type", "application/json")
             handler.send_header("Content-Length", str(len(payload)))
+            for name, value in reply.headers.items():
+                handler.send_header(name, value)
             handler.end_headers()
             handler.wfile.write(payload)
         except OSError:
@@ -763,6 +947,17 @@ class FakeLLMServer:
             return item
         name, params = (item, {}) if isinstance(item, str) else item
         return SCENES[req.provider][name](req, **params)
+
+
+def _parse_multipart(content_type: str, raw: bytes) -> dict[str, Any]:
+    """ファイルを送る形（multipart/form-data）の本文を、欄の名前 → 値 にする。ファイルは、名前と長さだけにする。"""
+    message = email.message_from_bytes(f"Content-Type: {content_type}\r\n\r\n".encode("ascii") + raw)
+    fields: dict[str, Any] = {}
+    for part in message.get_payload():
+        value, filename = part.get_payload(decode=True), part.get_filename()
+        name = part.get_param("name", header="content-disposition")
+        fields[name] = value.decode("utf-8") if filename is None else {"filename": filename, "bytes": len(value)}
+    return fields
 
 
 def _read_body(handler: BaseHTTPRequestHandler) -> bytes:

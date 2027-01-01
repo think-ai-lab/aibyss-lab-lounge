@@ -1,14 +1,15 @@
 """
 モデルごとの設定の表（llm.get_model_settings）の契約テスト
 
-Anthropic の新しい世代のモデルは、考えない設定の形、temperature、道具の強制（tool_choice の any）を受け付けるかが
-モデルごとに違い、合わない形は 400 で拒まれる。L2 は表で送る中身を決めるので、characters.py のモデル名を
+Anthropic の新しい世代のモデルは、考えない設定の形と、道具の強制（tool_choice の any）を受け付けるかがモデルごとに
+違い、合わない形は 400 で拒まれる。L2 は表で送る中身を決めるので、characters.py のモデル名を
 書き換えるだけで替えられる。ここでは本物の SDK と LangChain を、実 API と同じ規則で拒む偽の LLM サーバへ向けて、
 次を確かめる。
 
 - 3 つのモデル × 表を読む所（Agent、協働先の Agent、call_llm、filler、router）で、要求が通り、表のとおりの本文を送る
 - 考えた跡（thinking のブロック）が先頭にある応答を読める。Agent の次の要求に、署名ごとそのまま送り返す
 - 型に合わないまま終わった応答（schema_enforcement_failed）を捨て、フォールバックで答える
+- 断られた応答は、型の渡し方がどちらでも、同じモデルへ送り直さない
 - 表にないモデルには何も足さない（送る中身の全体は test_contract_digests.py の golden が見る）
 
 表の中身は、実装の表を読まずにここへ書き写している。実装の表を書き換えたら、ここも赤くなる。
@@ -38,6 +39,11 @@ _EXPECTED = {
 _MODELS = list(_EXPECTED)
 # つなぎの言葉の出力の上限が、ふだん（150）と違うモデル。考えるのを切れないので、考える分を足す。
 _FILLER_MAX_TOKENS = {"claude-sonnet-5-6": 150 + 1024}
+# 今のキャラが使うモデルのうち、設定の表にあるもの。表にあるモデルへ替えると送る中身が変わるので、ここへも書き写す。
+_CURRENT_IN_TABLE = {
+    "mimi": {"gpt-6.2-sol"}, "chisame": {"gemini-helium", "gemini-3.5-flash-lite"}, "sakura": {"claude-sonnet-5-6"},
+    "octamaid": {"gpt-6-luna"}, "aruka": {"claude-sonnet-5-6"},
+}
 # Agent を流すキャラ。モデルは引数で渡すので、登録のモデルは使わない。
 _SLUG = "sakura"
 _PROMPT = "あなたはテストのキャラです。"
@@ -51,7 +57,7 @@ def _run_agent_turn(env, model: str):
 
 
 def _run_collab(env, model: str) -> str:
-    """そのモデルで、協働先の Agent（create_react_agent）を 1 回流す。"""
+    """そのモデルで、協働先の Agent を 1 回流す。"""
     return _run_collaboration_agent(
         question="どう思う？", model=model, provider="anthropic", combined_prompt=_PROMPT,
         character_slug=_SLUG, common=env.common,
@@ -59,7 +65,7 @@ def _run_collab(env, model: str) -> str:
 
 
 def _assert_settings(body: dict, model: str) -> None:
-    """要求の本文の、考える量、考えない設定、temperature が表のとおりであることを確かめる。"""
+    """要求の本文の、考える量と考えない設定が表のとおりで、temperature が無いことを確かめる。"""
     thinking, _ = _EXPECTED[model]
     assert body["output_config"]["effort"] == "low"
     assert body.get("thinking") == thinking
@@ -117,7 +123,7 @@ def test_agent_sends_the_table_and_gets_a_structured_reply(agent_env, caplog, mo
 
 @pytest.mark.parametrize("model", _MODELS)
 def test_collaboration_agent_sends_the_table(agent_env, model):
-    """協働先の Agent も同じ設定で通る。並列の道具の禁止（auto のまま）も、要求に残る。"""
+    """協働先の Agent も同じ設定で通る。道具の強制（tool_choice）は付かない。"""
     agent_env.llm.scene("anthropic", "ok", text="協働先の答え")
 
     assert _run_collab(agent_env, model) == "協働先の答え"
@@ -126,7 +132,7 @@ def test_collaboration_agent_sends_the_table(agent_env, model):
     _assert_settings(sent.body, model)
     assert sent.body["max_tokens"] == 4096
     assert set(tool_schemas(sent)) == {"web_search_tool"}, "Agent でなく単発の呼び出しになっている"
-    assert sent.body["tool_choice"] == {"type": "auto", "disable_parallel_tool_use": True}
+    assert "tool_choice" not in sent.body
 
 
 @pytest.mark.parametrize("model", _MODELS)
@@ -155,15 +161,18 @@ def test_call_llm_prefers_what_the_caller_passes(fake_llm):
 
 
 def test_models_outside_the_table_get_no_settings():
-    """表にないモデルの設定は空。名前は完全一致で引く。今のキャラで、表にあるモデルを使うのはアルカだけ。"""
-    in_table = {c.slug for c in get_all_characters() if {c.llm_model, c.filler_model} & set(_EXPECTED)}
-    assert in_table == {"aruka"}
-    current = {m for c in get_all_characters() if c.slug not in in_table for m in (c.llm_model, c.filler_model)}
-    for model in current | {"claude-haiku-4-5", "claude-opus-5-5", "claude-sonnet-5", "claude-sonnet-5-5-x"}:
+    """表にないモデルの設定は空。名前は完全一致で引く。今のキャラで、表にあるモデルを使うのは、書き写した人だけ。"""
+    in_table = {}
+    for char in get_all_characters():
+        used = {m for m in (char.llm_model, char.filler_model) if get_model_settings(m) != ModelSettings()}
+        if used:
+            in_table[char.slug] = used
+    assert in_table == _CURRENT_IN_TABLE
+    for model in ("claude-haiku-4-5", "claude-opus-5-5", "claude-sonnet-5", "claude-sonnet-5-5-x"):
         settings = get_model_settings(model)
         assert settings == ModelSettings(), model
         assert settings.request_options() == {}, model
-        assert settings.send_temperature and not settings.native_structured_output, model
+        assert not settings.native_structured_output, model
         assert settings.extra_output_tokens == 0, model
 
 
@@ -208,7 +217,21 @@ def test_agent_sends_thinking_back_unchanged_after_a_tool(agent_env, memory_tool
     assert [b["type"] for b in assistant["content"]] == ["thinking", "tool_use"]
 
 
-# ─── 型に合わないまま終わった応答 ─────────────────────────────────
+# ─── 断られた応答と、型に合わないまま終わった応答 ─────────────────
+
+
+@pytest.mark.parametrize("model", _MODELS)
+def test_refusal_is_not_sent_again(agent_env, model):
+    """断られた応答は拒否として扱い、同じモデルへ送り直さない。
+
+    WHY: 型を API の構造化出力で渡すモデルでは、型の読み取りの失敗が先に立つと、拒否だと分からずに送り直してしまう。
+    """
+    agent_env.llm.scene("anthropic", "refusal")
+
+    result = _run_agent_turn(agent_env, model)
+
+    assert (result.text, result.degraded) == ("", "refusal")
+    assert len(agent_env.llm.requests_for("anthropic", model)) == 1
 
 
 @pytest.mark.parametrize("params", [

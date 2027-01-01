@@ -8,7 +8,7 @@ debug.py — ローカル debug artifacts 書き出し
 
 【出力ファイル】
   logs/stt_output.json    ← STT 結果（テキスト・信頼度・duration 等）
-  logs/retrieval.json     ← 検索結果（doc_ids, scores, latency）
+  logs/retrieval.json     ← 検索結果（doc_ids, scores, latency）。書くのは、いまの流れに入っていない検索ノードだけ
   logs/llm_prompt.txt     ← LLM に渡したプロンプト全文
   logs/llm_response.txt   ← LLM の応答全文
 

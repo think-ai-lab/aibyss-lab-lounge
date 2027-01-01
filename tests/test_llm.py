@@ -211,7 +211,11 @@ class TestReasonText:
 
 
 class TestFinishReason:
-    """_finish_reason: finish_reason か stop_reason (Anthropic) を読む。無ければ "stop"。"""
+    """_finish_reason: finish_reason か stop_reason (Anthropic) を読む。無ければ "stop"。
+
+    normalized_finish_reason (LangChain がそろえた綴り) は、finish_reason が OpenAI の Responses API の
+    状態の名前 (completed など) のときだけ使う。ほかの応答では、提供元の綴りのまま返す。
+    """
 
     @pytest.mark.parametrize("meta, expected", [
         ({"finish_reason": "length"}, "length"),
@@ -220,6 +224,15 @@ class TestFinishReason:
         ({"finish_reason": "MAX_TOKENS", "stop_reason": "x"}, "MAX_TOKENS"),
         ({}, "stop"),
         ({"finish_reason": None, "stop_reason": None}, "stop"),
+        ({"finish_reason": "completed", "normalized_finish_reason": "stop"}, "stop"),
+        ({"finish_reason": "completed", "normalized_finish_reason": "refusal"}, "refusal"),
+        ({"finish_reason": "incomplete", "normalized_finish_reason": "length"}, "length"),
+        ({"finish_reason": "incomplete", "normalized_finish_reason": "content_filter"}, "content_filter"),
+        ({"finish_reason": "incomplete", "normalized_finish_reason": "other"}, "length"),
+        ({"finish_reason": "incomplete"}, "length"),
+        ({"finish_reason": "completed"}, "completed"),
+        ({"finish_reason": "MAX_TOKENS", "normalized_finish_reason": "length"}, "MAX_TOKENS"),
+        ({"stop_reason": "tool_use", "normalized_finish_reason": "tool_call"}, "tool_use"),
     ])
     def test_reads_the_metadata(self, meta, expected):
         assert llm_mod._finish_reason(SimpleNamespace(response_metadata=meta)) == expected

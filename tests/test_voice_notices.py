@@ -285,16 +285,14 @@ class TestOctamaidNotice:
         assert (result.speaker, result.source, result.reason, result.discarded) == ("octamaid", "llm", None, None)
         assert model.calls[0][0].endswith("ミミ様の発言: 金色がよい。")
 
-    def test_uses_the_same_model_as_her_usual_reply(self, model, providers, stage, monkeypatch):
-        from lab_lounge.pipeline import _get_llm_mode
-
-        monkeypatch.setenv("L2_LLM_PROVIDER", "google")
-        monkeypatch.setenv("L2_LLM_MODEL", "既定のモデル")
+    @pytest.mark.parametrize("provider,retries", [("openai", 0), ("google", 1)])  # google は 0 を「既定の回数」と読む
+    def test_uses_the_same_model_as_her_usual_reply(self, model, providers, stage, monkeypatch, provider, retries):
+        octamaid = dataclasses.replace(CHARACTER_REGISTRY["octamaid"], llm_provider=provider, llm_model="いつものモデル")
+        monkeypatch.setitem(CHARACTER_REGISTRY, "octamaid", octamaid)
         vn.tell_studio_remark("mimi", "はい。", stage.outlet)
         kwargs = model.calls[0][1]
-        assert (True, kwargs["provider"], kwargs["model"]) == _get_llm_mode(CHARACTER_REGISTRY["octamaid"])
-        assert kwargs["system_prompt"] == load_system_prompt(CHARACTER_REGISTRY["octamaid"])
-        assert kwargs["max_retries"] == 1  # google は 0 を「既定の回数だけ再試行」と読む
+        assert (kwargs["provider"], kwargs["model"], kwargs["max_retries"]) == (provider, "いつものモデル", retries)
+        assert kwargs["system_prompt"] == load_system_prompt(octamaid)
 
     @pytest.mark.parametrize("tell,instruction,line", [
         (lambda o: vn.tell_studio_remark("sakura", "はい。", o),
@@ -552,14 +550,47 @@ class TestQuiet:
     def test_counted_from_the_later_of_the_last_sound_and_the_turn(self, monkeypatch):
         clock = SimpleNamespace(now=100.0)
         monkeypatch.setattr(vn, "_monotonic", lambda: clock.now)
-        monkeypatch.setattr(vn, "_sound_ended_at", float("-inf"))
         assert vn.quiet_left(3.0, 99.0) == 2.0  # まだ何も鳴っていない
-        vn.note_sound_ended()
+        with vn.sounding("mimi"):
+            assert vn.quiet_left(3.0, 99.0) == 2.0  # 鳴り終わってから数える
         clock.now = 101.0
         assert vn.quiet_left(3.0, 99.0) == 2.0
         assert vn.quiet_left(3.0, 100.5) == 2.5  # 最後の音は、前のターン
         clock.now = 110.0
         assert vn.quiet_left(3.0, 99.0) == 0.0
+
+    def test_who_spoke_last_and_how_long_ago(self, monkeypatch):
+        clock = SimpleNamespace(now=100.0)
+        monkeypatch.setattr(vn, "_monotonic", lambda: clock.now)
+        assert vn.last_voice() == (None, None)  # まだだれも話していない
+        with vn.sounding("mimi"):  # 100〜104
+            clock.now = 104.0
+            assert vn.last_voice() == ("mimi", 0.0)  # 話している最中
+        clock.now = 110.0
+        with vn.sounding("chisame"):  # 110〜120
+            clock.now = 115.0
+            assert vn.last_voice() == ("chisame", 0.0)
+            assert vn.last_voice(6.0) == ("mimi", 5.0)  # 6 秒前 (109) には、まだ話し始めていない
+            clock.now = 120.0
+        clock.now = 121.0
+        assert vn.last_voice() == ("chisame", 1.0)
+        assert vn.last_voice(3.0) == ("chisame", 0.0)  # 118 には話している最中
+        assert vn.last_voice(18.0) == ("mimi", 0.0)
+        assert vn.last_voice(30.0) == (None, None)
+
+    def test_a_voice_cut_by_an_error_is_not_counted(self, monkeypatch):
+        """例外で抜けた声を「いま鳴っている」や「直前の声」と数えない。"""
+        with vn.sounding("mimi"):
+            pass
+        with pytest.raises(OSError), vn.sounding("chisame"):
+            raise OSError("音が出せない")
+        assert vn.last_voice()[0] == "mimi" and len(vn._sounds) == 1
+
+    def test_only_the_recent_voices_are_kept(self):
+        for _ in range(100):
+            with vn.sounding("mimi"):
+                pass
+        assert len(vn._sounds) == vn._KEEP_SOUNDS
 
 
 class TestMayStart:

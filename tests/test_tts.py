@@ -5,6 +5,8 @@ test_tts.py — tts.synthesize テスト
 edge-tts / mutagen がインストールされていなくても動作する。
 """
 
+import logging
+
 import pytest
 from unittest.mock import ANY, MagicMock
 
@@ -285,6 +287,23 @@ class TestCallVoicevoxChunking:
         expected = 1000 * len(result.chunk_audio_urls)
         assert result.duration_ms == expected
 
+    def test_units_are_spelled_only_in_the_spoken_text(self, tmp_path, monkeypatch):
+        """「10,935 m」を「エム」と読ませない。画面へ渡す文は、元のまま。"""
+        spoken, shown = [], []
+
+        def fake_generate(text, *, speaker_id, voicevox_url, filepath):
+            spoken.append(text)
+            filepath.write_bytes(b"RIFF")
+            return 500, 24000
+
+        monkeypatch.setattr(tts_mod, "_generate_voicevox_single_file", fake_generate)
+        tts_mod._call_voicevox(
+            "深さは 10,935 m です。", voice="89", output_dir=str(tmp_path), speaker="octamaid",
+            on_chunk_ready=lambda url, text, last, speaker: shown.append(text),
+        )
+        assert spoken == ["深さは 10,935メートル です。"]
+        assert shown == ["深さは 10,935 m です。"]
+
     def test_speaker_defaults_to_voicevox_prefix(self, tmp_path):
         """speaker 未指定時は TTSResult.speaker が voicevox-<id> 形式。"""
         result = tts_mod._call_voicevox(
@@ -428,6 +447,55 @@ class TestParseVoicepeakJson:
         assert tts_mod._extract_say_lines(text) == "主機能を試験中です。"
 
 
+class TestSlightlyBrokenAnswers:
+    """言いたいことの変わらない崩れは読む。読めないときは、崩れの種類と位置を、答えの文を入れずに伝える。
+
+    WHY: 協働の相手には応答の型を渡さないので、JSON の形が少し崩れることがある。読めないと、同じ問いをもう一度
+         LLM に聞くことになり、相手の声がその分遅れる。
+    """
+
+    @pytest.mark.parametrize("text, expected", [
+        pytest.param('{"speed": 110, "pose": "happy", "response": "一つめです。\n二つめです。"}', "一つめです。\n二つめです。", id="生の改行"),
+        pytest.param('{"speed": 110, "pose": "happy", "response": "一つめ\tです。"}', "一つめ\tです。", id="生のタブ"),
+        pytest.param('{"speed": 110, "pose": "happy", "response": "水は￥150です。"}', "水は￥150です。", id="円の記号"),
+        # 先に半角へ戻すと、「\/」が「/」の別の書き方として読め、「￥」が消えてしまう
+        pytest.param('{"speed": 110, "pose": "happy", "response": "100￥/個です。"}', "100￥/個です。", id="円の記号と斜線"),
+        pytest.param('{"speed": 110, "pose": "happy", "response": "＂バ＂と読みます。"}', "＂バ＂と読みます。", id="全角の引用符"),
+        pytest.param('```json\n{"speed": 110, "pose": "happy", "response": "はい。"}\n```\n以上です。', "はい。", id="後ろの文"),
+        pytest.param('{"speed": 110, "pose": "happy", "response": "はい。"}\n{"response": "別の案です。"}', "はい。", id="JSON が 2 つ"),
+        # VOICEPEAK 用に、JSON を丸ごと全角へ直したもの
+        pytest.param('｛＂speed＂: 110, ＂pose＂: ＂happy＂, ＂response＂: ＂はい。＂｝', "はい。", id="丸ごと全角"),
+        # 声にする文の記号は、どの読み方でも半角へそろえる
+        pytest.param('{"speed": 110, "pose": "happy", "response": "本当？（笑）！"}', "本当?(笑)!", id="記号は半角"),
+    ])
+    def test_still_read(self, text, expected):
+        assert tts_mod._parse_voicepeak_json(text) == (expected, None, 110, "happy")
+
+    @pytest.mark.parametrize("text, why", [
+        ('{"response": "彼は"バ"と言った。"}', "JSON の断片です (Expecting ',' delimiter。26 文字のうち、17 文字まで読めた)"),
+        ('{"response": "深海の', "JSON の断片です (Unterminated string starting at。17 文字のうち、13 文字まで読めた)"),
+        ('{"response": "深海の話"', "JSON の断片です (Expecting ',' delimiter。19 文字のうち、19 文字まで読めた)"),
+        ('{"emotion": {"happy": 50}, "speed": 100}', "JSON の断片です (response がない。項目は 2 個)"),
+        ('{"speed": ' + "9" * 5000 + ', "response": "はい。"}', "JSON の断片です (読めない数がある)"),
+        ("```\n囲みだけ", "JSON の断片です"),
+        ('```と書くと {"response": "はい"} になります', "JSON の断片です"),  # 囲みの行ではないので、中の例を答えにしない
+    ])
+    def test_reason_tells_the_kind_and_the_place(self, text, why):
+        from lab_lounge.graph import _spoken_text, _unspeakable_reason
+
+        assert _unspeakable_reason(_spoken_text(text)) == why
+
+    @pytest.mark.parametrize("text, spoken", [
+        ("今日は{笑}ですね", "今日は{笑}ですね"),
+        ('返し方は {"response": "はい"} のような形です。', '返し方は {"response": "はい"} のような形です。'),
+        ('SAY: こんにちは。\nLOG: {"response": "ok"}', "こんにちは。"),
+        ('エラー: 上流が {"response": "Internal Server Error"} を返しました', 'エラー: 上流が {"response": "Internal Server Error"} を返しました'),
+    ])
+    def test_json_in_the_middle_of_talk_is_not_the_answer(self, text, spoken):
+        """JSON で始まらない応答は、ふつうの文。途中の {"response": ...} だけを取り出して読まない。"""
+        assert tts_mod._parse_voicepeak_json(text) == (spoken, None, None, None)
+
+
 class TestParseVoicepeakJsonGuards:
     """_parse_voicepeak_json が、壊れた値でも本文を返し、合成を例外で落とさないこと。
 
@@ -486,6 +554,42 @@ class TestParseVoicepeakJsonGuards:
         """dict のままにして、「emotion の指定なし」を VOICEPEAK 側の `if emotion:` が読み分ける。"""
         _, emotion, _, _ = tts_mod._parse_voicepeak_json('{"emotion": {"happy": "high"}, "response": "x"}')
         assert emotion == {}
+
+    @pytest.mark.parametrize("raw,expected", [
+        ("49", None), ("50", 50), ("200", 200), ("201", None),
+        ("1", None),
+        ("1.2", None),   # int() で 1 になる。倍率のつもりの値
+        ("true", None),  # int(True) は 1
+    ])
+    def test_speed_outside_the_range_becomes_none(self, raw, expected):
+        """範囲の外の speed は、読めない値と同じく None にする（端の値は通す）。
+
+        WHY: そのまま声の道具へ渡すと、speed: 1 は irodori で長さが 100 倍の指定になる。
+        """
+        text = '{"speed": %s, "response": "こんにちは"}' % raw
+        say, _, speed, _ = tts_mod._parse_voicepeak_json(text)
+        assert (say, speed) == ("こんにちは", expected)
+
+    @pytest.mark.parametrize("raw,expected", [("-5", 0), ("0", 0), ("100", 100), ("250", 100)])
+    def test_emotion_outside_the_range_is_clamped(self, raw, expected):
+        """範囲の外の感情は、項目を捨てずに端の値へ丸める。"""
+        text = '{"emotion": {"happy": %s}, "response": "x"}' % raw
+        assert tts_mod._parse_voicepeak_json(text)[1] == {"happy": expected}
+
+    def test_out_of_range_values_are_logged_once_without_the_text(self, caplog):
+        """外れた値は 1 行にまとめて残す。書くのは項目の名前と数だけで、本文はログに出さない。"""
+        caplog.set_level(logging.INFO, logger="lab_lounge.tts")
+        text = '{"emotion": {"happy": 250, "sad": -5, "fun": 30}, "speed": 210, "response": "ひみつの本文"}'
+        tts_mod._parse_voicepeak_json(text)
+        (record,) = caplog.records
+        assert record.levelno == logging.INFO
+        assert record.getMessage() == "LLM の応答の数が範囲の外です: emotion.happy=250, emotion.sad=-5, speed=210"
+
+    def test_values_inside_the_range_are_not_logged(self, caplog):
+        """ふつうの応答ではログを増やさない。"""
+        caplog.set_level(logging.INFO, logger="lab_lounge.tts")
+        tts_mod._parse_voicepeak_json('{"emotion": {"happy": 100}, "speed": 50, "response": "x"}')
+        assert caplog.records == []
 
     def test_bad_values_do_not_stop_a_whole_voicevox_turn(self, tmp_path, monkeypatch):
         """VOICEVOX の経路（octamaid）で、speed と emotion が壊れた応答でも合成まで届く。"""

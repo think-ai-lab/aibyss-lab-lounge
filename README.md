@@ -8,11 +8,14 @@ Event Bus (Redis Streams) に Event Envelope として publish する。複数�
 > 深海×AI をテーマにした AITuber 配信を「反応するだけ」から「待ち感のない対話」へ。
 > L2 は *崩れない配信体験* を支える低レイテンシ＆フォールバック重視のランタイム。
 
-> **実装状況** (2026-05-25):
-> - Walking Skeleton 〜 Real E2E 〜 Grounded E2E (RAG) — テキスト/音声エミッタ・real STT/LLM/TTS・seed corpus + C2 検索
-> - **Axis A〜D** — マルチキャラクター・Porcupine ウェイクワード・意図ゲート・OBS 立ち絵・WebRTC VAD・C2 意味検索 (RRF merge)・フィラー・Agent 自律化 (LangGraph) + MCP ツール・faster-whisper
-> - **Phase 0.5 系列** — 挙手制自発介入 (dispatcher 状態機械)・CharacterStatusManager (7 状態)・案 R リファクタ + dead code cleanup・bubble 3 系統分離・各種実走品質改善
-> - テスト: 外部呼び出しはすべて mock（警告 0 維持）
+> **いま動くもの**:
+> - **声の入り口から出口まで** — マイクの聞き取り、書き起こし、キャラの振り分け、LLM の応答、キャラの声の再生、Redis へのイベント発行
+> - **協働** — キャラがほかのキャラに聞いたり（`ask_character`）、Web を検索したりして答える（設定で有効にする）
+> - **挙手** — 呼ばれていないキャラが手を挙げ、承認されたら話す（`bg-continuous` の聞き方）
+> - **記憶の検索** — 同梱の資料と、C2 に残る会話の履歴を引く（設定で有効にする）
+> - **声の不調の知らせ** — 声が作れないときは、別のキャラが声で知らせる
+> - **OBS** — 立ち絵の切り替え
+> - **配信前の点検** — `preflight` で、設定と経路を確かめる
 
 関連リポジトリ: [C2 = aibyss-coral-chronicle](https://github.com/think-ai-lab/aibyss-coral-chronicle)（歴史書 / RAG）・[V2 = aibyss-nautilus-v2](https://github.com/think-ai-lab/aibyss-nautilus-v2)（HUD）・[aibyss-workspace](https://github.com/think-ai-lab/aibyss-workspace)（港 / 共通スキーマ）。
 
@@ -24,26 +27,27 @@ Event Bus (Redis Streams) に Event Envelope として publish する。複数�
 flowchart TD
     subgraph LOOP["run_loop（連続ループ）"]
         direction TB
-        WK["Wake backend<br/>porcupine / keyboard / speech / bg-continuous"]
-        REC["audio_io 録音 + VAD（webrtc / rms）"]
-        STT["STT（OpenAI Whisper / faster-whisper / sherpa-onnx）"]
-        RTR["router（wake hint → 文字列一致 → LLM router → default）"]
+        WK["Wake backend<br/>porcupine / speech / sherpa / continuous / bg-continuous / keyboard"]
+        REC["マイク録音 + VAD（webrtc / rms）"]
+        STT["書き起こし（OpenAI / faster-whisper。sherpa の聞き方は sherpa-onnx）"]
+        RTR["router（wake hint → 名前の文字列一致 →（複数の名前なら）LLM router → default）"]
         DSP["Dispatcher（応答可否・挙手・承認判定）"]
         PIP["run_pipeline() 実行"]
-        PLY["audio_io 再生 + OBS 立ち絵同期"]
+        PLY["音声の再生 + OBS 立ち絵同期"]
         WK --> REC --> STT --> RTR --> DSP --> PIP --> PLY
         PLY -->|次ターンへ| WK
     end
     subgraph PIPE["run_pipeline() / LangGraph StateGraph"]
         direction TB
         UF["utterance.final（発行）"]
-        RET["retrieval<br/>CompositeRetriever: LocalRetriever（seed） + C2Retriever（HTTP /retrieve）を RRF merge"]
-        GEN["generation<br/>simple LLM node ｜ ReAct agent + MCP tools"]
+        GEN["generation<br/>LLM を 1 回呼ぶ ｜ Agent（道具: ask_character / web_search / retrieve_memory）"]
         LF["llm.final（発行）"]
-        TTS["TTS 合成（VOICEVOX / VOICEPEAK / Edge TTS, chunk 再生）"]
+        TTS["声の合成（irodori / VOICEVOX / VOICEPEAK / Edge TTS、区切って再生）"]
         TD["tts.done（発行）"]
-        UF --> RET --> GEN --> LF --> TTS --> TD
+        UF --> GEN --> LF --> TTS --> TD
     end
+    RET["記憶の検索（retrieve_memory を呼んだときだけ）<br/>LocalRetriever（seed） + C2Retriever（HTTP /retrieve）を RRF merge"]
+    GEN -.->|道具として呼ぶ| RET
     PIP -.->|run_pipeline| UF
     GEN -.->|処理中に逐次発行| BUB["bubble.update / character.status.update"]
     
@@ -59,9 +63,9 @@ flowchart TD
 
 ### 前提
 
-- Python 3.11 以上
+- Python 3.12 以上、3.15 未満（ふだんのテストは 3.12。入っていなくても、下の uv が `.python-version` の版を用意する）
 - [uv](https://github.com/astral-sh/uv) がインストール済み
-- `aibyss-workspace` が兄弟ディレクトリに clone 済み（Event Envelope スキーマの自動探索に使用）
+- Event Envelope のスキーマ（イベントの形の決まり）が読めること。次のどちらか: `aibyss-workspace` を隣に clone する（自動で探す）か、`AIBYSS_SCHEMA_PATH` でスキーマのファイルを指す。どちらも無いと、イベントを作る所でエラーになり、ダミーの応答でも全ターンが失敗する（テストも多数が失敗し、`preflight --static` は `schema` が FAIL になる）
 - `aibyss-workspace` で Redis が起動済み（`docker compose up -d`、本番実行時）
 - Windows のスクリプト（`aibyss.ps1`, `run_dev.ps1`, `run_irodori_sidecar.ps1` など）は PowerShell 7（`pwsh`）で動かす。`run_dev.ps1` と `run_prod.ps1` は先頭の `#Requires` で 7.5 以上を求め、古い版なら版の違いを伝えて止まる（7.4 以前は空の値の環境変数を作れず、`REDIS_STREAM_KEY=` の検査が効かないため）。ほかのスクリプトは、5.1 が BOM のない UTF-8 を ANSI として読むので、日本語の Windows では構文エラーで止まる
 
@@ -87,20 +91,21 @@ uv sync --extra dev    # 開発用ツール（pytest 等）を含める
 | extra | 含まれるパッケージ | 機能 |
 |-------|-------------------|------|
 | `dev` | pytest, pytest-asyncio | テスト実行 |
-| `llm` | langgraph, langchain-openai | real LLM（OpenAI）+ LangGraph |
-| `llm-google` | langchain-google-genai | real LLM（Google Gemini） |
-| `llm-anthropic` | langchain-anthropic | real LLM（Anthropic Claude） |
+| `llm` | langgraph, langchain, langchain-core, langchain-openai, openai, pydantic | real LLM（OpenAI）+ LangGraph |
+| `llm-google` | langchain-google-genai, google-genai | real LLM（Google Gemini） |
+| `llm-anthropic` | langchain-anthropic, anthropic | real LLM（Anthropic Claude） |
 | `tts` | edge-tts, mutagen | real TTS（Edge TTS） |
-| `stt` | openai | real STT（OpenAI Whisper API） |
+| `stt` | openai | real STT（OpenAI の書き起こし API） |
 | `stt-local` | faster-whisper | ローカル STT（faster-whisper, GPU 推奨） |
-| `stt-sherpa` | sherpa-onnx | ローカル STT（sherpa-onnx） |
+| `stt-sherpa` | sherpa-onnx | ローカルの連続認識（`--wake-backend sherpa`） |
 | `mic` | sounddevice, soundfile, numpy | マイク録音・スピーカー再生 |
-| `rag` | openai, numpy | RAG（埋め込み生成 + ローカル検索） |
+| `rag` | openai, numpy, httpx | RAG（埋め込み生成 + ローカル検索 + C2 の検索） |
 | `wake` | pvporcupine | Porcupine ウェイクワード検知 |
 | `vad-webrtc` | webrtcvad-wheels | WebRTC VAD（発話検知） |
-| `tools` | fastmcp, langchain-mcp-adapters, langchain-tavily | MCP ツール（Agent モード / Web 検索） |
+| `tools` | langchain-tavily | Agent モードのツール（Web 検索） |
+| `mcp-debug` | fastmcp | ツールを MCP サーバーとして単独で起動して試す（会話では使わない） |
 | `obsws` | obsws-python | OBS WebSocket（立ち絵 pose/emotion 切替） |
-| `obs` | langsmith | LangSmith トレーシング |
+| `obs` | langsmith, httpx | LangSmith トレーシング。`aibyss-workspace` の振り返りの道具（`observe`）もこの環境を借りる |
 
 ```powershell
 # 配信フル構成（マルチキャラ + 挙手 + OBS + ツール）の一例
@@ -116,19 +121,20 @@ uv sync --extra llm --extra llm-google --extra llm-anthropic `
 > （`docker run -d --name aibyss-voicevox -p 127.0.0.1:15021:50021 voicevox/voicevox_engine:cpu-0.26.0`）。
 > ホスト側を 15021 にするのは、既定の 50021 が Windows の永続除外レンジに入り bind できないため。
 >
-> **irodori-TTS（ニューラル音声クローン / VoiceDesign）について**: torch + CUDA を使うため
+> **irodori-TTS（ニューラル音声クローン）について**: torch + CUDA を使うため
 > 別プロセスの HTTP サイドカーとして動かす（[`sidecar/README.md`](sidecar/README.md)）。起動は
 > `aibyss-workspace/scripts/aibyss.ps1 start -Irodori` か `scripts/run_irodori_sidecar.ps1`（weights が未取得なら初回だけ `-AllowDownload` を付けて後者を流す）。
-> provider は `irodori_vd`（VoiceDesign）。確定版は self-ref アンカー + caption + seed + sway24。
-> どのキャラがどの provider を使うかは `characters.py` で定義する（確定版は ミミ/ちさめ/さくら/アルカ）。
+> 版は 2 つあり、既定は新しいほう（`v5`）。声をひとつ前の版（`vd`）へ戻すときは、サイドカーを止めて `-Models vd` で起動し直す。
+> provider の名前は、どちらの版でも `irodori_vd`。
+> どのキャラがどの provider を使うかは `characters.py` で定義する（irodori は ミミ/ちさめ/さくら/アルカ）。
 
 ### 環境変数
 
 ```bash
-cp .env.example .env   # 既定値のまま動作する。秘匿値（API キー）は .env にのみ記載しコミット禁止
+cp .env.example .env   # 雛形のままなら、emitter はダミーの応答で動く。秘匿値（API キー）は .env にのみ書き、コミット禁止
 ```
 
-主要変数（全項目と詳細コメントは [`.env.example`](.env.example) を参照）:
+主要変数（全項目と詳細コメントは [`.env.example`](.env.example) を参照）。「既定値」は、`.env` に何も書かなかったときにコードが使う値。雛形を写したときの値が違うものは、「雛形は …」と添える。
 
 | 変数 | 既定値 | 説明 |
 |------|--------|------|
@@ -139,8 +145,10 @@ cp .env.example .env   # 既定値のまま動作する。秘匿値（API キー
 | `L2_BUS_FAIL_OPEN` | `true` | `utterance.final` / `llm.final` / `tts.done` の publish が Redis の障害で失敗しても、ERROR ログを残して声を続ける。諦めた event は再送しないので、C2 の正史と V2 の HUD に穴が開く。`false` でそのターンを止める |
 | `AIBYSS_SCHEMA_PATH` | *(自動探索)* | スキーマ絶対パス（省略で兄弟 workspace を探索） |
 | `L2_USE_REAL_LLM` | `false` | `true` で real LLM を呼ぶ（ダミー応答を無効化） |
-| `L2_LLM_PROVIDER` / `L2_LLM_MODEL` | `openai` / `gpt-5.4` | 既定プロバイダ・モデル（**フォールバック**。キャラ別の指定が `characters.py` にあればそちらが優先） |
+| `L2_LLM_PROVIDER` / `L2_LLM_MODEL` | `openai` / `gpt-5.4-mini` | 既定プロバイダ・モデル（**フォールバック**。キャラ別の指定が `characters.py` にあればそちらが優先） |
 | `OPENAI_API_KEY` / `GOOGLE_API_KEY` / `ANTHROPIC_API_KEY` | *(real mode 時)* | 各 LLM プロバイダの API キー |
+| `L2_AZURE_MODELS` | *(空)* | Azure から呼ぶ GPT の名前（カンマ区切り。例: `gpt-6.2-sol`）。空なら、すべて OpenAI へ直接つなぐ（[使い方](#gpt-を-azure-から呼ぶ)） |
+| `AZURE_FOUNDRY_OPENAI_ENDPOINT` / `AZURE_FOUNDRY_API_KEY` | *(任意)* | Azure の宛先と鍵。`L2_AZURE_MODELS` に書いたモデルだけが使う。この 2 つを書いただけでは切り替わらない |
 | `L2_USE_REAL_TTS` | `false` | `true` で real TTS を呼ぶ |
 | `L2_TTS_PROVIDER` | `voicevox` | 既定 TTS プロバイダ（`edge_tts` / `voicevox` / `voicepeak` / `irodori_vd`）。キャラ単位は `characters.py` で定義 |
 | `L2_TTS_IRODORI_URL` | `http://127.0.0.1:18080` | irodori サイドカーの URL（[`sidecar/`](sidecar/README.md)） |
@@ -149,20 +157,61 @@ cp .env.example .env   # 既定値のまま動作する。秘匿値（API キー
 | `L2_VOICE_NOTICE_TIMEOUT_SEC` | `8` | 声の不調の知らせを LLM で作るときの時間切れ（秒）。再試行はしない |
 | `L2_VOICE_STUDIO_REPEAT_NOTICE` | `true` | スタジオのマイクの不調を一度知らせた後も、話し手の声が届かないたびに、オクタメイドが「まだ届いていません」と話の要点を伝える。`false` なら、続きは帯とカードだけで見せる |
 | `L2_PREFLIGHT_SYNTH_TIMEOUT_SEC` | `180` | `preflight --static` が、1 人の声を作るのを待つ上限（秒）。点検の間だけ、irodori と VOICEVOX の時間切れをこの値にする（起動直後の最初の合成は長くかかりうるため） |
-| `L2_IRODORI_VOICES_JSON` / `L2_IRODORI_READINGS_JSON` | `reference_voices/voices.json` / `…/readings.json` | irodori 設定の正典 / 読み辞書（読みが欠損でも動作） |
+| `L2_IRODORI_VOICES_JSON` | 作者の環境の `reference_voices/voices.json` | irodori の声の設定（ひとつ前の版 `vd` の分） |
+| `L2_IRODORI_VOICES_V5_JSON` | `voices.json` と同じフォルダの `voices-v5.json` | irodori の声の設定（新しい版 `v5` の分。形は「[キャラクター](#キャラクター)」） |
+| `L2_IRODORI_READINGS_JSON` | 作者の環境の `reference_voices/readings.json` | irodori の読み辞書（無くても動く） |
 | `L2_USE_REAL_STT` | `false` | `true` で real STT を呼ぶ |
-| `L2_STT_PROVIDER` | `faster-whisper` | STT プロバイダ（`openai` / `faster-whisper` / `sherpa-onnx`） |
+| `L2_STT_PROVIDER` | `openai`（雛形は `faster-whisper`） | STT プロバイダ（`openai` / `faster-whisper`） |
 | `L2_DEFAULT_SPEAKER` | `octamaid` | 既定キャラ slug（wake hint / 文字列一致なし時） |
-| `L2_USE_LLM_ROUTER` / `L2_LLM_ROUTER_MODEL` | `true` / `claude-haiku-4-5` | LLM によるキャラ・ルーティング（`claude-sonnet-5-6` は使わない。考えるのを切れず、出力の上限 20 tokens に答えが入らないおそれがある） |
-| `L2_USE_INTENT_GATE` / `L2_INTENT_GATE_MODEL` | `true` / `claude-haiku-4-5` | 挙手・承認の意図判定（軽量分類 LLM） |
+| `L2_USE_LLM_ROUTER` / `L2_LLM_ROUTER_MODEL` | `false` / `claude-haiku-4-5`（雛形は `true`） | LLM によるキャラ・ルーティング（考えてから答えるモデルは使わない。出力の上限 20 tokens を考える分が使い切り、答えが出ないおそれがある。例: `claude-sonnet-5-6`、`gpt-6.2-sol`、`gemini-4-neon`） |
+| `L2_USE_INTENT_GATE` / `L2_INTENT_GATE_MODEL` | `false` / `claude-haiku-4-5`（雛形は `true`） | 名前のある文が、呼びかけか、話に出ただけかを見分ける（軽量分類 LLM）。同じモデルで、挙手と承認も判定する（そちらの on/off は `L2_USE_HANDRAISE`） |
 | `L2_ENABLE_RAG` / `L2_USE_C2_RETRIEVER` | `false` / `false` | seed corpus RAG / C2 会話メモリ RAG（どちらも `retrieve_memory` ツールからしか呼ばれないので、`L2_ENABLE_TOOLS` が前提） |
 | `L2_C2_URL` | `http://127.0.0.1:8100` | C2 のベース URL（RAG 参照先。`run_dev.ps1` / `run_prod.ps1` が起動前に `/health` を確かめる先でもある） |
 | `L2_V2_URL` | `http://127.0.0.1:3200` | V2 のベース URL（`run_dev.ps1` / `run_prod.ps1` が起動前に `/health` を確かめる先。L2 本体は接続しない） |
 | `L2_USE_HANDRAISE` | `true` | 挙手制自発介入の有効化（`bg-continuous` 上で動作） |
 | `L2_ENABLE_TOOLS` | `false` | MCP ツール（Agent モード）の有効化 |
-| `L2_VAD_BACKEND` / `L2_VAD_AGGRESSIVENESS` | `webrtc` / `3` | VAD バックエンドと感度 |
+| `L2_PROMPT_CACHE_TTL` | `1h` | Anthropic の話し手（さくら、アルカ）の前置きを、提供元に覚えさせる長さ（`1h` / `5m` / `off`）。覚えている間は、前置きの単価が入力の 1/10 以下になる（書くときは割り増し）。Agent モードの本応答だけに効く |
+| `L2_VAD_BACKEND` / `L2_VAD_AGGRESSIVENESS` | `rms` / `2`（雛形は `webrtc` / `3`） | VAD バックエンドと感度 |
 | `L2_OBS_WS_URL` / `L2_OBS_WS_PASSWORD` | *(任意)* | OBS WebSocket 接続情報（立ち絵切替）。host が loopback でなければ OBS は別の PC とみなし、起動前の確認で HUD への `ws_clients.lan` を見る |
 | `LANGSMITH_TRACING` | `false` | `true` で LangChain/LangGraph 実行を LangSmith に送信 |
+
+#### GPT を Azure から呼ぶ
+
+GPT を、OpenAI へ直接つなぐ代わりに、自分の Azure（Microsoft Foundry）に置いたモデルから呼べる。キャラの設定は変えずに、モデルを 1 つずつ切り替えられる。変わるのは宛先と鍵だけで、送る中身、考える量、時間切れは直接のときと同じ。
+
+1. Azure で、使うモデルをデプロイする。デプロイの名前は、モデルの名前と同じにする（例: `gpt-6.2-sol`）
+2. `.env` に書く
+
+   ```dotenv
+   AZURE_FOUNDRY_OPENAI_ENDPOINT=https://<リソースの名前>.openai.azure.com/openai/v1
+   AZURE_FOUNDRY_API_KEY=<Azure の鍵>
+   L2_AZURE_MODELS=gpt-6.2-sol
+   ```
+
+3. [`preflight --static`](#4-preflight--配信前の点検) の `model/<キャラ>` の行に `azure:` が付くことを見てから、`--paid`（少額の課金）で答えが返ることを確かめる
+
+- 戻すときは、`L2_AZURE_MODELS` の行を消して起動し直す
+- Foundry のプロジェクトを替えたら、宛先と鍵の両方を新しいものにする。モデルのデプロイと内容の検査（ガードレール）の設定は、宛先のリソースごとに別なので、古い宛先のままだと、新しいほうで変えた設定が効かない
+- プロジェクトの宛先（`https://….services.ai.azure.com/api/projects/…`）は書かなくてよい。L2 が呼ぶのは、OpenAI と同じ形の口だけ
+- 一覧に書いていない GPT と、音声の書き起こし（`L2_STT_PROVIDER=openai`）、記憶の検索の埋め込みは、OpenAI へ直接つなぐ。`OPENAI_API_KEY` は残しておく
+- キャラのモデルを替えたら、一覧も書き替える。忘れると、そのモデルは OpenAI への直接の接続に戻る（声は出るが、請求先が変わる）
+- Azure が止まっても、OpenAI へ自動では切り替えない。ほかの LLM の失敗と同じに、定型句で会話を続ける
+- Azure は、送る文と答えに内容の検査（コンテンツ フィルター）をかける。直接のときには通る文が、HTTP 400（`content_filter`）で断られることがある。断られた要求にも、送った文を読む分の料金がかかる（[公式の FAQ](https://learn.microsoft.com/en-us/azure/foundry-classic/openai/faq)）
+
+### 何がどこへ送られるか
+
+| 送り先 | 送るもの | 送るとき |
+|---|---|---|
+| LLM の提供元（OpenAI / Anthropic / Google。Azure から呼ぶ GPT は自分の Azure） | 発話の文、キャラの設定、配信の前提（`current.md` など）、検索や記憶の結果 | 本応答は `L2_USE_REAL_LLM=true`。呼びかけや挙手の判定、つなぎの言葉は、この値によらず呼ぶ（それぞれの設定で切る）。計測と点検の道具（`preflight --paid`、`probe`、`replay`）も、この値によらず送る（`replay` は、ログに残った実際の発話を送る） |
+| OpenAI の書き起こし | 声そのもの | `L2_STT_PROVIDER` が `openai` か、書いていないとき（雛形は、手元で動く `faster-whisper`） |
+| OpenAI の埋め込み | 記憶の検索の言葉。索引を作るときは資料の文 | 記憶の検索を使うときと、`scripts/build_index.py` |
+| Voyage AI（C2 が送る） | 会話の文（呼びかけと答え）と、記憶の検索の言葉 | C2 をつなぎ、C2 に `VOYAGE_API_KEY` を書いたとき |
+| Tavily | 検索の言葉 | Agent が `web_search` を呼んだとき |
+| LangSmith | やりとりの中身 | `LANGSMITH_TRACING=true` |
+| Microsoft（Edge TTS） | 読み上げる文 | TTS に `edge_tts` を選んだとき |
+| 手元だけに残る | `logs/`（発話を含むログ）、`data/`（音声や計測の結果） | ふだんから |
+
+提供元がデータをどう扱い、何日残すかは、各社の規約を確かめてください。
 
 ---
 
@@ -171,25 +220,77 @@ cp .env.example .env   # 既定値のまま動作する。秘匿値（API キー
 `characters.py` で一元管理（環境変数の爆発を避け、キャラ固有設定はコードで定義）。
 既定キャラは `L2_DEFAULT_SPEAKER`（既定 `octamaid`）。
 
-| slug | 表示名 | ウェイクワード | LLM | TTS（ボイス） |
-|------|--------|--------------|-----|--------------|
-| `mimi` | ミミ・オクタヴィア | ミミ様 | OpenAI `gpt-5.5` | irodori VoiceDesign（mimi） |
-| `chisame` | 波心ちさめ | ちさめさん | Google `gemini-3.1-pro-preview` | irodori VoiceDesign（chisame） |
-| `sakura` | 八重笠さくら | さくらさん | Anthropic `claude-sonnet-4-6` | irodori VoiceDesign（sakura） |
-| `octamaid` | オクタメイド | オクタメイド | 既定（OpenAI） | VOICEVOX（89 / Voidoll） |
-| `ruka` | 坂東ルカ | *(なし)* | 既定（OpenAI） | irodori VoiceDesign（ruka。声はまだ無い） |
-| `aruka` | アルカ（AIホスト） | アルカさん | Anthropic `claude-sonnet-5-6` | irodori VoiceDesign（aruka） |
+| slug | 表示名 | ウェイクワード | LLM | つなぎの言葉のモデル | TTS（ボイス） |
+|------|--------|--------------|-----|--------------------|--------------|
+| `mimi` | ミミ・オクタヴィア | ミミ様 | OpenAI `gpt-6.2-sol` | `gpt-5.4-mini` | irodori（mimi） |
+| `chisame` | 波心ちさめ | ちさめさん | Google `gemini-helium` | `gemini-3.5-flash-lite` | irodori（chisame） |
+| `sakura` | 八重笠さくら | さくらさん | Anthropic `claude-sonnet-5-6` | `claude-haiku-4-5` | irodori（sakura） |
+| `octamaid` | オクタメイド | オクタメイド | OpenAI `gpt-6-luna` | `gpt-6-luna` | VOICEVOX（89 / Voidoll） |
+| `ruka` | 坂東ルカ | *(なし)* | 既定（`L2_LLM_PROVIDER` / `L2_LLM_MODEL`） | 既定（`L2_LLM_FILLER_MODEL`） | irodori（ruka。声はまだ無い） |
+| `aruka` | アルカ（AIホスト） | アルカさん | Anthropic `claude-sonnet-5-6` | `claude-sonnet-5-6` | irodori（aruka） |
 
-`ruka` は配信者本人のキャラで、声で話す経路を持たない（`characters.py` の `speaks=False`）。呼びかけと挙手の振り分け、協働の相手（`ask_character`）、`preflight` の既定の点検、定型句の WAV づくりから外れている。機械的に話す必要が出たら、本人の声をサンプルに irodori で声を作り、`reference_voices/voices.json` に `ruka` を足してから `speaks` を `True` にする。
+`ruka` は配信者本人のキャラで、声で話す経路を持たない（`characters.py` の `speaks=False`）。呼びかけと挙手の振り分け、協働の相手（`ask_character`）、`preflight` の既定の点検、定型句の WAV づくりから外れている。機械的に話す必要が出たら、本人の声をサンプルに irodori で声を作り、声の設定（`voices-v5.json` と `voices.json`）に `ruka` を足してから `speaks` を `True` にする。
 
 VOICEPEAK に戻すには `characters.py` の該当キャラの `tts_provider="voicepeak"` ＋ `tts_voice`（Asumi Ririse / Miyamai Moca / Haruno Sora）を編集する。
 
 各キャラのシステムプロンプトは `src/lab_lounge/system_prompts/` に配置。
+ちさめのプロンプトの終わり近くには「答え方のお手本」（問いと答えの組）がある。`gemini-helium` の答えの長さと話の広げ方を、
+前のモデル（`gemini-3.1-pro-preview`）に寄せるためのもので、モデルを替えるときは一緒に見直す。
+お手本を直すときは、問いも答えも本番で送る形（答えは次の JSON を 1 行で）のまま書く（`tests/test_characters.py` が形を見る）。
+
 irodori_vd キャラ（ミミ/ちさめ/さくら/アルカ）は **pose-only**：LLM 出力は `{speed, pose, response}` で、
-pose → 本文末の正規絵文字 + caption 末尾サフィックス、speed → duration_scale に変換される
-（声質は self-ref アンカー + caption + seed で固定。emotion は使わない）。
-設定の正典は `reference_voices/voices.json`（`L2_IRODORI_VOICES_JSON`）でデータ駆動。
+pose が話し方に、speed が長さの倍率（duration_scale）に変換される（声の質は、見本の声と seed で固定。emotion は使わない）。
 将来 VOICEPEAK を採用するキャラは `voicepeak_emotion_keys` を持ち emotion を出力する（機構は温存）。
+
+声の設定は、サイドカーの版ごとに 1 ファイルで、`reference_voices/` に見本の声と一緒に置く（公開はしていない）。
+L2 は、ある設定をすべて 1 つの依頼に入れて送り、動いているサイドカーが自分の版の分だけを使う。
+声をひとつ前へ戻すときは、サイドカーを `-Models vd` で起動し直す（L2 は触らない）。作り置きの声（つなぎ、挙手の一声、
+失敗のときの定型句）は WAV のまま残るので、版を替えたら `uv run --frozen --all-extras --no-sync python scripts/generate_filler_cache.py --force`
+で作り直す（作り直すまでは、作り置きの声だけが前の版のまま鳴る）。
+
+| ファイル | 版 | pose の表し方 | 長さの倍率の下限 |
+|---|---|---|---|
+| `voices-v5.json` | `v5` | 話し方の説明（日本語）の続き ＋ 台詞の前のタグ（英語） | 0.95 |
+| `voices.json` | `vd`（ひとつ前） | 声と話し方の説明の続き ＋ 台詞の後ろの絵文字 | 0.85 |
+
+`voices-v5.json` の形:
+
+```json
+{
+  "common": { "num_steps": 24, "t_schedule_mode": "nonuniform" },
+  "voices": {
+    "mimi": {
+      "ref_wav": "mimi_ref.wav",
+      "seed": 3,
+      "style": "落ち着いた知性と余裕がにじむ、上品で優雅な話し方。",
+      "tags": "[refined, composed, warm]{}",
+      "pose_map": {
+        "happy": { "tags": "[warm, warmly amused]{}ふふふ。" },
+        "special_sulky": { "style": "拗ねてみせる演技で、本気の不機嫌ではない。", "tags": "[playfully sulky]{}" }
+      }
+    }
+  }
+}
+```
+
+- `ref_wav`: 見本の声。相対パスは、この JSON のあるフォルダから探す。声の質（高さや年齢の感じ）は、ここから取る。
+  `pose_map` の中に書くと、その pose だけ、いつもの見本の代わりに使う
+- `style`: 話し方の説明。声の質は書かない。`pose_map` の `style` は、いつもの説明の後ろに続ける
+- `tags`: 話し方のタグ。`{}` の所に台詞が入る。省くと、タグなし。`pose_map` の `tags` は、いつものタグの代わりになる。
+  言葉は irodori-TTS の [`docs/tags.csv`](https://github.com/Aratako/Irodori-TTS/blob/main/docs/tags.csv) から選ぶ
+- 書かれていない pose は、いつもの話し方で話す
+- `base_style`（`pose_map` の中だけ）: `false` にすると、いつもの説明を前に付けず、その pose の `style` だけを使う。ふだんと大きく
+  ちがう話し方は、いつもの説明と打ち消し合って変わらないことがあるため。声の土台になる言葉（「やわらかな声のまま」など）は、
+  その pose の `style` にも残す。まるごと外すと、短い文で別の人の声になることがある
+- `lift_db`（`pose_map` の中だけ）: その pose の声の小さい所を、書いた分だけ大きくする（dB、0〜20）。もともと大きい所は、割れない
+  ように抑える。ささやきのような小さい声が、配信の音に埋もれないようにするときに使う
+- ささやきやぼそぼそのように、ふだんと大きくちがう話し方は、`style` や `tags` の言葉だけだと、あまり変わらなかったり、声が
+  こもったり途切れたりすることがある。この版は見本の声の話し方まで写すので、同じ人がその話し方で話した短い声（20 秒ほど）を
+  用意して、`pose_map` の `ref_wav` に書く。見本の「サ」「シ」の強さと、大きさのむらも写るので、先に整えておく。例:
+  `"special_whisper": { "ref_wav": "sakura_whisper_ref.wav", "style": "やわらかな声のまま、耳元で、息まじりにそっと話す。声は消さず、小さく、ゆっくりと。", "base_style": false, "lift_db": 6, "tags": "<soft>[soothing half-whisper]{}</soft>" }`
+- 笑い声を足すとき: `{}` の後ろに「ふふふ。」と文字で書く（画面の文字は変わらない）。笑いのタグ（`[soft chuckle]` など）を台詞の
+  後ろに置くと、途中で切れたり、笑いではない声になったりすることがある
+- 避ける書き方: `<fast>` で台詞を囲み、早口の説明と短い倍率も重ねると、声がつぶれることがある
 
 ### 読み辞書（readings）
 
@@ -217,9 +318,17 @@ irodori はエンジン側に読み上げ辞書 / g2p を**持たない**ため�
 > 喋るテキストの小数を自動正規化する（`5.5`→「ごてんご」、`3.14`→「さんてんいちよん」。
 > 整数部は数字のまま・小数点は「てん」・小数部は桁読み）。HUD は `5.5` のまま、辞書編集は不要（常時自動）。
 
-> **短文の末尾幻聴**: irodori は短文の尺を過剰予測し、余尺を「それっぽい発話」で埋めることがある
+> **数字の後ろの単位**: `30m` のような長さと速さの単位は、声では「30メートル」と読む（そのままだと、VOICEVOX は
+> 「エム」と読み、irodori も `5 cm` や `1 m/s` を読みまちがえるため）。HUD は `30m` のまま。対象の単位は `tts.py` の
+> `_UNIT_READINGS`。
+
+> **5 桁以上の数**: irodori は、数字だけで書いた 5 桁以上の数を読みまちがえる（`20,500` →「にまんせんごひゃく」）。
+> 喋るテキストだけ漢数字に直す（`10,935` →「一万九百三十五」）。4 桁までと、`3万8000` のような書き方は、そのままで読める。
+
+> **短文の末尾幻聴（`vd` だけ）**: ひとつ前の版は短文の尺を過剰予測し、余尺を「それっぽい発話」で埋めることがある
 > （「○○ですわ」のような語尾の反復）。L2 は短文（既定 ≤12 字）に **manual duration** を与えて
 > 尺予測器をバイパスし抑制する。`L2_TTS_IRODORI_SHORT_CHARS` / `_SEC_PER_CHAR` / `_MIN_SEC` で調整可。
+> `v5` では、作った文で試した範囲で余分な声が出なかったので、長さは版に任せる。
 
 ---
 
@@ -277,7 +386,13 @@ uv run python -m lab_lounge.run_loop --max-turns 1          # 1 ターンで停�
 uv run python -m lab_lounge.run_loop --no-play
 ```
 
-> **wake backend**（`--wake-backend`）: `porcupine`（ウェイクワード、要 `L2_PORCUPINE_ACCESS_KEY` + `porcupine/*.ppn`）/ `speech`（発話で起動）/ `sherpa`（sherpa-onnx 連続認識）/ `continuous`（常時文字起こし + バッファ）/ `bg-continuous`（常時録音 + Dispatcher、応答中も録音継続。**挙手制介入はこのモードのみ**）/ `keyboard`（Enter 手動トリガー）。省略時は自動選択、`porcupine` のキー未設定時は `keyboard` にフォールバック。
+> **キャラの声はヘッドホン（イヤホン）で聞く**: スピーカーで鳴らすと、マイクがキャラの声を拾い、呼んでいないキャラが手を挙げる。
+
+手元の文字起こし（`faster-whisper`）を使うときは、最初の発話を待たせないように、起動のときにモデルを読むので、起動が 5 秒ほど長くなる。
+
+> **wake backend**（`--wake-backend`）: `porcupine`（ウェイクワード、要 `L2_PORCUPINE_ACCESS_KEY` + `porcupine/*.ppn`）/ `speech`（発話で起動）/ `sherpa`（sherpa-onnx 連続認識）/ `continuous`（常時文字起こし + バッファ）/ `bg-continuous`（常時録音 + Dispatcher、応答中も録音継続。**挙手制介入はこのモードのみ**）/ `keyboard`（Enter 手動トリガー）。省略時は `L2_WAKE_BACKEND`、それも無ければ自動選択（`porcupine` を試し、使えなければ（キー未設定など）`speech`、それも使えなければ `keyboard`）。
+
+> **ゲームの後ろでも遅くしない**: Windows は、後ろに回った窓のプログラムを、省電力のコアで控えめに動かすことがある。`run_loop` と irodori のサイドカーは、起動のときに「遅くしなくてよい」と Windows へ伝える（優先度は変えない。測った数字は [`qos.py`](src/lab_lounge/qos.py) の頭にある）
 
 #### dev プロファイルで起動する（`scripts/run_dev.ps1`）
 
@@ -332,15 +447,17 @@ uv run --frozen --all-extras --no-sync python -m lab_lounge.run_loop --wake-back
 
 - **dev のときだけ受け付ける**: `REDIS_STREAM_KEY` が `aibyss:events-dev` で、かつ `L2_C2_URL` が dev の C2（ポート 8101）を指すときだけ。未設定、空、本番の値のどれかがあれば、何も差し替えずに終了コード 2 で止まる（`run_dev.ps1` は `run_loop` へ追加の引数を渡さないので、上のように直接起動する）。
 - **差し替えるのは、このプロセスの中の環境変数だけ**: `.env` などのファイルは読まず、書かない。プロセスを終えれば元に戻る。値は鍵の形ではない固定の文字列で、差し替えたときは WARNING をログに残す。
-- **提供元の鍵が丸ごと無効になる**: `openai` は本応答に加えて filler、導入セリフ、埋め込み（記憶の検索）も失敗する（STT が openai なら文字起こしも）。`google` は `GOOGLE_API_KEY` と `GEMINI_API_KEY` の両方を差し替える。
+- **提供元の鍵が丸ごと無効になる**: `openai` は本応答に加えて filler、導入セリフ、埋め込み（記憶の検索）も失敗する（STT が openai なら文字起こしも）。GPT を Azure から呼ぶ設定でも同じになるように、`AZURE_FOUNDRY_API_KEY` も一緒に差し替える。`google` は `GOOGLE_API_KEY` と `GEMINI_API_KEY` の両方を差し替える。
 - 見るもの: 定型句が鳴る、V2 の `/status` に赤い帯が出て回復で消える、ログに「エラー:」の読み上げと「Pipeline 失敗」がない。`preflight` には載せない（故障を入れた実行を、配信前の合格に使わないため）。
 
 ### 4. `preflight` — 配信前の点検
 
 L2 は配信を止めないために LLM の失敗を握りつぶして別の経路へ落とすので、SDK やモデルが壊れても声は出続け、挙手や協働だけが無音で消える。`preflight` は本番と同じ関数をフォールバックの内側で直接呼び、`None` や例外をそのまま FAIL にする。
 
+使うモデルの終了日が 90 日以内に迫っていれば `model/retiring/<モデル名>`、価格表（`spend.py`）にないモデル名（打ち間違いなど）は `model/unknown/<モデル名>` を WARN で知らせる。知らせるだけで、終了コードは変えない。
+
 ```powershell
-# 課金なし。実効モデル、キーの有無、uv.lock との版の一致、SDK の import、配信文脈の鮮度、OBS などを確かめる。
+# 課金なし。実効モデル、キーが通るか、uv.lock との版の一致、SDK の import、配信文脈の鮮度、OBS などを確かめる。
 # 本物の TTS なら、手元のエンジンで 1 人 1 回ずつ声も作る（数秒から十数秒の見込み。音は鳴らさない）
 uv run --frozen --all-extras --no-sync python -m lab_lounge.preflight --static --profile dev
 
@@ -374,7 +491,18 @@ uv run --frozen --all-extras --no-sync python -m lab_lounge.preflight --paid --p
 
 引数の省略形（`--all` や `--pa`）は受け付けない。`--all` が `--allow-prod` として通ると、本番ストリームの拒否が外れてしまうため。
 
-**`--static` が作る声（`tts-synth/<キャラ>`）**: `L2_USE_REAL_TTS` が真なら、irodori と VOICEVOX を使うキャラの声を、本番と同じ関数で短い決まった文から 1 回ずつ作る。手元のエンジンなので課金はなく、音声は一時フォルダに作って捨てる。行は `[PASS ] tts-synth/mimi: 2.1 秒` のように出る。設定の形が正しいこと（`tts-config/<キャラ>`）と、声が実際に出ることは別なので、行も別にしている。起動直後の遅い 1 回目を点検が引き受けるので、配信の最初の発話も待たされにくい。`run_dev.ps1` と `run_prod.ps1` もこの点検を流すので、irodori サイドカーと VOICEVOX は先に起動しておく。`--paid` では流さない（1 ターンを通しで流すときに声を作るため）。
+**`--static` がキーとモデルを確かめる行（`access/<提供元>`）**: `L2_USE_REAL_LLM` が真なら、使う提供元（Anthropic、Google、OpenAI、Azure）に、使うモデルの情報を 1 つずつ聞く（Tavily にはモデルがないので、使った量を聞く）。文は送らないので料金はかからず、ふだんは 1〜2 秒で済む。期限の切れたキーと、提供の終わったモデルを、配信の最初の一声の前に見つけるため。
+
+| 行 | 意味 | 直し方 |
+|---|---|---|
+| `[PASS ] access/google` | キーが通り、使うモデルがある | — |
+| `[FAIL ] access/google` | キーが断られた（書き間違い、期限切れ、提供元に止められたキー） | 行に出ている名前のキーを、`.env` に入れ直す |
+| `[FAIL ] access/google/<モデル名>` | その名前のモデルがない | 行の「使う所」を見て、`characters.py` か `.env` のモデル名を直す（記憶の検索は `retriever.py`、文字起こしは `stt.py` の定数） |
+| `[WARN ] access/google…` | 断られたが、つなぎや導入セリフだけで使っている（答えは出る）。または、つながらないなどで確かめられない | 前の場合は、配信の後で直してもよい。後の場合は、ネットワークと、キーの権限を見る |
+
+必須でないキャラだけが使うものは `[FAIL*]` になり、合否に数えない。確かめられないだけなら、起動は止めない。Azure が答えるのは「もとのモデルがあるか」までなので、デプロイの有無は `--paid` で確かめる。前払いの残高が切れていることも、ここでは分からない。
+
+**`--static` が作る声（`tts-synth/<キャラ>`）**: `L2_USE_REAL_TTS` が真なら、irodori と VOICEVOX を使うキャラの声を、本番と同じ関数で短い決まった文から 1 回ずつ作る。手元のエンジンなので課金はなく、音声は一時フォルダに作って捨てる。行は `[PASS ] tts-synth/mimi: 2.1 秒` のように出る。irodori は、動いている版も `[INFO ] tts-engine/irodori: v5` のように知らせ、その版の設定がない声は、作らずに FAIL にする。設定の形が正しいこと（`tts-config/<キャラ>`）と、声が実際に出ることは別なので、行も別にしている。起動直後の遅い 1 回目を点検が引き受けるので、配信の最初の発話も待たされにくい。`run_dev.ps1` と `run_prod.ps1` もこの点検を流すので、irodori サイドカーと VOICEVOX は先に起動しておく。`--paid` では流さない（1 ターンを通しで流すときに声を作るため）。
 
 **`--paid` の前提**: Redis、`L2_ENABLE_TOOLS` と `L2_ENABLE_RAG` と `L2_USE_C2_RETRIEVER` がすべて有効なら C2（`GET /health` が 200 を返すこと。ポートが開いているだけでは足りない）、必須キャラの TTS エンジン（irodori を使うキャラがいれば `aibyss.ps1 start -Irodori`、VOICEVOX）。`L2_USE_REAL_LLM` と `L2_USE_REAL_TTS` が真でないと、課金する前に止まる。`--no-pipeline` は Redis と TTS を前提にしないので、`L2_USE_REAL_TTS` を問わず、`tts/*` と `tts-config/*` の行は記録だけで合否に数えない。
 
@@ -386,7 +514,7 @@ uv run --frozen --all-extras --no-sync python -m lab_lounge.preflight --paid --p
 
 Redis と TTS エンジンは要らない（`tts/octamaid` はエンジンがなければ `[FAIL*]` になるが、合否に数えない）。既定の設定なら、router、意図判定、filler、本応答を 1 回ずつ呼ぶだけで済む（`L2_ENABLE_TOOLS` や `L2_ENABLE_RAG` を有効にしていれば Tavily や埋め込みも 1 回ずつ流れる）。`.env` で `L2_USE_REAL_LLM=true` にし、`OPENAI_API_KEY`（本応答と filler）と `ANTHROPIC_API_KEY`（router と意図判定）を入れる。`L2_USE_LLM_ROUTER`、`L2_USE_INTENT_GATE`、`L2_USE_HANDRAISE` をすべて `false` にすれば、OpenAI のキーだけで流せる。`L2_ENABLE_TOOLS` も有効にして C2 を求める設定なら、上の前提のとおり C2 も要る（なければ `.env.dev` の `L2_USE_C2_RETRIEVER` を `false` にする）。必須キャラを外し、TTS も通さないので、配信前の合格には使えない。
 
-TTS まで通すときは `--no-pipeline` を外す。irodori のアンカー音声（`voices.json` と参照音声）は公開していないので、第三者は VOICEVOX を使う `octamaid` で試せる（本応答と filler は OpenAI、TTS は VOICEVOX。router と意図判定の既定は Anthropic）。
+TTS まで通すときは `--no-pipeline` を外す。irodori の声（`voices-v5.json` と `voices.json`、見本の声）は公開していないので、第三者は VOICEVOX を使う `octamaid` で試せる（本応答と filler は OpenAI、TTS は VOICEVOX。router と意図判定の既定は Anthropic）。
 
 **`--paid` が流さない経路**: 本応答が FAIL のキャラは `pipeline` を `SKIP` にします。同じ Agent を通すので情報が増えず、壊れた応答が続くと待ち時間と課金だけが増えるためです。呼び出し側の本応答が FAIL なら、その組の協働も同じ理由で `SKIP` にします。`L2_ENABLE_TOOLS` が無効なら本番は `ask_character` を使わないので、協働も `SKIP` にし、`tools` の WARN で配信前の合格に使えないと知らせます。同じく本番は `retrieve_memory` も使わないので、`embeddings`、`c2`、`memory` も `SKIP` にして課金しません（`L2_ENABLE_RAG` だけが真なら `--static` が「RAG は効きません」と `WARN` で知らせます）。ほかに、名前を指定して流した `pipeline/ruka`（ルーティングの対象外）は常に `SKIP`、別枠のキャラの TTS エンジンが落ちていれば `pipeline` を `SKIP`、無効なフラグの経路（router、filler、Tavily、埋め込み、C2）も `SKIP` です。
 
@@ -394,18 +522,18 @@ TTS まで通すときは `--no-pipeline` を外す。irodori のアンカー音
 
 **`--paid` の副作用**: dev ストリームへ `preflight-<時刻>` の `stream_id` で publish するので、dev の C2 と V2 の HUD に点検の発話が入り、以後の dev の記憶にも混ざりうる。`data/audio/` に WAV が残る（gitignore 済み）。音は鳴らさず、OBS の立ち絵も切り替えない。`--allow-prod` を付けると、これらが本番の正史に恒久的に残る。`L2_DEBUG_ARTIFACTS` と LangSmith への送信は止めて流し、本番で有効なら `flag/*` の行に「この実行では止めています」と出す。
 
-**期待される出力（抜粋）**:
+**期待される出力（抜粋。秒数と tokens は一例）**:
 
 ```text
 [PASS ] deps/uv.lock: 147 件が lock と一致
-[INFO ] model/mimi: main=openai:gpt-5.5 filler=gpt-5.4-mini
+[INFO ] model/mimi: main=openai:gpt-6.2-sol filler=gpt-5.4-mini
 [PASS ] key/openai: set
 [INFO ] url/REDIS_URL: loopback:6379
 [WARN ] stream_context: data/stream_context/current.md は 2026-05-24 更新（160 日前）。今日の話として全キャラの prompt に入ります
 [FAIL*] filler/aruka: claude-sonnet-5-6: None が返りました (空応答)
 [PASS ] memory: 412ms docs=5 c2=2 c2-recent=1 seed=2
-[PASS ] main/mimi: gpt-5.5 7.9s api=chat source=structured_response in=13980 out=210 steps=1 called=-
-[PASS ] collab/sakura->chisame: claude-sonnet-4-6 21.4s steps=2 called=ask_character_tool chunks=2
+[PASS ] main/mimi: gpt-6.2-sol 7.9s api=responses source=structured_response in=13980 out=210 steps=1 called=-
+[PASS ] collab/sakura->chisame: claude-sonnet-5-6 21.4s steps=2 called=ask_character_tool chunks=2
 
 PASS 36 / FAIL 1 / WARN 2 / SKIP 1 / 本応答の tokens in=52310 out=840
   FAIL（別枠） filler/aruka
@@ -420,8 +548,8 @@ PASS 36 / FAIL 1 / WARN 2 / SKIP 1 / 本応答の tokens in=52310 out=840
 
 **トラブルシュート**:
 - `deps/uv.lock` が FAIL: extra を選んだ `uv sync` や素の `uv sync` で、残りの extras が消えている。`uv sync --frozen --all-extras` で直る
-- `tts-config/<キャラ>` が FAIL: `L2_IRODORI_VOICES_JSON` の `voices.json` がないか、voice が未登録か、参照音声がないか、JSON の形が違う。既定の場所と `.env.example` の値は作者の環境のものなので、自分の `voices.json` を指す。全文は `logs/preflight/` に残る。LLM の経路だけ確かめるなら `--no-pipeline` で流せる
-- `tts-synth/<キャラ>` が FAIL: 声を実際に作れなかった。「つながりません」なら、エンジンを先に起動する（irodori は `aibyss-workspace/scripts/aibyss.ps1 start -Irodori`、VOICEVOX は `docker start aibyss-voicevox`）。同じエンジンを使う残りの人は、試さずに FAIL になる（時間切れのときも同じ）。「HTTP 500」のように 1 人だけが落ちるなら、その声の参照音声や `voices.json` の中身を疑う。「秒以内に声を作れませんでした」なら、エンジンが固まっていないかを見て、重いだけなら `L2_PREFLIGHT_SYNTH_TIMEOUT_SEC` を延ばす。全文は `logs/preflight/` に残る。アルカだけは `[FAIL*]` で合否に数えないが、オクタメイドの送り出しが不調になったときに、声で知らせる役が欠ける
+- `tts-config/<キャラ>` が FAIL: 声の設定（`voices-v5.json` か `voices.json`）がないか、voice が未登録か、参照音声がないか、JSON やタグの型の形が違う。既定の場所と `.env.example` の値は作者の環境のものなので、`L2_IRODORI_VOICES_JSON` で自分の `voices.json` を指す（`voices-v5.json` は同じフォルダから探す。別の場所なら `L2_IRODORI_VOICES_V5_JSON`）。全文は `logs/preflight/` に残る。LLM の経路だけ確かめるなら `--no-pipeline` で流せる
+- `tts-synth/<キャラ>` が FAIL: 声を実際に作れなかった。「つながりません」なら、エンジンを先に起動する（irodori は `aibyss-workspace/scripts/aibyss.ps1 start -Irodori`、VOICEVOX は `docker start aibyss-voicevox`）。同じエンジンを使う残りの人は、試さずに FAIL になる（時間切れのときも同じ）。「HTTP 500」のように 1 人だけが落ちるなら、その声の参照音声や設定の中身を疑う。「動いている irodori サイドカーは v5 ですが」と出たら、その版の設定に、そのキャラを足す（急ぐときは、設定のある版でサイドカーを起動し直す）。「秒以内に声を作れませんでした」なら、エンジンが固まっていないかを見て、重いだけなら `L2_PREFLIGHT_SYNTH_TIMEOUT_SEC` を延ばす。全文は `logs/preflight/` に残る。アルカだけは `[FAIL*]` で合否に数えないが、オクタメイドの送り出しが不調になったときに、声で知らせる役が欠ける
 - 終了コード 2 で `aibyss:events へ書き込むので止めました`: `--profile dev` なら `.env.dev` がないか `REDIS_STREAM_KEY` の誤り。`--allow-prod` は本番の正史へ書くので、dev の点検で付けない
 - `stream_context` が FAIL: `current.md` が UTF-8 以外で書かれている（PowerShell 5 の `>` など）。本番も起動時に同じ理由で落ちるので、UTF-8 で書き直す
 - `obs` が WARN で「形が不正です」: `L2_OBS_WS_URL` の形が不正（port が数字でないなど）。本番は OBS 連携を無効にして起動を続ける（立ち絵が動かず、V2 の `/status` に「OBS 未接続」の帯が出る）。`ws://host:port` の形に直す
@@ -442,8 +570,13 @@ PASS 36 / FAIL 1 / WARN 2 / SKIP 1 / 本応答の tokens in=52310 out=840
 - `pipeline` が FAIL で「音声の長さが 0 です」: TTS エンジンが空の音声を返している。本番の合成は例外にならないので、声が出ないまま 1 ターンが終わる
 - `tavily`、`embeddings`、`memory`、`pipeline` の `TimeoutError: <秒>s を超過`: 相手が応答を止めている。timeout のない経路なので、点検の壁時計で打ち切る（Tavily は本番の `web_search` と同じ 8 秒、埋め込みは 30 秒、1 ターンは 420 秒）
 - `model/collab-override` が WARN: `L2_ASK_CHARACTER_MODEL_OVERRIDE` があると、キャラの設定によらず協働先は全員 `L2_LLM_PROVIDER` のこのモデルを使う。意図した設定でなければ消す
+- `model/retiring/<モデル名>` が WARN: 提供元が発表した終了日まで 90 日以内か、もう過ぎている。終わったモデルは呼べず、つなぎや挙手は無音で消える。行の「使う所」のモデルを替える（本応答とつなぎは `characters.py`。空のキャラは `L2_LLM_MODEL` と `L2_LLM_FILLER_MODEL`。導入セリフは `characters.py` のつなぎのモデルで作り、空なら `gpt-5.4-mini` で固定。router と意図判定は `L2_LLM_ROUTER_MODEL` と `L2_INTENT_GATE_MODEL`）。提供元が案内している後継は、`spend.py` の価格表の `note` にある
+- `model/unknown/<モデル名>` が WARN: 価格表（`spend.py` の `PRICES`）にない名前。打ち間違いなら直し、新しいモデルなら表に足す
+- `url/azure` が FAIL: `AZURE_FOUNDRY_OPENAI_ENDPOINT` がないか、Azure の宛先（`https://<リソースの名前>.openai.azure.com/` など）の形ではない。鍵を知らない相手へ送らないよう、ほかの宛先では呼ばない
+- `flag/L2_AZURE_MODELS` が WARN: 一覧に知らない名前（打ち間違いなど）があるか、一覧のモデルをどこも使っていない。声は出るが、GPT は OpenAI へ直接つないでいる
+- Azure から呼ぶキャラの `main/<キャラ>` が 404 で FAIL: 一覧のモデルと同じ名前のデプロイが、Azure にない
 - `uv run` の `--no-sync` を外すと、実行前の同期で壊れた環境が黙って直り、版の検査が意味を失う
-- `import/anthropic` が FAIL で版は一致している: Windows のパス長の上限。anthropic は名前の長いファイルを含むので、`LongPathsEnabled` が無効なら venv のパスは約 126 文字以内に収める（安全側の目安。今の lock の anthropic 0.125.0 は 132 文字まで）
+- `import/anthropic` が FAIL で版は一致している: Windows のパス長の上限。anthropic は名前の長いファイルを含むので、`LongPathsEnabled` が無効なら venv のパスは約 110 文字以内に収める（今の lock の anthropic 2.23.0 で確かめた上限は 117 文字。版が上がると短くなることがある）
 - 終了コード 3 で `C2`: C2 の `/health` が 200 を返していない。起動していないか、Redis を読めていないか（consumer が止まると listen したまま 503 を返す）、DB に書けていない（`reason=append_failing`）。C2 の README の `/health` の節で理由を読める
 - 終了コード 3 で `irodori`: `aibyss-workspace/scripts/aibyss.ps1 start -Irodori` で起動する（weights が未取得なら先に `scripts/run_irodori_sidecar.ps1 -AllowDownload` を 1 度流す）
 - ツールから起動すると `ANTHROPIC_BASE_URL` などを継承するが、点検は外してから流し、`env/inherited` の WARN で外した変数名を知らせる。同じシェルから `python -m lab_lounge.run_loop` を直接起動すると継承したまま動くので、接続先や認証が変わる（`run_dev.ps1` / `run_prod.ps1` は外してから起動する）
@@ -530,7 +663,7 @@ uv run --frozen --all-extras python -m lab_lounge.probe history --label past
 
 1. 基準の回を流しておく（上の `baseline`）。
 2. 新しいモデルを 1 行で足して、同じ発話で `agent` を流す。`--llm provider:model` で、4 キャラ全員をそのモデルに差し替えられます。モデルが価格表（`spend prices`）に無ければ、送らずに止まるので、先に価格を確かめて表へ足します（一時的な上書きは `--price model=入力,出力[,キャッシュ読み[,キャッシュ書き]]`、使ったことは記録に残ります）。
-   Anthropic の新しい世代のモデルは、考えない設定、temperature、道具の強制を受け付けるかがモデルごとに違い、合わないと 400 で拒まれます。送り方は `src/lab_lounge/llm.py` の表（`get_model_settings`）で決めているので、行が無ければ先に足します。
+   Anthropic の新しい世代のモデルは、考えない設定と、道具の強制を受け付けるかがモデルごとに違い、合わないと 400 で拒まれます（temperature は、どのモデルも既定以外の値を断るので、L2 は送りません）。GPT-6 の世代は、道具を Responses API でしか受け付けないモデルがあり、答えの型を道具として渡して道具を強制すると、答えを終えられないことがあります（L2 は API の構造化出力で渡します）。GPT-6 も Gemini 4 の世代も、考える量を書かないと長く考えます。送り方は `src/lab_lounge/llm.py` の表（`get_model_settings`）で決めているので、行が無ければ先に足します。
    ```bash
    uv run --frozen --all-extras python -m lab_lounge.probe agent --profile dev --label try_new --llm anthropic:<新しいモデル> --max-usd 3.0
    ```
@@ -554,19 +687,55 @@ uv run --frozen --all-extras python -m lab_lounge.c2_probe timeouts --label past
 
 **補助の道具**: `tests/bench_ttft.py` は、モデルを切り替えるときの TTFT の目安を見る道具で、採否の根拠にしません（Agent を通さない短いプロンプトだけを測ります）。Claude のモデルには temperature を送らず、`[skip]` を含む失敗が 1 つでもあれば終了コード 1 で終わります。
 
+### 新しいモデルを試す手順
+
+キャラのモデルは `characters.py` で決まる。新しいモデルは次の順で試す。有料の道具は `--max-usd` で上限を決め、小さい回数から流す。
+
+1. モデルごとの設定の表（`src/lab_lounge/llm.py` の `_MODEL_SETTINGS`）と価格表（`src/lab_lounge/spend.py` の `PRICES`）に 1 行ずつ足す。特別な設定が要らないモデルは、価格の行だけでよい
+2. 契約テスト（偽のサーバで、送る中身を確かめるテスト。課金はない）の一覧にモデル名を足して流す。一覧は `tests/contract/test_contract_model_settings.py`（Anthropic）か `test_contract_openai_google_settings.py`（OpenAI と Google）。コマンドは `uv run --frozen --all-extras pytest tests/contract -q`
+3. いまのモデルと比べる。判定は `replay`、待ち時間と費用は `probe`（上の「[計測の道具](#5-計測の道具--リプレイprobec2_probespend)」の例）
+4. 声にして、人が聴き比べる
+5. `characters.py` の 1 行（`llm_model`。つなぎは `filler_model`、提供元が変わるなら `llm_provider` も）を替える。テストには今のモデルを書き写した所（`_CURRENT_IN_TABLE` と `tests/contract/goldens/`）があるので、契約テストを流し直して、赤くなった所を直す
+
+- 戻すときは、`characters.py` の行を戻す
+- 判定役のモデルは、`.env` の `L2_LLM_ROUTER_MODEL` と `L2_INTENT_GATE_MODEL` で替える
+- 終了日の決まったモデルは、`PRICES` の `retires_on` に日付があれば、`preflight` が 90 日前から `model/retiring/<モデル名>` で知らせる
+- ちさめさんは、設定文の「答え方のお手本」とモデルを組で選んでいる。替えるときは一緒に見直す
+- GPT を Azure から呼んでいるなら、`L2_AZURE_MODELS` も書き替える
+
+### 6. `stream_record` — 配信 1 回の記録を 1 枚にまとめる
+
+配信のあとに、配信者の発話（L2 の実行ログ）と、キャラが実際に鳴らした返事（C2）を、時刻順に並べた Markdown を 1 枚作る。
+「さっきの数字」や「前回はどこまで」を、あとから引くための元の記録になる。ログも C2 も読むだけで、LLM は呼ばない（課金なし）。
+
+```powershell
+# 配信のあと、C2 を止める前に。いちばん新しいログの日の分を全部（途中で L2 を起動し直していても、つながる）
+uv run --frozen --all-extras python -m lab_lounge.stream_record
+
+# 日付を選ぶ（1 日は、朝 5 時で区切る）
+uv run --frozen --all-extras python -m lab_lounge.stream_record --day 2027-01-05
+```
+
+- 出力は `logs/records/stream_YYYYMMDD.md`（gitignore 済み）。**L2 が聞き取った発話の全文が入る**（配信の前後の、配信の外の話も）。公開の場所や、ほかの人が見る場所へ置かない。画面には、件数と時刻だけを出す
+- 名前を呼ばなかった発話も入る。抜けなく残るのは、聞き方が `bg-continuous` のとき（`scripts/l2-start-prod.bat` と `l2-start-dev.bat` は、この形で始める）。`continuous` では、キャラが考えている間と話している間の発話が入らず、ほかの聞き方では、発話そのものが入らない
+- つなぎの言葉と、挙手の一声は入らない。抜けがあると分かったとき（上の聞き方、C2 に届かなかった返事）は、画面と 1 枚の両方に書く
+- 同じ日の記録がもうあるときは、書かずに止まる（作り直すのは `--force`）。C2 が答えないときも、何も書かずに止まる（終了コード 3）
+
+**次の回へ引き継ぐ**: 何回かに分けて配信するシリーズは、この記録から引き継ぎノートを書く。書き方と欄は [`handover.example.md`](data/stream_context/handover.example.md)。要点を次の配信の `current.md` の「前回からの引き継ぎ」に写すと、話すキャラ全員が、前回の終わりを知った状態で始まる。
+
 ---
 
 ## 主要サブシステム
 
-- **キャラクター・ルーティング** (`router.py`) — wake hint → 文字列一致 → LLM router（`L2_USE_LLM_ROUTER`）→ default の優先順で担当キャラを決定。
-- **挙手制自発介入 / Dispatcher** (`dispatcher.py`) — `bg-continuous` 上で「呼ばれていないが自分の関心領域に触れた」発話に対しキャラが自発的に挙手し、ルカが承認/却下する。状態機械は IDLE / RESPONDING / HANDRAISING。承認/却下/lapse（既定 300 秒）で解消し、`bubble.update`（raisehand 系）と `dispatcher.*` イベントで HUD に可視化。`L2_USE_HANDRAISE` で on/off。
+- **キャラクター・ルーティング** (`router.py`) — wake hint → 文字列一致 → LLM router（`L2_USE_LLM_ROUTER`）→ default の優先順で担当キャラを決定。「桜が咲いた」や「ミミズ」のように、名前と同じ文字が入ったふだんの言葉は、文字列一致で数えない（言葉の一覧は `characters.py` の `not_calls`）。
+- **挙手制自発介入 / Dispatcher** (`dispatcher.py`) — `bg-continuous` 上で「呼ばれていないが自分の関心領域に触れた」発話に対しキャラが自発的に挙手し、ルカが承認/却下する。発話ごとに「挙がっている手への返事か（「さくらさん、どうぞ」）→ 名前を呼んだ文か → 新しく手を挙げるキャラがいるか」の順に見るので、名前を呼べば本人が答え、ほかのキャラの挙手には変わらない（だれかの応答中に見るのは、手への返事と挙手だけ）。名前が話に出ただけの文では、手を挙げるキャラがいるかも見る（`L2_USE_INTENT_GATE` がオフのときは見分けず、名前があれば呼びかけとする）。状態機械は IDLE / RESPONDING / HANDRAISING。承認/却下/lapse（既定 300 秒）で解消し、`bubble.update`（raisehand 系）と `dispatcher.*` イベントで HUD に可視化。`L2_USE_HANDRAISE` で on/off。
 - **CharacterStatusManager** (`character_status.py`) — 全キャラの内部状態を 7 値（READY / THINKING / TOOL_CALLING / RAISEHAND / RAISEHAND_PROGRESSING / RAISEHAND_READY / TALKING）で一元管理。変化時に `character.status.update` を発行し、V2 の `/status` dashboard が可視化する。
-- **Agent モード / MCP ツール** (`graph.py`, `mcp_servers/`) — `L2_ENABLE_TOOLS=true` で LangGraph の ReAct エージェントが `ask_character`（他キャラへ質問。1 ターンに 2 回まで。3 回目からは相手を呼ばずに返す）/ `web_search`（Tavily）/ `retrieve_memory`（C2 会話メモリ）を呼ぶ。検索は補助なので、`web_search` は 8 秒（`L2_WEB_SEARCH_TIMEOUT_SEC`）で打ち切り、時間切れや API のエラーでは、エラーの本文を渡さずに「検索できませんでした」と返して会話を続ける。
+- **Agent モード / MCP ツール** (`graph.py`, `mcp_servers/`) — `L2_ENABLE_TOOLS=true` で LangGraph の ReAct エージェントが `ask_character`（他キャラへ質問。1 ターンに 2 回まで。3 回目からは相手を呼ばずに返す。LLM が 2 人へ同時に聞こうとしても、声が重ならないように 1 人ずつ動かす）/ `web_search`（Tavily。ニュースのように新しさが大事なときは、LLM が `time_range` で直近の 1 日・1 週間・1 か月・1 年に絞れる）/ `retrieve_memory`（C2 会話メモリ）を呼ぶ。検索は補助なので、`web_search` は 8 秒（`L2_WEB_SEARCH_TIMEOUT_SEC`）で打ち切り、時間切れや API のエラーでは、エラーの本文を渡さずに「検索できませんでした」と返して会話を続ける。
 - **Retriever** (`retriever.py`) — `LocalRetriever`（seed corpus を numpy コサイン類似度で検索）/ `C2Retriever`（C2 の `/retrieve` を HTTP で叩く）/ `CompositeRetriever`（両者を RRF でマージ）。`L2_ENABLE_RAG` / `L2_USE_C2_RETRIEVER` で構成。
 - **フィラー** (`filler.py`) — 「えーっと」等のつなぎ発話を事前生成・キャッシュし、LLM 応答までの沈黙を埋める。VOICEPEAK キャラは emotion 付き。
-- **失敗のときの定型句と劣化の帯** (`filler.py`, `graph.py`, `degradation.py`) — LLM や TTS が失敗しても（課金切れ、429、拒否、出力の打ち切りなど）、API のエラー文や `None` を読み上げず、無音でターンを消さない。代わりにキャラの定型句（`data/filler_phrases/<slug>.txt` の `[degraded]` の節）を話す。定型句は前もって WAV を作っておけば合成せずに鳴る（`scripts/generate_filler_cache.py`）。ただし、話し手の声（irodori と VOICEVOX）だけが作れなかったときは、定型句を鳴らさず、決まった役が知らせる（下の「声が地上に届かないとき」）。失敗の連続は `system.degraded` として V2 の `/status` に赤い帯で出す。
+- **失敗のときの定型句と劣化の帯** (`filler.py`, `graph.py`, `degradation.py`) — LLM や TTS が失敗しても（課金切れ、429、拒否、出力の打ち切りなど）、API のエラー文や `None` を読み上げず、無音でターンを消さない。提供元が混雑を理由に長く待つよう求めても、60 秒を超える待ちには従わない。代わりにキャラの定型句（`data/filler_phrases/<slug>.txt` の `[degraded]` の節）を話す。定型句は前もって WAV を作っておけば合成せずに鳴る（`scripts/generate_filler_cache.py`）。ただし、話し手の声（irodori と VOICEVOX）だけが作れなかったときは、定型句を鳴らさず、決まった役が知らせる（下の「声が地上に届かないとき」）。失敗の連続は `system.degraded` として V2 の `/status` に赤い帯で出す。
 - **声の道の見張りと、不調の知らせ** (`voice_paths.py`, `voice_notices.py`) — irodori と VOICEVOX の声が届かないときに、決まった役が声で知らせ、画面にも残す（下の「声が地上に届かないとき」）。
-- **OBS 立ち絵連携** (`obs.py`) — OBS WebSocket でキャラの pose/emotion ソースを切り替え、発話タイミングと同期。
+- **OBS 立ち絵連携** (`obs.py`) — OBS WebSocket でキャラの pose/emotion ソースを切り替え、発話タイミングと同期。途中で切れても声は待たせず、裏でつなぎ直す（「[OBS との接続が切れたとき](#obs-との接続が切れたとき)」）。
 - **VAD（発話検知）** (`audio_io.py`) — WebRTC VAD（推奨、`aggressiveness` 0–3）または RMS 閾値方式。
 - **配信文脈** (`stream_context.py`) — 「今日の配信内容」を全キャラのシステムプロンプトに重ねる（下記参照）。協働の相手として答えるときも、同じ配信文脈と今日の日付が入る。
 
@@ -638,13 +807,14 @@ links による因果: `llm.final.links = [utterance.final.event_id]`、`tts.don
 ```
 
 `data/stream_context/` 配下の実ファイルはすべて gitignore 対象（個人メモや配信外情報を含みうるため）。
-構造を伝える `current.example.md` のみ commit する。
+構造を伝える `*.example.md` のみ commit する。
 
 | ファイル | git 管理 | 用途 |
 |---------|---------|------|
 | `current.example.md` | commit | 構造を伝えるテンプレ |
 | `current.md` | gitignore | 「起動時に読まれるファイル」を指す一時参照 |
 | `yyyymmdd_NN.md` | gitignore | 配信単位の本体（予定/archive） |
+| `handover.example.md` | commit | シリーズの引き継ぎノートのテンプレ（キャラは読まない。要点を `current.md` へ写す） |
 
 ```bash
 # 日付ベースのファイルを直接参照（current.md コピー不要・推奨）
@@ -658,8 +828,9 @@ echo "L2_STREAM_CONTEXT_FILE=./data/stream_context/20260506_01.md" >> .env
 ## トラブルシューティング
 
 - **TTS プロバイダ選択**: 標準は `voicevox`（WAV 出力で `soundfile` 再生可）。`edge_tts` は MP3 出力で `soundfile` が非対応のため、再生を伴わないバッチ生成向け。再生したい場合は `voicevox` か `voicepeak`。
-- **無音検知で中断する**（RMS バックエンド時）: `L2_SILENCE_THRESHOLD` を下げる（静かな環境 0.001–0.003 / 騒がしい環境 0.005 以上）。`scripts/calibrate_silence.py` で計測可。WebRTC VAD（既定）はキャリブレーション不要。
+- **無音検知で中断する**: `L2_SILENCE_THRESHOLD` を下げる（静かな環境 0.001–0.003 / 騒がしい環境 0.005 以上）。`scripts/calibrate_silence.py` で計測可。この値で判定するのは、VAD が `rms` のとき、`sherpa`、秒数を決めて録音するとき（`keyboard` / `porcupine` / `run_once`）。WebRTC VAD（雛形の値）の聞きっぱなし（`speech` / `continuous` / `bg-continuous`）は、調整が要らない。
 - **別のマイク/スピーカーを使う**: `uv run python -c "import sounddevice; print(sounddevice.query_devices())"` で番号を確認し `--device N` または `L2_AUDIO_DEVICE` を指定。
+- **呼んでいないキャラが手を挙げる**: スピーカーから出たキャラの声を、マイクが拾っている。キャラの声はヘッドホン（イヤホン）で聞く。
 - **VOICEPEAK が並列実行エラー/クラッシュ**: 1 プロセス制限のためフィラーと本応答が衝突しうる。`L2_VOICEPEAK_RETRY_WAIT_SEC` / `L2_VOICEPEAK_MAX_RETRIES`（既定 1.0s × 8 回）で自動リトライ。
 - **LangSmith 401 警告**: `.env` に `LANGSMITH_TRACING=false` を明示する（`langsmith` は `langgraph` の依存として入る）。
 - **V2 の `/status` に赤い帯が出る / キャラが定型句しか話さない**: LLM や TTS の失敗が続いている印。帯の `kind` と HTTP の `status` で見当を付け（401 / 403 は鍵、429 / 529 は混雑や上限、`refusal` は拒否、`voice_studio_down` は irodori サイドカー、`voice_sender_down` は VOICEVOX、`voice_studio_missed` は `model` に出ているキャラの声の設定、`tts_error` はそのほかの TTS エンジン）、L2 のログの `Agent 実行失敗`、`TTS 合成失敗`、`LLM ルーター: 本文の無い応答です` などの行で理由を読む。声の失敗は、ログの `VOICE SYNTH`（合成 1 回ごとの、だれの声・かかった秒数・結果）、`VOICE HEALTH`（サーバの応答の有無が変わった時）、`VOICE STATE`（不調と回復）の行で、いつ、どの声で、どこで止まったかを追える（話した本文は、この 3 つの行には残さない）。原因が消えて成功すれば、帯は回復の知らせで消える（L2 が止まっていても 180 秒で消える）。L2 を起こし直したときも消えるが、直ったとは限らない。続いている不調は、次に失敗したときにまた出る。irodori と VOICEVOX の声だけが作れないときは、定型句ではなく、オクタメイドかアルカが知らせる（だれも話さなければ、知らせる人の声も出せないか、もう知らせた後）。そのときは `VOICE NOTICE` の行で、だれが話したか、話さなかった理由を読む。定型句の WAV が無いキャラは、失敗のときにその場で合成し、TTS も止まっていれば音なしになるので、新しい環境では `scripts/generate_filler_cache.py` を一度流しておく。`[degraded]` の節が無いキャラは音なしで続ける（ログと帯だけ）。
@@ -712,6 +883,17 @@ V2 の HUD を `V2_HUD_HOST` で LAN へ出し、別の PC の OBS のブラウ�
    Test-NetConnection 192.0.2.20 -Port 4455
    ```
 
+### OBS との接続が切れたとき
+
+立ち絵の切り替え（L2 → OBS の WebSocket）は、配信の途中で切れても、L2 を起動し直さなくてよい。
+
+- 声は止まらない。立ち絵が替わるのを待つのは、声 1 つにつき最大 0.2 秒まで
+- 切れたことには、次の立ち絵の切り替えか、10 秒ごとの確かめで気づく。V2 の `/status` に「OBS 未接続」の帯が出て、L2 のログに「OBS との接続が切れました」と残る
+- L2 は、1〜30 秒の間をあけながら、自分でつなぎ直す。つながると帯が消え、話した全員の立ち絵が、最後に頼まれたものへ直る。切れている間は、立ち絵が替わらない
+- L2 を先に起動して、OBS を後から起動しても、同じようにつながる。OBS の起動が終わるまでは、待ってからつなぐ
+- つなぎ直さないのは、`L2_OBS_WS_URL` の形が不正なときと、`obsws` の extra が入っていないとき。直してから L2 を起動し直す
+- パスワードが違うときは、つなぎ直しをくり返しても、帯が消えない。`preflight --static` の `obs` の行で、起動の前に確かめる
+
 ---
 
 ## テスト
@@ -738,18 +920,24 @@ OBS (`test_obs`)・フィラー (`test_filler`)・配信文脈 (`test_stream_con
 
 **依存を足すときは 7 日待つ**: `pyproject.toml` の `[tool.uv]` の `exclude-newer` で、公開から 7 日たっていない版は lock に入れない（乗っ取られた版は、多くが数日のうちに取り下げられるため）。急ぎで要るときは、同じ欄に `exclude-newer-package = { <名前> = false }` を理由のコメントつきで足し、7 日たったら外す。
 
+**直接 import する部品は、使う extra に必ず書く**: ほかの部品が連れてくるものも省かない。書き忘れると、extra を選んで入れた環境で、動かしている途中に初めて止まる（`test_declared_dependencies` が、import の行と `pyproject.toml` を突き合わせて見つける）。
+
 ---
 
 ## ディレクトリ構成
 
 ```
 aibyss-lab-lounge/
-  .env.example / pyproject.toml / uv.lock
-  porcupine/          # Porcupine .ppn / .pv モデル
-  sherpa-models/      # sherpa-onnx STT モデル
-  samples/            # 検証用 WAV
-  data/               # index / audio / filler_phrases / stream_context（多くは gitignore）
+  .env.example / .env.dev.example / pyproject.toml / uv.lock
+  README.md / CHARACTERS.md / LICENSE
+  .github/            # CI
+  porcupine/          # Porcupine .ppn / .pv モデル（git に無い。自分で置く）
+  sherpa-models/      # sherpa-onnx STT モデル（git に無い。自分で置く）
+  samples/            # 検証用 WAV（git に無い。自分で置くか作る）
+  logs/               # 実行ログなど（git に無い。実発話を含む）
+  data/               # index / filler_phrases / stream_context の見本 / bubble_messages.json。audio、filler_cache、計測の結果は git に無い
   scripts/            # run_dev / run_prod / l2-start-*（起動）, build_index / generate_smoke_wav / calibrate_silence / generate_filler_cache 等
+  sidecar/            # irodori の声を作る別プロセス（HTTP サーバ）
   src/lab_lounge/
     events.py             # Event Envelope ビルダー + スキーマ検証
     bus.py                # Redis Streams publisher (XADD)
@@ -758,7 +946,9 @@ aibyss-lab-lounge/
     voice_notices.py      # 声の不調の知らせ。文、呼び方の入れ方、LLM で作った文の確かめ、声にするまで、復旧の声
     pipeline.py           # utterance/llm/tts を順に発行
     graph.py              # LangGraph（simple node ｜ ReAct agent）
+    agent_middleware.py   # Agent の道具の動かし方の決まり（ほかのキャラに聞くのは、1 つの応答で 1 人ずつ）
     llm.py / stt.py / tts.py    # LLM / STT / TTS アダプタ（複数プロバイダ）
+    llm_routes.py         # GPT を、OpenAI へ直接つなぐか、Azure から呼ぶかを決める
     audio_io.py           # 録音・再生・VAD
     router.py             # キャラクター・ルーティング
     characters.py         # キャラクターレジストリ
@@ -771,8 +961,9 @@ aibyss-lab-lounge/
     kb_loader.py          # seed corpus → index
     stream_context.py     # 配信文脈の合成
     transcript_buffer.py  # 常時文字起こしバッファ
-    skill_loader.py       # MCP スキル読み込み
+    skill_loader.py       # Skills（skills/ の Markdown。道具の使いどころの指示）の読み込み
     obs.py                # OBS WebSocket 立ち絵切替
+    qos.py                # 窓がゲームの後ろに回っても、このプロセスを遅くしないように Windows へ伝える（声のサーバーも使う）
     observability.py / log_setup.py / debug.py / decision_log.py
     emitter.py / run_once.py / run_loop.py   # 3 つのエントリポイント
     preflight.py          # 配信前の点検（本番経路からは呼ばれない）
@@ -782,9 +973,12 @@ aibyss-lab-lounge/
     replay.py             # 判定のリプレイ（本物の判定の関数をセットにかけ、集計して基準の回と比べる）
     probe.py              # 判定・filler・Agent の時間と費用の物差し、実走ログの月ごとの時間（本番経路からは呼ばれない）
     c2_probe.py           # C2（記憶検索）の時間の分布と、実走ログのタイムアウトの数え上げ（本番経路からは呼ばれない）
+    stream_record.py      # 配信 1 回の記録（発話と返事）を、時刻順の 1 枚にまとめる（本番経路からは呼ばれない）
     mcp_servers/          # ask_character / web_search / retrieve_memory
-    system_prompts/       # キャラ別システムプロンプト
-  tests/
+    system_prompts/       # キャラ別システムプロンプト（samples/ は代わりの見本）
+    character_detail/     # キャラの詳しい設定
+    skills/               # 全キャラ共通とキャラ別の Skills
+  tests/              # テスト（contract/ は LLM へ送る中身のテスト）
 ```
 
 ---

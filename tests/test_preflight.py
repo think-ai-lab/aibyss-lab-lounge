@@ -20,16 +20,19 @@ import sys
 import threading
 import time
 import tomllib
+import urllib.error
 import warnings
+from datetime import date, timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
 from dotenv import dotenv_values
 
-from lab_lounge import preflight
-from lab_lounge.characters import get_all_characters, get_character
+from lab_lounge import preflight, spend
+from lab_lounge.characters import CharacterConfig, get_all_characters, get_character
 
 # 秘匿値のセンチネル。どの出力にも現れてはいけない。
 SECRET = "SENTINEL-not-a-real-secret-0123456789"
@@ -70,18 +73,33 @@ def _no_network(monkeypatch):
     monkeypatch.setattr(socket.socket, "connect", refuse)
 
 
-# 差し替える前の、声を実際に作る関数。声の点検そのもののテスト（TestVoiceSynthesis）だけが使う。
+# 差し替える前の、提供元にキーとモデルを聞く関数。
+_REAL_ASK_PROVIDER = preflight._ask_provider
+
+
+@pytest.fixture(autouse=True)
+def _no_provider(monkeypatch):
+    """キーとモデルの問い合わせを、どこへも出さずに「通った」にする。
+
+    WHY: 上の _no_network でも外へは届かないが、「確かめられません」の行が増えて、ほかのテストの見る行に混ざる。
+    """
+    monkeypatch.setattr(preflight, "_ask_provider", lambda target, model: None)
+
+
+# 差し替える前の、声を実際に作る関数と、サイドカーに版を聞く関数。声の点検そのもののテスト（TestVoiceSynthesis）だけが使う。
 _REAL_MAKE_VOICE = preflight._make_voice
+_REAL_RUNNING_IRODORI = preflight._running_irodori
 
 
 @pytest.fixture(autouse=True)
 def _no_voice(monkeypatch):
-    """--static の声の点検を、声を作らずに「作れた」にする。
+    """--static の声の点検を、声を作らずに「作れた」にする。サイドカーの版は「分からない」にする。
 
     WHY: 上の _no_network でも本物のエンジンには届かないが、つながらない声が FAIL になり、終了コードを見る
          ほかのテストが、見たいことと関係なく赤くなる。
     """
     monkeypatch.setattr(preflight, "_make_voice", lambda character: 700)
+    monkeypatch.setattr(preflight, "_running_irodori", lambda: "")
 
 
 @pytest.fixture
@@ -252,7 +270,7 @@ class TestFillerCheck:
             report = preflight.Report()
             preflight.check_filler(report, capture, character, required=True)
         build.assert_called_once_with("octamaid")
-        assert call.call_args.args[0] == preflight.effective_filler_model(character)
+        assert call.call_args.args[0] == character.filler_model
         assert call.call_args.args[1] == "PROMPT"
         assert _status(report, "filler/octamaid").status == "PASS"
 
@@ -788,7 +806,7 @@ class TestCollabCheck:
         (["導入セリフ LLM 生成失敗: boom", _COLLAB_OK_LOGS[1]], "導入セリフの生成"),
         ([_COLLAB_OK_LOGS[1]], "固定文"),  # 生成成功のログがない
         (["導入セリフ生成完了: [sakura] [{'type': 'thinking'}]", _COLLAB_OK_LOGS[1]], "repr"),
-        ([_COLLAB_OK_LOGS[0]], "Agent を通っていません"),  # create_react_agent の消失
+        ([_COLLAB_OK_LOGS[0]], "Agent を通っていません"),  # 道具が 1 つも読み込めない
         ([*_COLLAB_OK_LOGS, "Agent 実行失敗 [character=chisame]: 400"], "フォールバック"),
         ([*_COLLAB_OK_LOGS, "導入セリフ TTS 失敗: boom"], "TTS"),
         ([*_COLLAB_OK_LOGS, "ask_character 協働応答 TTS 合成失敗 (chisame): boom"], "TTS"),
@@ -1212,7 +1230,7 @@ class TestSecrets:
         os.environ["OPENAI_API_KEY"] = SECRET
 
         def boom():
-            raise RuntimeError(f"401 bad key {SECRET} and sk-abcdefghijkl and AIzaSyABCDEFG")
+            raise RuntimeError(f"401 bad key {SECRET} and sk-abcdefghijkl and AIzaSyABCDEFG and AQ.Ab1cdefghij")
 
         report = preflight.Report()
         preflight._check_raw_llm(report, capture, "router", "m", boom)
@@ -1220,6 +1238,7 @@ class TestSecrets:
         assert SECRET not in out
         assert "sk-abcdefghijkl" not in out
         assert "AIzaSyABCDEFG" not in out
+        assert "AQ.Ab1cdefghij" not in out
         assert "[REDACTED]" in out
 
     def test_api_error_body_is_not_shown(self, isolated, capsys, capture):
@@ -1783,19 +1802,19 @@ class TestImports:
             preflight._check_imports(report, {"openai", "anthropic", "google"})
         assert _status(report, "import").status == "PASS"
 
-    def test_tools_require_create_react_agent(self, isolated):
-        """create_react_agent が消えると、協働先がログなしでツールなしの呼び出しへ落ちる。"""
+    def test_tools_require_the_agent_middleware(self, isolated):
+        """道具の動かし方の決まりが読めないと、話し手の Agent を組み立てられず、道具なしで答え続ける。"""
         os.environ["L2_ENABLE_TOOLS"] = "true"
 
         def fake_import(name):
-            if name == "langgraph.prebuilt":
-                return SimpleNamespace()
+            if name == "lab_lounge.agent_middleware":
+                raise ImportError("cannot import name 'wrap_tool_call'")
             return MagicMock()
 
         report = preflight.Report()
         with patch("importlib.import_module", fake_import):
             preflight._check_imports(report, set())
-        assert _status(report, "import/langgraph.prebuilt").status == "FAIL"
+        assert _status(report, "import/lab_lounge.agent_middleware").status == "FAIL"
 
 
 class TestStaticFindings:
@@ -1930,6 +1949,58 @@ class TestStaticFindings:
         preflight._check_tts_config(report, [character])
         assert _status(report, "tts-config/mimi").status == "FAIL"
 
+    @staticmethod
+    def _write_v5_voice(folder: Path, **entry) -> None:
+        """voices.json の隣に、mimi だけの voices-v5.json を置く。"""
+        (folder / "voices-v5.json").write_text(json.dumps({"voices": {"mimi": entry}}), encoding="utf-8")
+
+    def _mimi_row(self) -> list[tuple[str, str]]:
+        """mimi の声の設定を点検して、出た行を [(状態, 中身)] で返す。"""
+        report = preflight.Report()
+        preflight._check_tts_config(report, [SimpleNamespace(slug="mimi", tts_provider="irodori_vd", tts_voice="mimi")])
+        return [(check.status, check.detail) for check in report.checks]
+
+    @pytest.mark.parametrize("with_vd", [True, False])
+    def test_v5_voice_settings_are_enough(self, isolated, voices, with_vd):
+        """新しい版の設定だけでも、両方あっても、話せるので行を出さない。"""
+        os.environ["L2_USE_REAL_TTS"] = "true"
+        (isolated / "a.wav").write_bytes(b"x")
+        self._write_v5_voice(isolated, ref_wav="a.wav", style="上品に。", tags="[warm]{}", pose_map={
+            "happy": {"tags": "[warm, amused]{}ふふふ。"}, "special_sulky": {"style": "拗ねて。"}, "x": {"tags": "<soft>{}</soft>"},
+            "whisper": {"ref_wav": "a.wav", "style": "ささやく。", "base_style": False, "lift_db": 12.5},
+        })
+        if not with_vd:
+            voices.unlink()
+        assert self._mimi_row() == []
+
+    @pytest.mark.parametrize("entry,words", [
+        ({"ref_wav": "no-such.wav"}, ("参照音声がありません", "voices-v5.json", "いつもの話し方")),
+        ({"pose_map": {"happy": {"ref_wav": "no-such.wav"}}}, ("参照音声がありません", "voices-v5.json", "happy")),
+        ({"tags": "[warm]"}, ("タグの型", "いつもの話し方")),
+        ({"tags": "[warm{}]"}, ("タグの型", "いつもの話し方")),  # 台詞が指示の中に入り、無音になる
+        ({"tags": "［warm{}］"}, ("タグの型", "いつもの話し方")),  # 全角でも同じ
+        ({"pose_map": {"happy": {"tags": "[warm]{}{}"}}}, ("タグの型", "happy")),
+        ({"pose_map": {"happy": {"tags": "<soft{}"}}}, ("タグの型", "happy")),
+        ({"pose_map": {"happy": {"style": 3}}}, ("話し方の説明", "happy")),
+        ({"pose_map": {"happy": {"base_style": "false"}}}, ("base_style", "happy")),  # 文字の "false" は、真とみなされる
+        ({"pose_map": {"happy": {"lift_db": 160}}}, ("lift_db", "happy")),
+        ({"pose_map": {"happy": {"lift_db": "16"}}}, ("lift_db", "happy")),
+        ({"pose_map": {"happy": "x"}}, ("設定を読めません", "AttributeError")),
+    ])
+    def test_a_broken_v5_voice_is_named(self, isolated, voices, entry, words):
+        os.environ["L2_USE_REAL_TTS"] = "true"
+        self._write_v5_voice(isolated, **entry)
+        [(status, detail)] = self._mimi_row()
+        assert status == "FAIL" and detail.startswith("voice=mimi: ")
+        assert all(word in detail for word in words)
+
+    def test_an_unreadable_v5_file_is_fail_even_with_the_old_settings(self, isolated, voices):
+        """本番も同じファイルを読んで例外になり、全員の声が止まる。"""
+        os.environ["L2_USE_REAL_TTS"] = "true"
+        (isolated / "voices-v5.json").write_text("{", encoding="utf-8")
+        [(status, detail)] = self._mimi_row()
+        assert status == "FAIL" and "JSONDecodeError" in detail
+
     def test_missing_voicepeak_of_non_required_does_not_fail_the_run(self, isolated):
         """必須でないキャラの VOICEPEAK が無くても、点検の全体は落とさない。
 
@@ -1963,11 +2034,13 @@ class TestStaticFindings:
     def test_obs_missing_group_is_named(self, isolated, monkeypatch):
         os.environ["L2_OBS_WS_URL"] = "ws://127.0.0.1:1"
         client = MagicMock()
+        # 無いグループを頼んだときの、obsws-python の例外 (obs.py は名前で見分ける)
+        refused = type("OBSSDKRequestError", (Exception,), {})
 
         def groups(slug):
             if slug == "mimi":
                 return SimpleNamespace(scene_items=[{"sourceName": "mimi_neutral", "sceneItemId": 1}])
-            raise RuntimeError("not found")
+            raise refused("not found")
 
         client.get_group_scene_item_list.side_effect = groups
         fake_obs = MagicMock()
@@ -1982,17 +2055,22 @@ class TestStaticFindings:
         client.disconnect.assert_called_once()
 
 
-class TestFillerModelDrift:
-    """filler.py と同じモデルを見ていること。ずれると別のモデルを点検してしまう。"""
+class TestFillerModel:
+    """点検するモデルが、本番のつなぎが呼ぶモデルと同じであること。ずれると別のモデルを点検してしまう。"""
 
+    @pytest.mark.parametrize("default", [None, "fallback-model"])
     @pytest.mark.parametrize("character", get_all_characters(), ids=lambda c: c.slug)
-    def test_matches_generate_filler_text(self, isolated, character):
-        os.environ["L2_LLM_FILLER_MODEL"] = "fallback-model"
+    def test_matches_generate_filler_text(self, isolated, capture, character, default):
         from lab_lounge import filler
 
+        os.environ.pop("L2_LLM_FILLER_MODEL", None)
+        if default:
+            os.environ["L2_LLM_FILLER_MODEL"] = default
         with patch.object(filler, "_call_filler_llm", return_value="text") as call:
             filler._generate_filler_text(character.slug)
-        assert call.call_args.args[0] == preflight.effective_filler_model(character)
+            preflight.check_filler(preflight.Report(), capture, character, required=True)
+        expected = character.filler_model or default or "gpt-6-luna"
+        assert [made.args[0] for made in call.call_args_list] == [expected, expected]
 
 
 class TestFillerCacheRow:
@@ -2084,18 +2162,21 @@ class TestFillerCacheRow:
 class TestVoiceNoticeProviders:
     """声の不調を知らせ合うアルカとオクタメイドの LLM は、提供元を分けておく。"""
 
-    def _report(self, *slugs):
+    def _report(self, *slugs, octamaid="openai"):
+        """octamaid は、オクタメイドの LLM の提供元。"""
+        characters = [get_character(slug) for slug in slugs]
         report = preflight.Report()
-        preflight._check_notice_providers(report, [get_character(slug) for slug in slugs])
+        preflight._check_notice_providers(
+            report, [dataclasses.replace(c, llm_provider=octamaid) if c.slug == "octamaid" else c for c in characters])
         return report
 
     def test_current_setting_is_split(self, isolated):
         os.environ["L2_USE_REAL_LLM"] = "true"
-        assert self._report("aruka", "octamaid").checks == []
+        assert self._report("aruka", "octamaid", octamaid=get_character("octamaid").llm_provider).checks == []
 
     def test_same_provider_only_warns(self, isolated):
-        os.environ.update({"L2_USE_REAL_LLM": "true", "L2_LLM_PROVIDER": "anthropic"})  # オクタメイドは既定に従う
-        report = self._report("mimi", "aruka", "octamaid")
+        os.environ["L2_USE_REAL_LLM"] = "true"
+        report = self._report("mimi", "aruka", "octamaid", octamaid="anthropic")
         check = _status(report, "voice-notice")
         assert check.status == "WARN" and "anthropic" in check.detail
         assert report.exit_code() == preflight.EXIT_OK
@@ -2103,8 +2184,8 @@ class TestVoiceNoticeProviders:
     @pytest.mark.parametrize("slugs,real", [(("octamaid",), "true"), (("aruka", "octamaid"), "false")])
     def test_no_row_when_it_does_not_apply(self, isolated, slugs, real):
         """片方だけを点検するときと、ダミーの LLM のときは見ない。"""
-        os.environ.update({"L2_USE_REAL_LLM": real, "L2_LLM_PROVIDER": "anthropic"})
-        assert self._report(*slugs).checks == []
+        os.environ["L2_USE_REAL_LLM"] = real
+        assert self._report(*slugs, octamaid="anthropic").checks == []
 
 
 class TestHandraiseFlagDrift:
@@ -2407,6 +2488,51 @@ class TestVoiceSynthesis:
         assert self._run(isolated) == {}
         assert engines.calls == []
 
+    def _version_row(self, root) -> list[tuple[str, str]]:
+        report = preflight.Report()
+        preflight.run_static(report, root, "dev", get_all_characters(), set())
+        return [(check.status, check.detail) for check in report.checks if check.name == "tts-engine/irodori"]
+
+    def test_the_running_version_is_shown(self, isolated, engines, voices, monkeypatch):
+        """新しい版と前の版のどちらの声で配信に出るのかを、起動前に見られるようにする。"""
+        monkeypatch.setattr(preflight, "_running_irodori", lambda: "vd")
+        assert self._version_row(isolated) == [("INFO", "vd")]
+        monkeypatch.setattr(preflight, "_running_irodori", lambda: "")
+        assert self._version_row(isolated) == []
+
+    def test_a_version_without_settings_is_told_apart_from_a_broken_voice(self, isolated, engines, voices, monkeypatch):
+        """サイドカーだけ先に新しい版へ替えたとき。設定のある人だけ声を作り、無い人には直し方を出す。"""
+        monkeypatch.setattr(preflight, "_running_irodori", lambda: "v5")
+        (isolated / "voices-v5.json").write_text(json.dumps({"voices": {"sakura": {}, "aruka": {}}}), encoding="utf-8")
+        checks = self._run(isolated)
+        assert {slug: check.status for slug, check in checks.items()} == {
+            "mimi": "FAIL", "chisame": "FAIL", "sakura": "PASS", "octamaid": "PASS", "aruka": "PASS",
+        }
+        assert "動いている irodori サイドカーは v5" in checks["mimi"].detail and "-Models" in checks["mimi"].detail
+        assert sorted(slug for slug, *_ in engines.calls) == ["aruka", "octamaid", "sakura"]
+        assert self._exit_code(checks) == preflight.EXIT_FAILED
+
+    @pytest.mark.parametrize("answer,version", [
+        (b'{"status": "ok", "models": ["v5"], "version": {"code": "c", "weights": "w"}}', "v5"),
+        (b'{"status": "ok", "models": ["vd"]}', "vd"),
+        (b'{"status": "ok", "models": []}', ""),
+        (b"ok", ""),
+        (None, ""),
+    ])
+    def test_reading_the_running_version(self, isolated, monkeypatch, answer, version):
+        asked = []
+
+        def urlopen(url, timeout):
+            asked.append(url)
+            if answer is None:
+                raise ConnectionRefusedError
+            return io.BytesIO(answer)
+
+        os.environ["L2_TTS_IRODORI_URL"] = "http://irodori.example:1/"
+        monkeypatch.setattr(preflight.urllib.request, "urlopen", urlopen)
+        assert _REAL_RUNNING_IRODORI() == version
+        assert asked == ["http://irodori.example:1/health"]
+
     def test_voices_that_are_not_watched_are_left_out(self, isolated, engines):
         edge = dataclasses.replace(get_character("aruka"), tts_provider="edge_tts", tts_voice="x")
         assert self._run(isolated, characters=[edge, get_character("ruka")]) == {}
@@ -2432,16 +2558,13 @@ class TestNumericEnvCoverage:
         for text in sources.values():
             for kind, name in re.findall(r'\b(int|float)\(\s*os\.environ\.get\(\s*"([A-Z0-9_]+)"', text):
                 found.setdefault(name, set()).add(kind)
-        # 読む関数に呼び出し元がないので、壊れていても本番は落ちない。配線したら表へ足す。
-        unread = {"L2_HANDRAISE_RESPONDING_PADDING_SEC"}
-        assert sum(text.count("_get_handraise_responding_padding_sec") for text in sources.values()) == 1
         # 一度変数へ受けてから int() するので、上の正規表現では見つからない。
         split_read = {"L2_TTS_IRODORI_SEED"}
         # 点検そのものが読む。本番の経路には出てこない。
         preflight_only = {"L2_PREFLIGHT_SYNTH_TIMEOUT_SEC"}
         table = {name: parse.__name__ for name, parse in preflight._NUMERIC_ENV}
-        assert set(table) == (set(found) - unread) | split_read | preflight_only
-        assert {name: kinds for name, kinds in found.items() if name not in unread} == {
+        assert set(table) == set(found) | split_read | preflight_only
+        assert found == {
             name: {kind} for name, kind in table.items() if name not in split_read | preflight_only
         }
 
@@ -2478,6 +2601,7 @@ class TestNumericEnvCoverage:
         ("L2_CONTEXT_MAX_CHARS", {}),
         ("L2_HANDRAISE_LAPSE_SEC", {}),
         ("L2_HANDRAISE_LAPSE_UTTERANCE_COUNT", {}),
+        ("L2_HANDRAISE_RESPONDING_PADDING_SEC", {}),  # 答えの途中で手が挙がると読む。挙手は、既定で有効
         ("L2_STT_COMPRESSION_RATIO_THRESHOLD", {"L2_STT_PROVIDER": "faster-whisper"}),
         ("L2_STT_LOG_PROB_THRESHOLD", {"L2_STT_PROVIDER": "faster-whisper"}),
         ("L2_STT_NO_SPEECH_THRESHOLD", {"L2_STT_PROVIDER": "faster-whisper"}),
@@ -2520,6 +2644,7 @@ class TestNumericEnvCoverage:
         ("L2_VOICEPEAK_OUTPUT_RETRY_MAX_ATTEMPTS", {}),
         ("L2_VAD_AGGRESSIVENESS", {"L2_VAD_BACKEND": "rms"}),
         ("L2_VAD_AGGRESSIVENESS", {}),  # 本番の既定は rms
+        ("L2_HANDRAISE_RESPONDING_PADDING_SEC", {"L2_USE_HANDRAISE": "false"}),
         ("L2_STT_NO_SPEECH_THRESHOLD", {"L2_STT_PROVIDER": "openai"}),
         ("L2_STT_NO_SPEECH_THRESHOLD", {}),  # 本番の既定は openai
     ])
@@ -2621,12 +2746,6 @@ class TestNumericEnvCoverage:
     def test_blank_seed_means_the_value_in_voices_json(self, isolated, value):
         """.env.example が「空=キャラ毎固定値」と説明している。int("") で赤くすると、正常な設定で配信を止める。"""
         os.environ.update({"L2_TTS_IRODORI_SEED": value, **_REAL_TTS})
-        report = preflight.Report()
-        preflight._check_numeric_env(report)
-        assert report.checks == []
-
-    def test_setting_that_nothing_reads_has_no_row(self, isolated):
-        os.environ["L2_HANDRAISE_RESPONDING_PADDING_SEC"] = _MARK
         report = preflight.Report()
         preflight._check_numeric_env(report)
         assert report.checks == []
@@ -2776,6 +2895,228 @@ class TestStaticKeepsGoing:
         assert report.exit_code() == preflight.EXIT_FAILED
 
 
+class _Refused(Exception):
+    """提供元の断り。各社の SDK の例外と同じ名前の値だけを持つ。文には、画面に出てはいけない印を入れる。"""
+
+    def __init__(self, text: str = "", **values: Any) -> None:
+        super().__init__(f"{text} {_MARK} {SECRET}")
+        self.__dict__.update(values)
+
+
+# 本物の各社が、通らないキーと、知らないモデルに返した断り（2026-12-31 に、料金のかからない問い合わせで確かめた）。
+_BAD_KEY = {
+    "openai": {"status_code": 401, "code": "invalid_api_key"},
+    "azure": {"status_code": 401, "code": "401"},
+    "anthropic": {"status_code": 401},
+    "google": {"code": 400, "status": "INVALID_ARGUMENT", "details": {"error": {"details": [{"reason": "API_KEY_INVALID"}]}}},
+    "tavily": {"code": 401},
+}
+_NO_MODEL = {
+    "openai": {"status_code": 404, "code": "model_not_found"},
+    "azure": {"status_code": 404, "code": "notFound"},
+    "anthropic": {"status_code": 404},
+    "google": {"code": 404, "status": "NOT_FOUND"},
+}
+
+
+class TestAccess:
+    """キーが通るか、モデルがあるかを、提供元に聞く行（access/…）。"""
+
+    @pytest.fixture(autouse=True)
+    def _settings(self, isolated, monkeypatch):
+        """4 人が 4 社を使う形にする。答えは「通った」で、テストごとに self.answers で断らせる。"""
+        os.environ.update({
+            "L2_USE_REAL_LLM": "true", "L2_ENABLE_TOOLS": "true", "L2_USE_LLM_ROUTER": "true", "L2_USE_INTENT_GATE": "true",
+            "L2_FILLER_ENABLED": "true", "L2_STT_PROVIDER": "faster-whisper", "L2_AZURE_MODELS": "gpt-6.2-sol",
+            "AZURE_FOUNDRY_OPENAI_ENDPOINT": "https://example.openai.azure.com/", "AZURE_FOUNDRY_API_KEY": SECRET,
+            **{name: SECRET for name in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GOOGLE_API_KEY", "TAVILY_API_KEY")},
+        })
+        self.asked: list[tuple[str, str]] = []
+        self.answers: dict[tuple[str, str] | str, dict[str, Any]] = {}
+
+        def ask(target: str, model: str) -> None:
+            self.asked.append((target, model))
+            if values := self.answers.get((target, model)) or self.answers.get(target):
+                raise _Refused(**values)
+
+        monkeypatch.setattr(preflight, "_ask_provider", ask)
+
+    @staticmethod
+    def _cast(**changes: dict[str, Any]) -> list[CharacterConfig]:
+        """ミミ様は Azure、ちさめさんは Google、さくらさんとアルカは Anthropic。つなぎは、別のモデルにする。"""
+        cast = {
+            "mimi": {"llm_provider": "openai", "llm_model": "gpt-6.2-sol", "filler_model": "gpt-5.4-mini"},
+            "chisame": {"llm_provider": "google", "llm_model": "gemini-helium", "filler_model": "gemini-3.5-flash-lite"},
+            "sakura": {"llm_provider": "anthropic", "llm_model": "claude-sonnet-5-6", "filler_model": "claude-haiku-4-5"},
+        }
+        for slug, values in changes.items():
+            cast.setdefault(slug, {}).update(values)
+        return [dataclasses.replace(get_character(slug), **values) for slug, values in cast.items()]
+
+    def _rows(self, **changes: dict[str, Any]) -> dict[str, preflight.Check]:
+        self.report = preflight.Report()
+        preflight._check_access(self.report, self._cast(**changes))
+        return {check.name: check for check in self.report.checks}
+
+    def test_accepted_keys_and_models_are_pass(self):
+        rows = self._rows()
+        assert {name: row.status for name, row in rows.items()} == dict.fromkeys(
+            ("access/anthropic", "access/azure", "access/google", "access/openai", "access/tavily"), "PASS",
+        )
+        assert sorted(self.asked) == [
+            ("anthropic", "claude-haiku-4-5"), ("anthropic", "claude-sonnet-5-6"), ("azure", "gpt-6.2-sol"),
+            ("google", "gemini-3.5-flash-lite"), ("google", "gemini-helium"), ("openai", "gpt-5.4-mini"), ("tavily", ""),
+        ]
+        assert "--paid" in rows["access/azure"].detail, "Azure の答えからは、デプロイの有無は分からない"
+
+    @pytest.mark.parametrize("target", ["azure", "anthropic", "google", "tavily"])
+    def test_refused_key_is_fail(self, target, capsys):
+        """期限の切れたキーを、配信の最初の一声の前に見つける。例外の文（キーが入りうる）は、画面に出さない。"""
+        self.answers[target] = _BAD_KEY[target]
+        row = self._rows()[f"access/{target}"]
+        assert (row.status, row.required) == ("FAIL", True)
+        assert preflight._PROVIDER_KEYS[target][0] in row.detail
+        out = capsys.readouterr().out
+        assert SECRET not in out and _MARK not in out
+
+    def test_blocked_google_key_is_fail(self):
+        """もれたと見なして止めたキーを、Google は 401 でなく 403 で断る（公式の説明）。答えは 1 つも出ない。"""
+        self.answers["google"] = {"code": 403, "status": "PERMISSION_DENIED"}
+        assert self._rows()["access/google"].status == "FAIL"
+
+    def test_refused_key_names_what_stops(self):
+        self.answers["anthropic"] = _BAD_KEY["anthropic"]
+        assert self._rows()["access/anthropic"].detail.endswith("使う所: sakura の本応答, router, intent")
+
+    def test_refused_key_used_only_by_fillers_is_a_warning(self):
+        """つなぎが作れなくても、答えは出る。配信は止めない。"""
+        self.answers["openai"] = _BAD_KEY["openai"]
+        row = self._rows()["access/openai"]
+        assert (row.status, self.report.exit_code()) == ("WARN", 0)
+
+    @pytest.mark.parametrize(
+        ("target", "model", "status"),
+        [
+            ("anthropic", "claude-sonnet-5-6", "FAIL"), ("google", "gemini-helium", "FAIL"), ("azure", "gpt-6.2-sol", "FAIL"),
+            ("google", "gemini-3.5-flash-lite", "WARN"), ("openai", "gpt-5.4-mini", "WARN"),
+            ("anthropic", "claude-haiku-4-5", "FAIL"),  # つなぎのほかに、呼びかけの判定にも使っている
+        ],
+    )
+    def test_missing_model_is_reported_by_name(self, target, model, status):
+        self.answers[target, model] = _NO_MODEL[target]
+        rows = self._rows()
+        assert rows[f"access/{target}/{model}"].status == status
+        assert f"access/{target}" not in rows, "モデルが足りないのに、PASS の行を出さない"
+
+    def test_refused_key_used_only_outside_the_cast_does_not_stop(self):
+        """必須でないキャラだけが使う提供元のキーなら、知らせるだけで、合否に数えない。"""
+        os.environ.update({"L2_USE_LLM_ROUTER": "false", "L2_USE_INTENT_GATE": "false", "L2_USE_HANDRAISE": "false"})
+        self.answers["anthropic"] = _BAD_KEY["anthropic"]
+        sakura = {"llm_provider": "openai", "llm_model": "gpt-5.4-mini", "filler_model": "gpt-5.4-mini"}
+        aruka = {"llm_provider": "anthropic", "llm_model": "claude-sonnet-5-6", "filler_model": "claude-haiku-4-5"}
+        row = self._rows(sakura=sakura, aruka=aruka)["access/anthropic"]
+        assert (row.status, row.required, self.report.exit_code()) == ("FAIL", False, 0)
+
+    def test_missing_model_of_a_character_outside_the_cast_does_not_stop(self):
+        self.answers["anthropic", "claude-only-aruka"] = _NO_MODEL["anthropic"]
+        aruka = {"llm_provider": "anthropic", "llm_model": "claude-only-aruka", "filler_model": "claude-haiku-4-5"}
+        row = self._rows(aruka=aruka)["access/anthropic/claude-only-aruka"]
+        assert (row.status, row.required, self.report.exit_code()) == ("FAIL", False, 0)
+
+    @pytest.mark.parametrize(
+        "values",
+        [
+            {}, {"status_code": 429}, {"status_code": 503}, {"status_code": 403},
+            {"code": 400, "status": "INVALID_ARGUMENT", "details": {"error": {"message": "ほかの理由"}}},
+            # 一部の権限だけを付けた OpenAI のキー。モデルの一覧は読めなくても、答えは作れるかもしれない。
+            {"status_code": 401, "text": "You have insufficient permissions for this operation."},
+            {"status_code": 401, "text": "Missing scopes: api.model.read"},
+        ],
+    )
+    def test_other_troubles_never_stop_the_stream(self, values, capsys):
+        """混雑や、つながらないだけのときに、配信を始められなくしない。"""
+        self.answers = dict.fromkeys(("azure", "anthropic", "google", "openai", "tavily"), {"kind": "unsure", **values})
+        rows = self._rows()
+        assert {row.status for row in rows.values()} == {"WARN"} and len(rows) == 5
+        assert self.report.exit_code() == 0
+        assert all("_Refused" in row.detail for row in rows.values())
+        out = capsys.readouterr().out
+        assert SECRET not in out and _MARK not in out
+
+    def test_mock_answers_ask_nobody(self):
+        os.environ["L2_USE_REAL_LLM"] = "false"
+        assert self._rows() == {} and self.asked == []
+
+    def test_provider_without_a_key_is_not_asked(self):
+        """キーが無いことは、key の行が知らせている。"""
+        os.environ["GOOGLE_API_KEY"] = " "
+        rows = self._rows()
+        assert "access/google" not in rows and not [a for a in self.asked if a[0] == "google"]
+
+    def test_azure_without_a_good_address_is_not_asked(self):
+        """宛先がおかしいことは、url/azure の行が知らせている。"""
+        del os.environ["AZURE_FOUNDRY_OPENAI_ENDPOINT"]
+        assert "access/azure" not in self._rows() and not [a for a in self.asked if a[0] == "azure"]
+
+    def test_provider_without_known_keys_is_not_asked(self):
+        """提供元の名前の書き間違いは、key の行が FAIL で知らせる。ここでは例外にしない。"""
+        rows = self._rows(sakura={"llm_provider": "antropic"})
+        assert "access/antropic" not in rows and rows["access/anthropic"].status == "PASS"
+
+    def test_the_provider_is_the_one_production_calls(self):
+        """協働先を、OpenAI に claude の名前で呼ぶ設定。名前だけを見て Anthropic に聞くと、合格に見えてしまう。"""
+        os.environ.update({"L2_LLM_PROVIDER": "openai", "L2_ASK_CHARACTER_MODEL_OVERRIDE": "claude-haiku-4-5"})
+        self.answers["openai", "claude-haiku-4-5"] = _NO_MODEL["openai"]
+        row = self._rows()["access/openai/claude-haiku-4-5"]
+        assert (row.status, row.detail.split("使う所: ")[1]) == ("FAIL", "協働先の上書き")
+
+    @pytest.mark.parametrize(
+        ("settings", "model", "place"),
+        [
+            ({"L2_ENABLE_RAG": "true"}, "text-embedding-3-small", "記憶の検索"),
+            ({"L2_STT_PROVIDER": "openai"}, "gpt-transcribe", "文字起こし"),
+        ],
+    )
+    def test_search_and_transcription_are_asked_only_when_openai_does_them(self, settings, model, place):
+        self._rows()
+        assert ("openai", model) not in self.asked
+        os.environ.update(settings)
+        assert self._rows()["access/openai"].status == "PASS" and ("openai", model) in self.asked
+        self.answers["openai", model] = _NO_MODEL["openai"]
+        assert self._rows()[f"access/openai/{model}"].status == "FAIL"
+        self.answers = {"openai": _BAD_KEY["openai"]}
+        row = self._rows()["access/openai"]
+        assert (row.status, row.detail.split("使う所: ")[1]) == ("FAIL", place)
+
+    def test_old_transcription_name_left_in_the_settings_is_a_warning(self):
+        """L2_STT_MODEL を読むのは、先に録音してから文字にする入口だけ。配信の聞き取りは止まらない。"""
+        os.environ.update({"L2_STT_PROVIDER": "openai", "L2_STT_MODEL": "whisper-1"})
+        self.answers["openai", "whisper-1"] = _NO_MODEL["openai"]
+        row = self._rows()["access/openai/whisper-1"]
+        assert (row.status, self.report.exit_code()) == ("WARN", 0)
+
+    def test_static_shows_the_rows(self, isolated):
+        self.answers["google"] = _BAD_KEY["google"]
+        report = preflight.Report()
+        preflight.run_static(report, isolated, "dev", self._cast(), set())
+        assert _status(report, "access/google").status == "FAIL"
+        assert _status(report, "access/anthropic").status == "PASS"
+
+    def test_tavily_is_asked_without_a_search(self, monkeypatch):
+        """使った量を聞く口なので、検索の回数は減らない。"""
+        sent = []
+
+        def urlopen(request, timeout):
+            sent.append((request.full_url, request.get_method(), request.headers, timeout))
+            raise urllib.error.HTTPError(request.full_url, 401, "Unauthorized", {}, None)
+
+        monkeypatch.setattr("urllib.request.urlopen", urlopen)
+        with pytest.raises(urllib.error.HTTPError) as caught:
+            _REAL_ASK_PROVIDER("tavily", "")
+        assert sent == [("https://api.tavily.com/usage", "GET", {"Authorization": f"Bearer {SECRET}"}, preflight._ACCESS_TIMEOUT_SEC)]
+        assert preflight._refusal(caught.value) == "key"
+
+
 class TestModelsImportsKeys:
     def test_models_collect_every_provider_and_honour_env(self, isolated):
         os.environ.update({
@@ -2808,7 +3149,7 @@ class TestModelsImportsKeys:
             preflight._check_imports(preflight.Report(), {"openai", "anthropic", "google"})
         assert set(seen) == {
             "openai", "langchain_openai", "anthropic", "langchain_anthropic", "google.genai", "langchain_google_genai",
-            "langchain.agents", "langchain_tavily", "langgraph.prebuilt",
+            "langchain.agents", "langchain_tavily", "lab_lounge.agent_middleware",
         }
 
     def test_failed_import_has_no_pass_row(self, isolated):
@@ -3262,6 +3603,13 @@ class TestTruncation:
         summary = preflight._summarize_agent_result(
             _agent_result(SimpleNamespace(response="x"), finish="max_tokens", meta_key="stop_reason"),
         )
+        assert any("切れました" in p for p in preflight._agent_problems(summary, []))
+
+    def test_responses_api_status_is_read_as_the_reason(self):
+        """OpenAI の Responses API は、終わった理由の欄に状態の名前を入れる。切れた応答を合格にしない。"""
+        result = _agent_result(SimpleNamespace(response="x"), finish="incomplete")
+        result["messages"][-1].response_metadata["normalized_finish_reason"] = "length"
+        summary = preflight._summarize_agent_result(result)
         assert any("切れました" in p for p in preflight._agent_problems(summary, []))
 
     def test_judged_on_the_last_step_and_tokens_add_up(self):
@@ -4386,7 +4734,7 @@ _BOOL_FLAG_NAMES = (
 )
 _OTHER_FLAG_NAMES = (
     "L2_STT_PROVIDER", "L2_WAKE_BACKEND", "L2_VAD_BACKEND", "L2_DEFAULT_SPEAKER",
-    "L2_LLM_REASONING_EFFORT", "L2_LLM_MAX_OUTPUT_TOKENS",
+    "L2_LLM_REASONING_EFFORT", "L2_LLM_MAX_OUTPUT_TOKENS", "L2_PROMPT_CACHE_TTL",
 )
 
 
@@ -4408,7 +4756,7 @@ class TestImportsAndModelsScope:
             os.environ["L2_ENABLE_TOOLS"] = value
 
         def fake_import(name):
-            if name in ("langchain.agents", "langchain_tavily", "langgraph.prebuilt"):
+            if name in ("langchain.agents", "langchain_tavily", "lab_lounge.agent_middleware"):
                 raise ModuleNotFoundError(name)
             return MagicMock()
 
@@ -4438,6 +4786,237 @@ class TestImportsAndModelsScope:
             preflight._check_models(report, [character])
         detail = _status(report, "model/x").detail
         assert all(word in detail for word in ("openai", "gpt-main", "claude-filler"))
+
+
+class TestGptOnAzure:
+    """GPT を Azure から呼ぶ設定（L2_AZURE_MODELS）の点検。どのモデルがどこへ行くかと、足りない設定を知らせる。"""
+
+    @pytest.fixture(autouse=True)
+    def _settings(self, isolated):
+        """router と意図判定を切り、正しい宛先と鍵を入れる。モデルの一覧は、それぞれのテストで入れる。"""
+        os.environ.update(
+            _RAW_LLM_OFF, L2_FILLER_ENABLED="true", L2_USE_REAL_LLM="true", L2_STT_PROVIDER="faster-whisper",
+            AZURE_FOUNDRY_OPENAI_ENDPOINT="https://secret-name.openai.azure.com/", AZURE_FOUNDRY_API_KEY="dummy",
+        )
+
+    def _check(self, *slugs: str) -> tuple[preflight.Report, set[str]]:
+        report = preflight.Report()
+        return report, preflight._check_models(report, [get_character(slug) for slug in slugs])
+
+    def test_nothing_is_said_without_the_list(self):
+        """鍵と宛先があっても、一覧が空なら、これまでと同じ行だけが出る。"""
+        report, providers = self._check("mimi")
+        assert providers == {"openai"}
+        assert "azure" not in " ".join(f"{c.name} {c.detail}" for c in report.checks).lower()
+
+    def test_rows_show_which_models_go_to_azure(self):
+        """本応答は Azure、つなぎは直接、が 1 行で読める。"""
+        os.environ["L2_AZURE_MODELS"] = "gpt-6.2-sol"
+        report, providers = self._check("mimi")
+        assert providers == {"azure", "openai"}
+        assert _status(report, "model/mimi").detail == "main=azure:gpt-6.2-sol filler=gpt-5.4-mini"
+        assert _status(report, "url/azure").status == "PASS"
+        assert not [c for c in report.checks if c.name == "flag/L2_AZURE_MODELS"]
+
+    def test_every_place_that_calls_gpt_is_looked_at(self):
+        """router と、協働先の上書きの行にも azure: が付く。つなぎを切っていても、導入セリフのモデルを見落とさない。"""
+        os.environ.update(
+            L2_AZURE_MODELS="gpt-5.4-mini", L2_FILLER_ENABLED="false", L2_ENABLE_TOOLS="true", L2_ENABLE_RAG="false",
+        )
+        report, providers = self._check("mimi")  # GPT-5.4 mini を使うのは、導入セリフだけ
+        assert "azure" in providers and _status(report, "url/azure").status == "PASS"
+
+        os.environ.update(
+            L2_USE_LLM_ROUTER="true", L2_LLM_ROUTER_MODEL="gpt-5.4-mini", L2_ASK_CHARACTER_MODEL_OVERRIDE="gpt-5.4-mini",
+        )
+        report, _ = self._check("mimi")
+        assert _status(report, "model/router").detail.startswith("azure:gpt-5.4-mini ")
+        assert "azure:gpt-5.4-mini" in _status(report, "model/collab-override").detail
+
+    @pytest.mark.parametrize("providers", [{"azure"}, {"azure", "openai"}])
+    def test_the_openai_sdk_is_imported_once(self, providers):
+        """Azure も OpenAI の SDK で呼ぶので、Azure だけの設定でも読み込みを見る。"""
+        imported = []
+        with patch("importlib.import_module", imported.append):
+            preflight._check_imports(preflight.Report(), providers)
+        assert imported == ["openai", "langchain_openai"]
+
+    def test_only_the_needed_keys_are_required(self):
+        """GPT が全部 Azure なら、要るのは Azure の鍵だけ。書き起こしが OpenAI のときは、OpenAI の鍵も要る。"""
+        os.environ["L2_AZURE_MODELS"] = "gpt-6.2-sol,gpt-5.4-mini"
+        os.environ.pop("AZURE_FOUNDRY_API_KEY")
+        report, providers = self._check("mimi")
+        assert providers == {"azure"}
+        preflight._check_keys(report, providers, set())
+        assert _status(report, "key/azure").status == "FAIL"
+
+        os.environ["L2_STT_PROVIDER"] = "openai"
+        assert self._check("mimi")[1] == {"azure", "openai"}
+
+    @pytest.mark.parametrize("real_llm, status", [("true", "FAIL"), ("false", "WARN")])
+    def test_a_wrong_address_is_reported_without_echo(self, real_llm, status):
+        os.environ.update(
+            L2_AZURE_MODELS="gpt-6.2-sol", AZURE_FOUNDRY_OPENAI_ENDPOINT="https://secret-name.example.com/", L2_USE_REAL_LLM=real_llm,
+        )
+        row = _status(self._check("mimi")[0], "url/azure")
+        assert row.status == status
+        assert "AZURE_FOUNDRY_OPENAI_ENDPOINT" in row.detail and "secret-name" not in row.detail
+
+    @pytest.mark.parametrize("listed, words", [
+        ("gpt-6.2-sool,gpt-6.2-sol", "gpt-6.2-sool は"),  # 打ち間違い
+        ("claude-sonnet-5-6", "claude-sonnet-5-6 は"),  # GPT ではない
+        ("gpt-6.1-terra,gpt-6.3-astra", "どのモデルも使っていません"),  # 使っていないモデルだけ
+    ])
+    def test_a_list_that_does_nothing_is_a_warning(self, listed, words):
+        """声は出続けるので、点検で知らせないと、請求を見るまで気づけない。"""
+        os.environ["L2_AZURE_MODELS"] = listed
+        row = _status(self._check("mimi", "sakura")[0], "flag/L2_AZURE_MODELS")
+        assert row.status == "WARN" and words in row.detail
+
+    @pytest.mark.parametrize("slugs", [("mimi",), ("sakura",)])
+    def test_extra_deployed_models_are_fine(self, slugs):
+        """まだ使っていないモデルが混ざっていても、--characters でミミ様を外していても、知らせない。"""
+        os.environ["L2_AZURE_MODELS"] = "gpt-6.2-sol,gpt-6.1-terra"
+        assert not [c for c in self._check(*slugs)[0].checks if c.name == "flag/L2_AZURE_MODELS"]
+
+
+def _model_rows(report: preflight.Report) -> list[preflight.Check]:
+    """終了日と未登録の名前の知らせの行だけを取り出す。"""
+    return [c for c in report.checks if c.name.startswith(("model/unknown/", "model/retiring/"))]
+
+
+class TestModelLifetimeRows:
+    """モデルの終了と名前の打ち間違いは、呼ぶまで気づけず、つなぎは失敗しても無音になるだけ。前もって知らせる。
+
+    日付は today で固定し、テストを流す日に左右されないようにする。
+    """
+
+    # 終了日が 2027-04-01 のモデル
+    _RETIRING = "gpt-5.4-nano"
+
+    def _rows(self, today: date, *, filler: str = _RETIRING, main: str = "gpt-5.5") -> list[preflight.Check]:
+        """キャラ 1 人（slug は x）を点検して、知らせの行を返す。"""
+        character = SimpleNamespace(slug="x", filler_model=filler)
+        report = preflight.Report()
+        with patch("lab_lounge.pipeline._get_llm_mode", return_value=(True, "openai", main)):
+            preflight._check_models(report, [character], today=today)
+        return _model_rows(report)
+
+    @pytest.fixture(autouse=True)
+    def _only_character_routes(self, isolated):
+        """router と意図判定を切り、キャラの経路だけを見る。"""
+        os.environ.update(_RAW_LLM_OFF, L2_FILLER_ENABLED="true")
+
+    def test_silent_at_91_days(self):
+        """早すぎる知らせは、ふだんの起動で読み飛ばす癖をつける。"""
+        assert self._rows(date(2027, 4, 1) - timedelta(days=91)) == []
+
+    @pytest.mark.parametrize("today,words", [
+        (date(2027, 4, 1) - timedelta(days=90), "2027-04-01 に終わります（あと 90 日）"),
+        (date(2027, 3, 31), "2027-04-01 に終わります（あと 1 日）"),
+        (date(2027, 4, 1), "今日で終わります"),
+        (date(2027, 4, 2), "2027-04-01 に終わっています"),
+    ], ids=["90-days", "1-day", "the-day", "past"])
+    def test_warns_with_date_and_place(self, today, words):
+        """いつ終わり、どこで使っているかが 1 行で分かる。"""
+        [row] = self._rows(today)
+        assert (row.name, row.status) == (f"model/retiring/{self._RETIRING}", "WARN")
+        assert words in row.detail
+        assert "使う所: x のつなぎ" in row.detail
+
+    def test_unknown_name_is_warned(self):
+        """打ち間違いは、何を見直すかが分かる形で知らせる。"""
+        [row] = self._rows(date(2026, 1, 1), filler="gpt-5.4-nanoo")
+        assert (row.name, row.status) == ("model/unknown/gpt-5.4-nanoo", "WARN")
+        assert "打ち間違い" in row.detail
+        assert "使う所: x のつなぎ" in row.detail
+
+    def test_same_model_in_two_places_is_one_row(self):
+        """同じ知らせが何行も並ぶと、直すモデルがいくつあるのか読みにくい。"""
+        [row] = self._rows(date(2027, 4, 1), main=self._RETIRING)
+        assert "使う所: x の本応答, x のつなぎ" in row.detail
+
+    def test_router_and_intent_share_a_row(self):
+        os.environ.update(L2_USE_LLM_ROUTER="true", L2_USE_INTENT_GATE="true",
+                          L2_LLM_ROUTER_MODEL="no-such-model", L2_INTENT_GATE_MODEL="no-such-model")
+        report = preflight.Report()
+        preflight._check_models(report, [], today=date(2026, 1, 1))
+        [row] = _model_rows(report)
+        assert "使う所: router, intent" in row.detail
+
+    @pytest.mark.parametrize("env,listed", [({"L2_ENABLE_TOOLS": "true"}, True), ({}, False)], ids=["tools-on", "tools-off"])
+    def test_collab_override_is_checked_only_when_read(self, env, listed):
+        """ツールが無効なら本番は上書きを読まないので、知らせない。"""
+        os.environ.update(env, L2_ASK_CHARACTER_MODEL_OVERRIDE="no-such-model")
+        report = preflight.Report()
+        preflight._check_models(report, [], today=date(2026, 1, 1))
+        assert [r.detail.endswith("使う所: 協働先の上書き") for r in _model_rows(report)] == ([True] if listed else [])
+
+    @pytest.mark.parametrize("filler_on", ["true", "false"])
+    def test_intro_model_is_checked_even_without_fillers(self, filler_on):
+        """導入セリフは、つなぎを無効にしても filler_model で作る。終わると、いつも固定文になる。"""
+        os.environ.update(L2_ENABLE_TOOLS="true", L2_FILLER_ENABLED=filler_on)
+        [row] = self._rows(date(2027, 4, 1))
+        assert "x の導入セリフ" in row.detail
+
+    def test_intro_default_model_is_the_one_the_tool_uses(self):
+        """filler_model が空の話し手の導入セリフは、つなぎの既定とは別のモデルで作る。"""
+        os.environ.update(L2_ENABLE_TOOLS="true", L2_FILLER_ENABLED="false")
+        with patch("lab_lounge.mcp_servers.ask_character.DEFAULT_INTRO_MODEL", self._RETIRING):
+            [row] = self._rows(date(2027, 4, 1), filler="")
+        assert row.detail.endswith("使う所: x の導入セリフ")
+
+    def test_disabled_routes_are_not_warned(self):
+        """呼ばれないモデルの知らせは、直す必要のないものを直させる。"""
+        os.environ.update(L2_FILLER_ENABLED="false", L2_LLM_ROUTER_MODEL="no-such-router",
+                          L2_INTENT_GATE_MODEL="no-such-intent")
+        assert self._rows(date(2028, 1, 1), filler="no-such-filler") == []
+
+    def test_notices_do_not_stop_the_start(self):
+        """知らせるだけで、起動は止めない。"""
+        report = preflight.Report()
+        character = SimpleNamespace(slug="x", filler_model=self._RETIRING)
+        with patch("lab_lounge.pipeline._get_llm_mode", return_value=(True, "openai", "no-such-model")):
+            preflight._check_models(report, [character], today=date(2028, 1, 1))
+        assert len(_model_rows(report)) == 2
+        assert report.exit_code() == preflight.EXIT_OK
+
+    def test_today_is_the_default_day(self):
+        """起動の点検は日付を渡さない。渡さなければ、今日から数える。"""
+        class FixedDate(date):
+            @classmethod
+            def today(cls):
+                return cls(2027, 4, 1)
+
+        with patch.object(preflight, "date", FixedDate):
+            [row] = self._rows(None)
+        assert "今日で終わります" in row.detail
+
+    def test_registered_characters_are_all_priced(self):
+        """ふだんの起動で黄色が出続けると読まれなくなる。モデルを替えたら価格表にも足す。"""
+        os.environ.update(L2_FILLER_ENABLED="true")
+        report = preflight.Report()
+        preflight._check_models(report, get_all_characters(), today=date(2026, 1, 1))
+        assert _model_rows(report) == []
+
+    def test_router_and_intent_defaults_are_priced(self, isolated):
+        """router と意図判定の既定のモデルも、価格表から引ける。
+
+        WHY 別のプロセス: 既定のモデル名は router の import 時に決まる。このプロセスでは、環境変数を
+        差し替えた先のテストが最初に import すると、その値が残る。
+        """
+        code = "from lab_lounge import router; print(router._LLM_ROUTER_MODEL); print(router._INTENT_GATE_MODEL)"
+        done = subprocess.run([sys.executable, "-c", code], cwd=isolated, capture_output=True, text=True, timeout=60)
+        assert done.returncode == 0, done.stderr
+        models = done.stdout.split()
+        assert len(models) == 2
+        for model in models:
+            spend.lookup_price(model, spend.PRICES)
+
+    def test_env_example_model_is_priced(self):
+        """.env.example を写しただけで、価格表にない名前にならない。"""
+        model = dotenv_values(_REPO_ROOT / ".env.example")["L2_LLM_MODEL"]
+        spend.lookup_price(model, spend.PRICES)
 
 
 class TestKeyRows:
@@ -4638,6 +5217,7 @@ class TestSilentlyReplacedValues:
         ("L2_LLM_MAX_OUTPUT_TOKENS", "4k"),
         ("L2_LLM_REASONING_EFFORT", "ultra"),
         ("L2_LLM_REASONING_EFFORT", "LOW"),  # 本番はそのまま API へ渡す
+        ("L2_PROMPT_CACHE_TTL", "30m"),  # 既定の 1h で動く
         ("L2_USE_HANDRAISE", ""),
         ("L2_FILLER_ENABLED", ""),
         ("L2_USE_C2_RECENT", ""),
@@ -4663,6 +5243,9 @@ class TestSilentlyReplacedValues:
         ("L2_LLM_REASONING_EFFORT", "low"),
         ("L2_LLM_REASONING_EFFORT", "none"),
         ("L2_LLM_REASONING_EFFORT", ""),  # 説明どおりの「設定しない」
+        ("L2_PROMPT_CACHE_TTL", "off"),
+        ("L2_PROMPT_CACHE_TTL", " 5M "),  # 本番は strip して小文字にする
+        ("L2_PROMPT_CACHE_TTL", ""),  # 既定と同じ
         ("L2_USE_HANDRAISE", "true"),
         ("L2_USE_HANDRAISE", "false"),
         ("L2_FILLER_ENABLED", "1"),
@@ -4680,10 +5263,12 @@ class TestSilentlyReplacedValues:
         from lab_lounge.characters import get_default_character
         from lab_lounge.dispatcher import _get_handraise_config
         from lab_lounge.filler import is_filler_enabled
-        from lab_lounge.llm import get_llm_max_output_tokens, get_llm_reasoning_effort
+        from lab_lounge.llm import get_llm_max_output_tokens, get_llm_reasoning_effort, get_prompt_cache_ttl
 
         os.environ["L2_LLM_MAX_OUTPUT_TOKENS"] = "4k"
         assert get_llm_max_output_tokens() is None
+        os.environ["L2_PROMPT_CACHE_TTL"] = "30m"
+        assert get_prompt_cache_ttl() == "1h"
         os.environ["L2_LLM_REASONING_EFFORT"] = "ultra"
         assert get_llm_reasoning_effort() == "ultra"
         os.environ["L2_DEFAULT_SPEAKER"] = "mimii"
@@ -5388,6 +5973,16 @@ class TestPoseSources:
         assert report.exit_code() == preflight.EXIT_OK
         obs.set_pose("mimi", "neutral")
         assert fake.ReqClient.return_value.set_scene_item_enabled.called is (status == "PASS")
+
+    def test_obs_that_stops_answering_is_a_warning(self, isolated, monkeypatch):
+        """調べる途中で切れても、点検は続ける。立ち絵が無いのとは、直し方がちがうので、分けて伝える。"""
+        fake = self._fake_obs(monkeypatch, [])
+        fake.ReqClient.return_value.get_group_scene_item_list.side_effect = ConnectionResetError("HOSTMARK")
+        report = preflight.Report()
+        preflight._check_obs(report, [get_character("mimi")])
+        check = _status(report, "obs")
+        assert check.status == "WARN" and "調べられませんでした" in check.detail and "HOSTMARK" not in check.detail
+        fake.ReqClient.return_value.disconnect.assert_called_once()
 
     def test_does_not_switch_the_pose_and_leaves_no_state(self, isolated, monkeypatch):
         """点検で立ち絵を動かさない。接続とキャッシュも残さない。"""
@@ -6792,8 +7387,7 @@ class TestSilentAudio:
         response.read.return_value = buffer.getvalue()
         with patch("urllib.request.urlopen", return_value=response):
             duration, _ = _generate_irodori_single_file(
-                "x", caption="c", ref_wav=None, duration_scale=1.0, num_steps=1, t_schedule_mode="sway",
-                cfg_scale_speaker=1.0, seed=None, filepath=tmp_path / "a.wav", url="http://127.0.0.1:1/x",
+                {"mode": "vd", "text": "x"}, filepath=tmp_path / "a.wav", url="http://127.0.0.1:1/x",
             )
         assert duration == 0
 
@@ -7040,7 +7634,7 @@ class TestCollabAfterMainFailure:
         assert _status(report, "collab/sakura->chisame").status == "SKIP"
 
     def test_collab_still_runs_when_only_the_target_main_failed(self, isolated, capture, monkeypatch):
-        """協働先は別の Agent（create_react_agent）を通るので、飛ばすと情報が減る。"""
+        """協働先は別の Agent（ask_character の _run_collaboration_agent）を通るので、飛ばすと情報が減る。"""
         _, collab = self._run(monkeypatch, capture, "chisame")
         collab.assert_called_once()
 
@@ -7779,10 +8373,7 @@ def _leak_irodori_failure(raised, url="http://gpu-box.invalid:18080/synthesize")
     from lab_lounge import tts
 
     with patch("urllib.request.urlopen", side_effect=raised), pytest.raises(RuntimeError) as caught:
-        tts._generate_irodori_single_file(
-            _LEAK_LONG_BODY, caption="c", ref_wav=None, duration_scale=1.0, num_steps=1, t_schedule_mode="sway",
-            cfg_scale_speaker=1.0, seed=None, filepath=Path("x.wav"), url=url,
-        )
+        tts._generate_irodori_single_file({"mode": "vd", "text": _LEAK_LONG_BODY}, filepath=Path("x.wav"), url=url)
     return caught.value
 
 
@@ -7842,11 +8433,17 @@ class TestLeakConfiguredHost:
 
     @pytest.mark.parametrize("name", [
         "REDIS_URL", "L2_C2_URL", "L2_C2_URL_READONLY", "L2_TTS_VOICEVOX_URL", "L2_TTS_IRODORI_URL", "L2_OBS_WS_URL",
+        "AZURE_FOUNDRY_OPENAI_ENDPOINT",
     ])
     def test_each_endpoint_is_hidden_by_value(self, isolated, name):
         """定数をループすると、一覧から消えた名前はテストからも消える。名前は直書きする。"""
         os.environ[name] = "http://Some-Host.invalid:1"
         assert "some-host" not in preflight._one_line("to some-host.invalid:1 and SOME-HOST.invalid").lower()
+
+    def test_a_host_without_a_scheme_is_hidden(self, isolated):
+        """AZURE_FOUNDRY_OPENAI_ENDPOINT は、https:// を省いた形でも受け付ける。"""
+        os.environ["AZURE_FOUNDRY_OPENAI_ENDPOINT"] = "secret-name.openai.azure.com/ "
+        assert "secret-name" not in preflight._one_line("to https://secret-name.openai.azure.com/openai/v1/")
 
     @pytest.mark.parametrize("value,text", [
         ("redis://198.51.100.7:6379", "Error 10060 connecting to 198.51.100.7:6379."),
@@ -7868,7 +8465,8 @@ class TestLeakConfiguredHost:
         for path in Path(tts.__file__).parent.rglob("*.py"):
             if path.name != "preflight.py":
                 read.update(re.findall(r"""environ\.get\(\s*["']([A-Z0-9_]*_URL[A-Z0-9_]*)["']""", path.read_text(encoding="utf-8")))
-        assert read == set(preflight._ENDPOINT_ENV_NAMES)
+        # Azure の宛先は名前に _URL を含まないので、上の探し方では見つからない。
+        assert read | {"AZURE_FOUNDRY_OPENAI_ENDPOINT"} == set(preflight._ENDPOINT_ENV_NAMES)
 
     def test_dot_in_a_host_is_not_a_wildcard(self, isolated):
         os.environ["REDIS_URL"] = "redis://gpu.box:6379"
@@ -8527,6 +9125,11 @@ class TestReadsFlagsLikeProduction:
         ('{"response": null}', False),  # 抽出器が空文字にするので、読み上げるものがない
         ('{"response": ["a"]}', False),  # 本番は "['a']" と読み上げる
         ('{"response": 1}', False),
+        ('```json\n{"response": "こんにちは"}\n```', True),
+        ('{"response": "一つめ。\n二つめ。"}', True),  # 生の改行。本番も読む
+        ('{"response": "こんに', False),  # 切れた JSON
+        ('```json\n{"response": "こんに', False),
+        ("{笑}", True),  # 波かっこで始まる、プレーンな文
     ])
     def test_filler_response_must_be_text(self, text, ok):
         assert (preflight._validate_filler_answer(text) is None) is ok
@@ -8795,6 +9398,8 @@ class TestFirstRun:
         assert self._rows(out, "[FAIL") == []
         # テンプレートの値だけで出てよい WARN を固定する。増えると、毎回の警告に慣れて本物を見逃す。
         allowed = ("[WARN ] key/", "[WARN ] obs:", "[WARN ] deps/uv.lock:", "[WARN ] persona/", "[WARN ] flag/L2_ENABLE_RAG:")
+        # 終了の知らせは日付が進むと出る。出ること自体が狙いなので、流す日でこのテストを落とさない。
+        allowed += ("[WARN ] model/retiring/",)
         assert [line for line in self._rows(out, "[WARN") if not line.startswith(allowed)] == []
 
     def test_prod_copy_of_the_templates_stops_only_for_the_dummy_modes(self, isolated, capsys):
@@ -9172,9 +9777,40 @@ class TestSetupOfTheScripts:
         """既定の場所は作者の環境のものなので、上書きの変数が読めないと第三者は動かせない。"""
         head = _read_public("sidecar/README.md").split("## 前提")[1].split("## 起動")[0]
         script = _read_public("scripts/run_irodori_sidecar.ps1")
-        for name in ("L2_IRODORI_REPO", "L2_IRODORI_HF_HOME"):
+        for name in ("L2_IRODORI_V5_REPO", "L2_IRODORI_REPO", "L2_IRODORI_HF_HOME"):
             assert name in head
             assert f"$env:{name}" in script
+
+    def test_readme_example_of_the_v5_voices_works(self, tmp_path, monkeypatch):
+        """声の設定は公開していないので、第三者が頼れるのは README の見本だけ。写して動く形に保つ。"""
+        from lab_lounge import tts
+
+        example = _read_public("README.md").split("`voices-v5.json` の形:")[1].split("```json")[1].split("```")[0]
+        (tmp_path / "voices-v5.json").write_text(example, encoding="utf-8")
+        (tmp_path / "mimi_ref.wav").write_bytes(b"x")
+        monkeypatch.setenv("L2_IRODORI_VOICES_V5_JSON", str(tmp_path / "voices-v5.json"))
+        voice = tts._resolve_v5_voice("mimi")
+        assert preflight._irodori_voice_problem(None, voice) is None
+        assert set(voice["pose_map"]) == {"happy", "special_sulky"}
+
+    def test_readme_example_of_a_pose_with_its_own_reference_works(self, tmp_path, monkeypatch):
+        """ささやきの見本も、写して動く形に保つ。"""
+        from lab_lounge import tts
+
+        [example] = re.findall(r'^  `("special_whisper": .*)`$', _read_public("README.md"), re.MULTILINE)
+        voices = {"sakura": {"ref_wav": "sakura_ref.wav", "pose_map": json.loads("{" + example + "}")}}
+        (tmp_path / "voices-v5.json").write_text(json.dumps({"voices": voices}), encoding="utf-8")
+        monkeypatch.setenv("L2_IRODORI_VOICES_V5_JSON", str(tmp_path / "voices-v5.json"))
+        for name in ("sakura_ref.wav", "sakura_whisper_ref.wav"):
+            assert "参照音声がありません" in preflight._irodori_voice_problem(None, tts._resolve_v5_voice("sakura"))
+            (tmp_path / name).write_bytes(b"x")
+        assert preflight._irodori_voice_problem(None, tts._resolve_v5_voice("sakura")) is None
+        assert tts._v5_form("はい。", "sakura", "special_whisper", 85) == {
+            "text": "<soft>[soothing half-whisper]はい。</soft>",
+            "style": "やわらかな声のまま、耳元で、息まじりにそっと話す。声は消さず、小さく、ゆっくりと。",
+            "duration_scale": 1.176, "num_steps": 24, "t_schedule_mode": "nonuniform",
+            "ref_wav": str(tmp_path / "sakura_whisper_ref.wav"), "lift_db": 6,
+        }
 
     def test_sidecar_readme_has_no_stale_download_row(self):
         """offline が既定なので、毎回取り直すことはもう起きない。"""

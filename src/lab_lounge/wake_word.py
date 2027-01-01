@@ -19,11 +19,15 @@ wake_word.py — Porcupine ウェイクワード検知
   不可能な場合、v4 モデルはスキップしてログ警告する。
 """
 
+import contextlib
+import functools
 import logging
 import os
 import platform
+import queue
 import tempfile
 import threading
+import time
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
@@ -301,7 +305,7 @@ def _build_character_prompt() -> str:
     """
     キャラクターの wake_word・display_name・aliases からプロンプト文字列を生成する。
 
-    Whisper の prompt / initial_prompt に渡すことで固有名詞の転写精度を向上させる。
+    STT の prompt / initial_prompt に渡すことで固有名詞の転写精度を向上させる。
     例: "ミミ様、ミミ・オクタヴィア、ちさめさん、波心ちさめ、さくらさん、八重笠さくら、オクタメイド"
     """
     chars = get_all_characters()
@@ -325,7 +329,7 @@ class SpeechActivatedListener:
     """
     VAD (RMS 閾値) + STT によるウェイクワード不要のリスナー。
 
-    sounddevice で音量を監視し発話開始を検知 → 録音 → Whisper STT →
+    sounddevice で音量を監視し発話開始を検知 → 録音 → STT →
     router.route() でキャラクターを決定する。
     Porcupine モデルファイルなしで全キャラクターに対応可能。
     """
@@ -1101,6 +1105,73 @@ class ContinuousListener:
 # ─────────────────────────────────────────────────────────────────
 
 
+class _SteadyMic:
+    """マイクを別の糸で読み続けて、音をためておく。read() は、古い順に 1 コマずつ返す。
+
+    録音の糸からは sd.InputStream と同じに見える (read() の戻り値は (音, overflowed))。
+
+    WHY: 録音の糸は、発話が 1 つ終わるたびに、文字起こしと判定 (LLM) が済むまで 1〜2 秒、マイクを読まない。
+         PortAudio がためておくのは 0.2 秒ほどで、残りは捨てる。その間に次の話が始まると頭が欠けて、呼んだ名前が
+         消える (「……戻り始めました。（2 秒の間）お嬢様、どう映りますか？」の「お嬢様」が聞こえない)。
+    WHY ためる長さに上限: 判定が長く止まったあとで、たまった古い話に順に答えると、いまの話から遅れ続ける。
+         上限を超えたら古いほうから捨てて、新しい話を残す。
+    """
+
+    _MAX_SEC = 15.0
+    _WARN_EVERY_SEC = 10.0  # 音が欠け続けても、ログを埋めない
+
+    def __init__(self, stream: Any, frame_samples: int) -> None:
+        """
+        Args:
+            stream:        開いた sd.InputStream
+            frame_samples: 1 コマのサンプル数 (声の見分けに渡す長さ)
+        """
+        self._stream = stream
+        self._frame_samples = frame_samples
+        self._frames: queue.Queue = queue.Queue(maxsize=int(self._MAX_SEC * _DEFAULT_SAMPLE_RATE / frame_samples))
+        self._closing = threading.Event()
+        self._thread = threading.Thread(target=self._pump, name="BackgroundContinuousListener-mic", daemon=True)
+
+    def __enter__(self) -> "_SteadyMic":
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        """マイクを読む糸を終わらせる。待っている read() は、最後の 1 コマを受け取って戻る。何度呼んでもよい。"""
+        self._closing.set()
+        self._thread.join(timeout=1.0)
+
+    def read(self, _frame_samples: int) -> tuple[Any, bool]:
+        """いちばん古い 1 コマを返す。無ければ、来るまで待つ。マイクが失敗していたら、その例外を投げる。"""
+        item = self._frames.get()
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    def _pump(self) -> None:
+        warned = -self._WARN_EVERY_SEC
+        while True:
+            closing = self._closing.is_set()  # 読む前に見る。合図のあとにも 1 コマ届くので、read() が待ち続けない
+            try:
+                item = self._stream.read(self._frame_samples)
+            except Exception as exc:  # noqa: BLE001 - 録音の糸へ渡して、そこで投げる
+                item = exc
+            lost = not isinstance(item, Exception) and item[1]
+            if self._frames.full():
+                lost = True
+                with contextlib.suppress(queue.Empty):
+                    self._frames.get_nowait()
+            self._frames.put_nowait(item)
+            if lost and time.monotonic() - warned >= self._WARN_EVERY_SEC:
+                warned = time.monotonic()
+                logger.warning("マイクの音が欠けました (読むのが間に合いません。ためている音: %d コマ)", self._frames.qsize())
+            if closing or isinstance(item, Exception):
+                return
+
+
 class BackgroundContinuousListener:
     """
     バックグラウンドスレッドで常時録音 + STT + バッファ蓄積を行うリスナー。
@@ -1113,8 +1184,8 @@ class BackgroundContinuousListener:
         スキップ」モードに切替可能
 
     Phase 0.5 への接続点:
-      - on_segment_added コールバック: 全 segment を check_intent に流す用途
-        (Block 0 では None でも動く)
+      - on_segment_added コールバック: 全 segment を挙手の判定に流す用途
+        (None でも動く。見る順番は _handle_segment を参照)
       - TranscriptBuffer は内部で保持、buffer property で取得可能
         (Phase 0.5 で BG LLM タスクに最新 buffer を snapshot 経由で渡す)
     """
@@ -1180,14 +1251,13 @@ class BackgroundContinuousListener:
         #                  (応答中はメインスレッドが set_routing_paused(True) を呼ぶ)。
         #                  ただし録音とバッファ蓄積は継続する。
         self._thread: threading.Thread | None = None
+        self._mic: _SteadyMic | None = None
         self._stop_event = threading.Event()
         self._routing_paused = threading.Event()
 
         # コールバック (start で設定)
-        # Phase 0.5-A フェーズ 6: on_segment_added は (segment, buffer_full_text) の
-        # 2 引数で呼び出される。buffer_full_text を listener 内 Lock のもとで取得して
-        # 渡すことで、Dispatcher 側で再取得した場合の race による微差異を防ぐ。
-        self._on_segment_added: Callable[[Any, str], None] | None = None
+        # on_segment_added の呼び方と戻り値は start() の docstring を参照。
+        self._on_segment_added: Callable[..., bool | None] | None = None
         self._on_wake_detected: Callable[[WakeWordResult], None] | None = None
 
     @property
@@ -1199,7 +1269,7 @@ class BackgroundContinuousListener:
         self,
         *,
         on_wake_detected: Callable[[WakeWordResult], None],
-        on_segment_added: Callable[[Any, str], None] | None = None,
+        on_segment_added: Callable[..., bool | None] | None = None,
     ) -> None:
         """
         バックグラウンド録音スレッドを起動する。
@@ -1208,11 +1278,13 @@ class BackgroundContinuousListener:
             on_wake_detected:  wake_event 検知時に呼ばれる callback
                                (Dispatcher.on_wake_detected を渡す想定)
             on_segment_added:  segment が転写完了 + バッファ追加されるたびに呼ばれる
-                               callback。シグネチャは (segment, buffer_full_text)
-                               の 2 引数。Phase 0.5-A では Dispatcher.on_segment_added
-                               を渡し、check_intent 4 値化判定 (interjection_candidate)
-                               + check_approval (handraising 中) に流す。None の場合
-                               は no-op (Block 0 互換)。
+                               callback (Dispatcher.on_segment_added を渡す想定)。
+                               (segment, buffer_full_text, is_call=...) で呼ぶ。
+                               is_call は、呼びかけなら True を返す関数 (LLM を使うので、
+                               要るときだけ呼ぶ)。応答中と、名前の無い発話では None。
+                               True を返すと、その発話は挙手の処理で使い切ったとみなし、
+                               キャラクターを起こさない。callback が None なら、呼びかけ
+                               だけを見る。
         """
         if self._thread is not None and self._thread.is_alive():
             raise RuntimeError("BackgroundContinuousListener は既に起動中")
@@ -1246,6 +1318,10 @@ class BackgroundContinuousListener:
         if self._thread is None:
             return
         self._stop_event.set()
+        if self._mic is not None:
+            # WHY 録音の糸を待つ前に: 判定が止まっていると、録音の糸は時間内に終わらない。マイクを読む糸まで
+            #     残すと、プロセスが終わるときに、sounddevice の片付けとぶつかる
+            self._mic.close()
         self._thread.join(timeout=timeout)
         if self._thread.is_alive():
             logger.warning(
@@ -1263,6 +1339,9 @@ class BackgroundContinuousListener:
           wake_event 通知は発生しない (segment は ``on_segment_added`` のみで
           通知される)。
         - paused=False: アイドル状態。通常通り wake_event を検知して通知する。
+
+        見るのは、話し始めた時ではなく、判定する時。応答中に話し始めても、判定する時に応答が
+        終わっていれば、ふつうの呼びかけとして扱う。
         """
         if paused:
             self._routing_paused.set()
@@ -1305,13 +1384,14 @@ class BackgroundContinuousListener:
                 dtype="int16",
                 blocksize=self._vad_frame_samples,
                 device=self._device,
-            ) as stream:
+            ) as stream, _SteadyMic(stream, self._vad_frame_samples) as mic:
                 logger.info(
                     "BackgroundContinuousListener: InputStream opened (samplerate=%d, blocksize=%d)",
                     _DEFAULT_SAMPLE_RATE, self._vad_frame_samples,
                 )
+                self._mic = mic
                 while not self._stop_event.is_set():
-                    segment = self._record_one_segment_bg(stream, np_module=np, sf_module=sf)
+                    segment = self._record_one_segment_bg(mic, np_module=np, sf_module=sf)
                     if segment is None:
                         # タイムアウト or 空録音 or stop_event
                         continue
@@ -1324,64 +1404,7 @@ class BackgroundContinuousListener:
                         self._buffer.total_chars,
                     )
 
-                    # Phase 0.5-A フェーズ 6: on_segment_added は (segment, buffer_full_text)
-                    # の 2 引数で呼ぶ。buffer.full_text() を listener 内 Lock のもとで
-                    # 取得することで、後で Dispatcher が別タイミングで再取得した際の
-                    # 微差異を防ぐ。
-                    # 挙手判定 (interjection_candidate) は Dispatcher 側で行うため、
-                    # ここでは check_intent を呼ばない (役割分担)。一方 _evaluate_wake は
-                    # 既存の callout/mention/unknown 判定 (= wake 経路) として残しており、
-                    # 両者は独立した責務 (前者: 挙手、後者: wake) で重複呼出は発生しない。
-                    #
-                    # Phase 0.5-A 案 W'-2: callback 戻り値が True の場合 (= dispatcher が
-                    # 本 segment を挙手系で消費した = granted/denied/lapse/新規 candidate)、
-                    # 同一 segment が _evaluate_wake で wake_event_queue に二重投入される
-                    # のを防ぐため wake 判定を skip する。実走で観察された 3 重発火
-                    # (BG LLM + fallback + wake_event) のうち wake_event 経路を停止させる
-                    # 経路。詳細は dispatcher.on_segment_added の Returns docstring 参照。
-                    processed_by_handraise = False
-                    if self._on_segment_added is not None:
-                        try:
-                            # bool() で念のため型ガード (戻り値が None/falsy で fail-open)
-                            processed_by_handraise = bool(
-                                self._on_segment_added(segment, self._buffer.full_text())
-                            )
-                        except Exception as exc:  # noqa: BLE001
-                            logger.warning("on_segment_added callback failed: %s", exc)
-                            # WHY (fail-open): callback 例外時は processed_by_handraise を
-                            # False のまま続行する。dispatcher 側のバグが wake 経路を完全
-                            # 停止させる事故を防ぐ安全弁 (= 観察の前に通常応答が止まる方が
-                            # 配信品質上ダメージが大きい)。
-
-                    if processed_by_handraise:
-                        # ログ強化 L-4: dispatcher 側で詳細ログが出ているのでここは
-                        # segment.text の冒頭のみ。grep で「3 重発火が消えた」の確認用。
-                        logger.info(
-                            "BG: on_segment_added が挙手系で消費 → wake 判定スキップ"
-                            " (segment=%r)",
-                            segment.text[:40],
-                        )
-                        # WHY (バグ 2 修正、実走 logs/runs/run_loop_20260508_180741.log
-                        # で発覚): 挙手系で消費した segment は buffer からも除去する。
-                        # クリアしないと、次の発話 (例: Whisper ハルシネーション
-                        # 「お嬢様のお祭りをお祭りします」) で buffer に残った承認発話
-                        # 「ちさめさん、どうぞ」が name_hint='chisame' として router に
-                        # 拾われ、wake_event_queue に投入されて多重発火する症状が発生
-                        # した (= 旧 W'-2 の不完全さ)。
-                        #
-                        # 新規挙手 (interjection_candidate 確定) のケースでも buffer を
-                        # クリアする。続発話の文脈を BG LLM の入力に反映させたい場合は
-                        # Phase 0.5-B 観察 2 (snapshot hybrid) で transcript_snapshot を
-                        # 段階的に更新する設計で対応する (= バグ 2 のスコープ外)。
-                        self._buffer.clear()
-                        continue
-
-                    # 応答中は wake 判定をスキップ (バッファ蓄積のみ継続)
-                    if self._routing_paused.is_set():
-                        logger.debug("BG: routing paused, skip wake routing")
-                        continue
-
-                    self._evaluate_wake(segment)
+                    self._handle_segment(segment)
         except Exception as exc:  # noqa: BLE001
             logger.error(
                 "BackgroundContinuousListener._run_loop で例外: %s",
@@ -1390,61 +1413,108 @@ class BackgroundContinuousListener:
         finally:
             logger.info("BackgroundContinuousListener: run_loop ended")
 
-    def _evaluate_wake(self, segment) -> None:
-        """
-        バッファ全文に router.route() を適用し、必要なら wake コールバックを発火する。
+    def _handle_segment(self, segment) -> None:
+        """バッファに足したばかりの発話を判定し、キャラクターを起こすか、挙手として扱うかを決める。
 
-        既存 ``ContinuousListener.listen_once`` 内の判定ロジックと同等の挙動を保つ。
-        意図ゲート Phase 2 (mention 判定) も同様に適用する。
+        見る順番:
+          1. 挙がっている手への返事か (「さくらさん、どうぞ」「あとで」)
+          2. この発話に名前があれば、呼びかけか。呼びかけなら、呼ばれた本人が答える
+          3. 話題を聞いて、手を挙げるキャラクターがいるか
+          4. まだ 2 を見ていなければ、バッファの全文が呼びかけか (名前を先に言い、用件を次の発話で言ったとき)
+        1 と 3 は on_segment_added (Dispatcher) が見る。2 は、その間に is_call で聞いてもらう。
+        応答中は、名前を呼ばれても起こさないので、1 と 3 だけを見る。
+
+        WHY 2 が 3 より先: 3 の判定は話題を見るので、「アルカ、AI と話すのが怖いという人に…」を、ほかのキャラクターの
+             挙手に変えることがあった。その発話はそこで使い切るので、呼ばれたアルカは黙ったままになる。
+             呼びかけと先に分かれば、3 の判定 (LLM を 1 回呼ぶ) を待たずに答え始められる。
+        WHY 名前のある発話だけ: 前の発話で話に出ただけの名前は、バッファに残る。それを毎回先に見ると、
+             名前の無い発話でも、挙手より呼びかけが勝ってしまう。
+        """
+        # 呼びかけかどうかは LLM に聞くので、1 つの発話に 1 回だけ。先に聞いていれば、下ではその答えを使う
+        judge_call = functools.cache(lambda: self._judge_call(segment))
+        call_first = not self._routing_paused.is_set() and _router.names_someone(segment.text)
+
+        consumed = False
+        if self._on_segment_added is not None:
+            try:
+                consumed = bool(self._on_segment_added(
+                    segment,
+                    self._buffer.full_text(),  # ここで取って渡す。Dispatcher が後で取り直すと、中身が変わりうる
+                    is_call=(lambda: judge_call() is not None) if call_first else None,
+                ))
+            except Exception as exc:  # noqa: BLE001 - Dispatcher の失敗で、ふつうの呼びかけまで止めない
+                logger.warning("on_segment_added callback failed: %s", exc)
+
+        if consumed:
+            logger.info(
+                "BG: on_segment_added が挙手系で消費 → wake 判定スキップ (segment=%r)",
+                segment.text[:40],
+            )
+            # WHY 空にする: 残すと、次の発話を足したときに「ちさめさん、どうぞ」の名前を拾い直し、同じ人が 2 回答える
+            self._buffer.clear()
+            return
+
+        # 応答中は wake 判定をスキップする (録音とバッファへの蓄積だけを続ける)。
+        # 先に見た呼びかけは、判定を待つ間に次の応答が始まっていても届ける
+        if not call_first and self._routing_paused.is_set():
+            logger.debug("BG: routing paused, skip wake routing")
+            return
+
+        call = judge_call()
+        if call is not None:
+            self._wake(call)
+
+    def _judge_call(self, segment) -> WakeWordResult | None:
+        """バッファにたまった発話が、キャラクターへの呼びかけかを判定する。バッファは変えない。
+
+        名前を探し (router.route)、見つかったら、呼びかけか、話に出ただけかを見る (router.check_intent。
+        L2_USE_INTENT_GATE がオフなら、名前があれば呼びかけとする)。
+
+        Args:
+            segment: 足したばかりの発話 (ログに出すだけ。判定はバッファの全文で行う)
+
+        Returns:
+            呼びかけなら、その人を起こすための結果。名前が無いか、話に出ただけなら None
         """
         # バッファ全文でキャラクター判定
         decision = _router.route(self._buffer.full_text())
         if decision.reason == "default":
             logger.info("BG 名前ゲート: キャラクター名未検出。蓄積のみ: %r", segment.text)
-            return
+            return None
 
         char_slug = decision.speaker
         context = self._buffer.extract_context()
 
-        # LLM 意図ゲート (Phase 2): mention と判定されたらバッファ保持 + スキップ
         if _router.is_intent_gate_enabled():
-            # Phase 0.5-A: check_intent は IntentResult を返す
-            # BackgroundContinuousListener では character_slug 指定モード
-            # (callout/mention/unknown 判定) のみ使う。
-            # interjection_candidate モードは Dispatcher.on_segment_added が呼ぶ。
             intent = _router.check_intent(context, char_slug)
             if intent.intent == "mention":
                 logger.info(
                     "BG 意図ゲート: 言及と判定してスキップ: char=%s (バッファ保持)",
                     char_slug,
                 )
-                return
+                return None
             logger.info("BG 意図ゲート: %s (char=%s) → 通過", intent.intent, char_slug)
 
-        # 通過したらバッファクリア (応答後の重複検知を防ぐ)
-        self._buffer.clear()
-
         # キャラクター設定から wake_word を取得
-        from .characters import get_all_characters as _get_chars
-        chars = {c.slug: c for c in _get_chars()}
-        char = chars.get(char_slug)
+        char = {c.slug: c for c in get_all_characters()}.get(char_slug)
         keyword = (char.wake_word if char and char.wake_word else None) or char_slug
-
-        result = WakeWordResult(
+        return WakeWordResult(
             keyword=keyword,
             character_slug=char_slug,
             keyword_index=0,
             transcript=context,
         )
 
+    def _wake(self, call: WakeWordResult) -> None:
+        """呼びかけと判定した発話を on_wake_detected へ渡す。バッファは空にする (応答後の重複検知を防ぐ)。"""
+        self._buffer.clear()
         logger.info(
             "BG wake 検知: %s (context=%d chars)",
-            char_slug, len(context),
+            call.character_slug, len(call.transcript or ""),
         )
-
         if self._on_wake_detected is not None:
             try:
-                self._on_wake_detected(result)
+                self._on_wake_detected(call)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("on_wake_detected callback failed: %s", exc)
 

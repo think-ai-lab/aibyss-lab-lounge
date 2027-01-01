@@ -10,7 +10,8 @@ voice_notices.py — 声が地上に届かないときの、声の知らせ
   - 知らせに使う文を持つ（LLM への指示、話し手へ返す文、決まった言い方）
   - 文に、読む人から見た呼び方を入れる（characters.get_call_name の表）
   - 知らせを LLM で作り、配信に乗せてよいかを確かめ、声にして再生の列へ流す
-  - 知らせの前に置く静けさの長さを決め、最後の音が鳴り終わった時刻を持つ（quiet_before、quiet_left。待つのは再生の側）
+  - 知らせの前に置く静けさの長さを決める（quiet_before、quiet_left。待つのは再生の側）
+  - だれの声が、いつからいつまで鳴ったかを持つ（sounding、last_voice。静けさの長さと、判定の記録に使う）
   - 復旧の声の予約があれば、取って、鳴らして、始末する（play_reserved_recovery。鳴らす時は、呼ぶ側が決める）
 しないこと:
   - いつ、だれが知らせるかを決めること（voice_paths の判定を読んで、呼ぶ側が決める）
@@ -42,8 +43,11 @@ import logging
 import math
 import os
 import re
+import threading
 import time
 import unicodedata
+from collections.abc import Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Callable, Protocol
@@ -246,8 +250,21 @@ quiet_before: ContextVar[float | None] = ContextVar("quiet_before", default=None
 
 # 時計。テストが差し替えて、待たずに確かめる。
 _monotonic = time.monotonic
-# 最後の音が鳴り終わった時刻。まだ何も鳴っていなければ -inf。
-_sound_ended_at = -math.inf
+
+
+@dataclass(frozen=True)
+class _Sound:
+    """鳴らした声 1 つ。まだ鳴っていれば、ended_at は inf。"""
+
+    speaker: str
+    started_at: float
+    ended_at: float = math.inf
+
+
+# 最近の声を、鳴らし始めた順に持つ。last_voice が少し前 (判定にかかった時間だけ前) の様子を見られるだけの数があればよい。
+_KEEP_SOUNDS = 32
+_sounds: tuple[_Sound, ...] = ()
+_sounds_lock = threading.Lock()  # 鳴らすスレッドは 1 つではない (再生の列、つなぎの言葉、挙手の一声)
 
 
 def now() -> float:
@@ -255,10 +272,37 @@ def now() -> float:
     return _monotonic()
 
 
-def note_sound_ended() -> None:
-    """音を 1 つ鳴らし終えた。再生の列と、列を通らずに直接鳴らす声（つなぎの言葉、挙手の一声）の、鳴らす側が呼ぶ。"""
-    global _sound_ended_at
-    _sound_ended_at = _monotonic()
+@contextmanager
+def sounding(speaker: str) -> Iterator[None]:
+    """speaker の声を 1 つ鳴らす間を囲む。再生の列と、列を通らずに直接鳴らす声（つなぎの言葉、挙手の一声）の、鳴らす側が使う。
+
+    例外で抜けたら、鳴らなかったことにする。音が出せなかっただけのときは例外にならない（audio_io.play_audio_file は
+    False を返す）ので、すぐに鳴り終わった声として数える。
+    """
+    global _sounds
+    sound = _Sound(speaker, _monotonic())
+    with _sounds_lock:
+        _sounds = (*_sounds, sound)[-_KEEP_SOUNDS:]
+    ended = None
+    try:
+        yield
+        ended = replace(sound, ended_at=_monotonic())
+    finally:
+        with _sounds_lock:
+            _sounds = tuple(ended if s is sound else s for s in _sounds if s is not sound or ended is not None)
+
+
+def last_voice(seconds_ago: float = 0.0) -> tuple[str | None, float | None]:
+    """seconds_ago 秒前の時点で、直前に話していたのがだれで、その声が終わってから何秒たっていたか。
+
+    その時点で鳴っていた声があれば、その人と 0 秒。まだだれも話していなければ (None, None)。
+    """
+    at = _monotonic() - seconds_ago
+    begun = [sound for sound in _sounds if sound.started_at <= at]
+    if not begun:
+        return None, None
+    last = max(begun, key=lambda sound: (sound.ended_at, sound.started_at))
+    return last.speaker, max(0.0, at - last.ended_at)
 
 
 def quiet_left(seconds: float, turn_started_at: float) -> float:
@@ -268,7 +312,8 @@ def quiet_left(seconds: float, turn_started_at: float) -> float:
         seconds:         置きたい間
         turn_started_at: ターンの頭の時刻（now()）。このターンでまだ何も鳴っていなければ、ここから数える
     """
-    return max(0.0, max(_sound_ended_at, turn_started_at) + seconds - _monotonic())
+    ended_at = max((sound.ended_at for sound in _sounds if sound.ended_at < math.inf), default=-math.inf)
+    return max(0.0, max(ended_at, turn_started_at) + seconds - _monotonic())
 
 
 # ─── 声の出し先と、結果 ───────────────────────────────────────────

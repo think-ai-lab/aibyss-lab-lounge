@@ -1,6 +1,6 @@
 [
   {
-    "path": "/v1beta/models/gemini-3.1-pro-preview:generateContent",
+    "path": "/v1beta/models/gemini-helium:generateContent",
     "header_names": [
       "accept",
       "accept-encoding",
@@ -59,7 +59,9 @@
           "type": "object"
         },
         "responseMimeType": "application/json",
-        "temperature": 1.0
+        "thinkingConfig": {
+          "thinking_level": "<str>"
+        }
       },
       "safetySettings": [],
       "systemInstruction": {
@@ -78,6 +80,17 @@
               "parameters": {
                 "properties": {
                   "query": {
+                    "type": "STRING"
+                  },
+                  "time_range": {
+                    "description": "<str>",
+                    "enum": [
+                      "day",
+                      "week",
+                      "month",
+                      "year"
+                    ],
+                    "nullable": true,
                     "type": "STRING"
                   }
                 },

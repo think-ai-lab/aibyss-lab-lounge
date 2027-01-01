@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 import pytest
 
-from lab_lounge import decision_log, router
+from lab_lounge import decision_log, router, voice_notices
 from lab_lounge.characters import get_all_characters
 
 
@@ -91,6 +91,21 @@ def test_row_keeps_full_input_but_only_hash_of_prompt(in_tmp, enabled):
     assert len(row["system_prompt_sha"]) == 16
     assert "system prompt" not in json.dumps(row, ensure_ascii=False)
     assert datetime.fromisoformat(row["ts"]).utcoffset() is not None
+
+
+def test_row_tells_who_spoke_last(in_tmp, enabled, monkeypatch):
+    """判定を始めた時点の値にする (答えを待っていた時間は入れない)。だれも話していなければ null。"""
+    clock = [100.0]
+    monkeypatch.setattr(voice_notices, "_monotonic", lambda: clock[0])
+    _record()
+    with voice_notices.sounding("chisame"):
+        clock[0] = 102.0
+        _record(elapsed_ms=600)
+    clock[0] = 105.0
+    _record(elapsed_ms=600)
+    assert [(row["last_speaker"], row["since_voice_sec"]) for row in _rows(in_tmp)] == [
+        (None, None), ("chisame", 0.0), ("chisame", 2.4),
+    ]
 
 
 def test_dataclass_result_is_written_as_dict(in_tmp, enabled):

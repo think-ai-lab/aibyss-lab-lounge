@@ -12,9 +12,11 @@ test_llm_timeout_retry.py — LLM 呼び出しの timeout + retry + ログ強化
 """
 
 import contextvars
+import importlib
 import logging
 import time
-from unittest.mock import MagicMock, patch
+from types import SimpleNamespace
+from unittest.mock import ANY, MagicMock, patch
 
 import pytest
 
@@ -29,6 +31,9 @@ from lab_lounge.llm import (
     get_llm_max_output_tokens,
     get_llm_reasoning_effort,
     get_llm_timeout_config,
+    get_prompt_cache_ttl,
+    shared_anthropic_http_client,
+    shared_openai_http_client,
 )
 from lab_lounge.log_setup import _configure_llm_retry_loggers
 
@@ -120,6 +125,32 @@ class TestGetLLMReasoningEffort:
 
 
 # ═══════════════════════════════════════════════════════════════════
+# get_prompt_cache_ttl — Anthropic の話し手の前置きを、提供元に覚えさせる長さ
+# ═══════════════════════════════════════════════════════════════════
+
+
+class TestGetPromptCacheTtl:
+    @pytest.mark.parametrize("value, ttl", [
+        (None, "1h"), ("", "1h"), ("1h", "1h"), ("5m", "5m"), (" 5M ", "5m"), ("off", None), ("OFF", None),
+    ])
+    def test_known_values(self, monkeypatch, caplog, value, ttl):
+        """未設定と空は既定の 1h。off は None (印を付けない)。警告は出ない。"""
+        if value is None:
+            monkeypatch.delenv("L2_PROMPT_CACHE_TTL", raising=False)
+        else:
+            monkeypatch.setenv("L2_PROMPT_CACHE_TTL", value)
+        assert get_prompt_cache_ttl() == ttl
+        assert caplog.records == []
+
+    def test_unknown_value_warns_once_and_uses_the_default(self, monkeypatch, caplog):
+        """知らない値は既定で動く。ターンのたびに読むので、警告は 1 回だけ。"""
+        monkeypatch.setenv("L2_PROMPT_CACHE_TTL", "2 hours")
+        assert [get_prompt_cache_ttl() for _ in range(3)] == ["1h"] * 3
+        (record,) = caplog.records
+        assert record.levelname == "WARNING" and "L2_PROMPT_CACHE_TTL=2 hours" in record.getMessage()
+
+
+# ═══════════════════════════════════════════════════════════════════
 # _get_llm_for_agent — クライアント生成時の timeout / max_retries 付与
 # ═══════════════════════════════════════════════════════════════════
 
@@ -138,6 +169,8 @@ class TestGetLLMForAgentKwargs:
             _get_llm_for_agent("openai", "gpt-x")
         MockChat.assert_called_once_with(
             model="gpt-x", timeout=60.0, max_retries=0, max_tokens=4096,
+            http_client=shared_openai_http_client(),  # 長い Retry-After に従わないクライアント (使い回し)
+            http_socket_options=(),  # 代理サーバを使う人に、的外れの警告を出さない
         )
 
     def test_openai_agent_omits_reasoning_effort(self, monkeypatch):
@@ -162,6 +195,7 @@ class TestGetLLMForAgentKwargs:
         # anthropic には reasoning_effort を渡さない (OpenAI 専用パラメータ)
         MockChat.assert_called_once_with(
             model="claude-x", timeout=60.0, max_retries=2, max_tokens=4096,
+            http_client=shared_anthropic_http_client(),  # 長い Retry-After に従わないクライアント (使い回し)
         )
         assert "reasoning_effort" not in MockChat.call_args.kwargs
 
@@ -409,30 +443,28 @@ class TestRetryLoggerConfiguration:
 
 
 class TestRouterFillerRawSDKTimeout:
-    def test_router_openai_client_gets_timeout(self, monkeypatch):
-        """_call_router_llm の openai クライアントが router scope の timeout で生成される。"""
+    @pytest.mark.parametrize("module, function", [("router", "_call_router_llm"), ("filler", "_call_filler_llm")])
+    @pytest.mark.parametrize("sdk, model", [("openai.OpenAI", "gpt-5.4-mini"), ("anthropic.Anthropic", "claude-haiku-4-5")])
+    def test_client_gets_timeout_and_retries(self, monkeypatch, sdk, model, module, function):
+        """クライアントに、router scope の timeout と再試行の回数が渡る。使い終わったら閉じる。
+
+        WHY 組み立ての引数で見る: 渡し忘れても、SDK の既定 (時間切れ 10 分、再試行 2 回) で普段は動いてしまう。
+        """
         monkeypatch.setenv("L2_ROUTER_LLM_TIMEOUT_SEC", "20")
-        monkeypatch.setenv("L2_LLM_MAX_RETRIES", "2")
-        from lab_lounge import router
+        monkeypatch.setenv("L2_LLM_MAX_RETRIES", "3")
+        call = getattr(importlib.import_module(f"lab_lounge.{module}"), function)
 
-        mock_client = MagicMock()
-        mock_client.chat.completions.create.return_value = MagicMock(
-            choices=[MagicMock(message=MagicMock(content="mimi"))]
-        )
-        with patch("openai.OpenAI", return_value=mock_client) as MockOpenAI:
-            router._call_router_llm("gpt-5.4-mini", "sys", "user")
-        MockOpenAI.assert_called_once_with(timeout=20.0, max_retries=2)
+        with patch(sdk) as MockClient:
+            opened = MockClient.return_value
+            client = opened.__enter__.return_value
+            client.messages.create.return_value = SimpleNamespace(
+                content=[SimpleNamespace(type="text", text="mimi")], stop_reason="end_turn",
+            )
+            client.chat.completions.create.return_value = SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="mimi", refusal=None), finish_reason="stop")],
+            )
+            answer = call(model, "sys", "user")
 
-    def test_filler_openai_client_gets_timeout(self, monkeypatch):
-        """_call_filler_llm の openai クライアントが router scope の timeout で生成される。"""
-        monkeypatch.setenv("L2_ROUTER_LLM_TIMEOUT_SEC", "20")
-        monkeypatch.setenv("L2_LLM_MAX_RETRIES", "2")
-        from lab_lounge import filler
-
-        mock_client = MagicMock()
-        mock_client.chat.completions.create.return_value = MagicMock(
-            choices=[MagicMock(message=MagicMock(content="ふむ…"))]
-        )
-        with patch("openai.OpenAI", return_value=mock_client) as MockOpenAI:
-            filler._call_filler_llm("gpt-5.4-nano", "sys", "user")
-        MockOpenAI.assert_called_once_with(timeout=20.0, max_retries=2)
+        assert answer == "mimi"
+        MockClient.assert_called_once_with(timeout=20.0, max_retries=3, http_client=ANY)
+        opened.__exit__.assert_called_once()

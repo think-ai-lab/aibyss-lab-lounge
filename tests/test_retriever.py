@@ -70,13 +70,11 @@ class TestLoadKb:
         assert all(c.source == "doc.md" for c in chunks)
 
     def test_short_paragraphs_merged(self, tmp_path):
-        # MIN_CHARS 未満の段落は前のチャンクに結合される
-        content = "# 見出し\n\n長いメインの段落テキストで、これはMIN_CHARSを超えるはずです。\n\n短い。"
+        # MIN_CHARS 未満の段落は、上の長い段落と同じチャンクに入る
+        content = "# 見出し\n\n" + "長いメインの段落テキスト。" * 6 + "\n\n短い。"
         (tmp_path / "doc.md").write_text(content, encoding="utf-8")
         chunks = load_kb(str(tmp_path))
-        # 「短い。」が単独チャンクにならず結合されていること
-        texts = [c.text for c in chunks]
-        assert not any(t.strip() == "短い。" for t in texts)
+        assert [c.text for c in chunks] == ["# 見出し\n" + "長いメインの段落テキスト。" * 6 + "\n短い。"]
 
     def test_chunk_ids_are_unique(self, tmp_path):
         (tmp_path / "doc.md").write_text(
@@ -86,6 +84,42 @@ class TestLoadKb:
         chunks = load_kb(str(tmp_path))
         ids = [c.doc_id for c in chunks]
         assert len(ids) == len(set(ids))
+
+
+class TestChunksCarryTheirHeadings:
+    """検索はチャンクを 1 つずつ取り出すので、1 つだけ読んでも、何の説明かが分かること。"""
+
+    def _texts(self, tmp_path, content: str) -> list[str]:
+        (tmp_path / "doc.md").write_text(content, encoding="utf-8")
+        return [c.text for c in load_kb(str(tmp_path))]
+
+    def test_a_table_goes_with_its_own_heading(self, tmp_path):
+        """見出しは自分の表に付く。前の人の表の終わりには付かない。"""
+        row = "| 項目 | 内容 |\n|---|---|\n| 役割 | {} |\n| 得意分野 | 長さをそろえるための、少し長めの説明の文 |"
+        chisame, sakura = self._texts(
+            tmp_path,
+            "# 一覧\n\n---\n\n## ちさめ\n\n" + row.format("分析") + "\n\n---\n\n## さくら\n\n" + row.format("心の支え") + "\n",
+        )
+        assert chisame.startswith("# 一覧\n## ちさめ\n| 項目") and "分析" in chisame and "さくら" not in chisame
+        assert sakura.startswith("# 一覧\n## さくら\n| 項目") and "心の支え" in sakura and "ちさめ" not in sakura
+
+    def test_every_paragraph_and_piece_has_the_path(self, tmp_path):
+        """同じ見出しの 2 つめの段落にも、長くて切った残りにも、題名からの見出しが付く。"""
+        texts = self._texts(tmp_path, "# 題\n\n## 節\n\n### 小節\n\n" + "あ" * 60 + "\n\n" + "い" * 900 + "\n\n## 次の節\n\n" + "う" * 60)
+        head = "# 題\n## 節\n### 小節\n"
+        assert texts == [head + "あ" * 60, head + "い" * 800, head + "い" * 100, "# 題\n## 次の節\n" + "う" * 60]
+
+    def test_a_short_lead_stays_with_the_list_below(self, tmp_path):
+        """「次の順に見る。」のような短い前置きは、その下の一覧と同じチャンクに入る。"""
+        items = "\n".join(f"{i}. 見る順番の説明の文、その {i}" for i in range(1, 6))
+        assert self._texts(tmp_path, f"# 題\n\n次の順に見る。\n\n{items}\n") == [f"# 題\n次の順に見る。\n{items}"]
+
+    def test_a_short_paragraph_does_not_cross_a_heading(self, tmp_path):
+        assert self._texts(tmp_path, "# 題\n\n" + "あ" * 60 + "\n\n## 節\n\n短い。\n") == ["# 題\n" + "あ" * 60, "# 題\n## 節\n短い。"]
+
+    def test_a_comment_in_a_code_block_is_not_a_heading(self, tmp_path):
+        code = "```bash\n# 起動する\npnpm dev\n```"
+        assert self._texts(tmp_path, f"# 題\n\n## 起動\n\n{code}\n\n## 次\n\n終わり。") == [f"# 題\n## 起動\n{code}", "# 題\n## 次\n終わり。"]
 
 
 # ─── LocalRetriever テスト ────────────────────────────────────────

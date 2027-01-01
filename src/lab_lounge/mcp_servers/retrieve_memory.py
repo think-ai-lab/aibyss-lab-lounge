@@ -18,8 +18,8 @@ Sprint Axis D Block 3: RAG を Agent ツールに統合
   # LangGraph Agent から使用（通常はこちら）
   graph.py の _load_mcp_tools() が自動的にツール登録する。
 
-  # スタンドアロン起動（デバッグ用）
-  uv run python -m lab_lounge.mcp_servers.retrieve_memory
+  # スタンドアロン起動（デバッグ用。MCP サーバーの部品は mcp-debug の extra に入っている）
+  uv run --extra rag --extra mcp-debug python -m lab_lounge.mcp_servers.retrieve_memory
 """
 
 import contextvars
@@ -30,7 +30,7 @@ logger = logging.getLogger(__name__)
 
 # ─── セッションコンテキスト (contextvars) ────────────────────────────
 # _generation_node がターンごとにセットし、ツール関数が読む。
-# create_react_agent は同一スレッド同期実行のため、thread safety は問題なし。
+# Agent は道具を別のスレッドで動かすが、呼び出しごとに context が写されるので、ここでセットした値が道具から読める。
 
 _stream_id_var: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "retrieve_memory_stream_id", default=None,

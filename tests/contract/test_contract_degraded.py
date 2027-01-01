@@ -16,6 +16,7 @@ from pathlib import Path
 import pytest
 
 from lab_lounge import degradation
+from lab_lounge.characters import get_character
 from lab_lounge.filler import load_filler_phrases
 from lab_lounge.pipeline import run_pipeline
 
@@ -80,4 +81,4 @@ def test_degraded_turn_sends_the_band_once(degraded_turn):
 
     run_pipeline("こんにちは", speaker_hint="mimi", **_COMMON)
 
-    assert sent == [{"kind": "agent_fallback", "count": 1, "model": "gpt-5.5", "status": 401}]
+    assert sent == [{"kind": "agent_fallback", "count": 1, "model": get_character("mimi").llm_model, "status": 401}]

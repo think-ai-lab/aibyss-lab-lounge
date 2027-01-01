@@ -9,6 +9,7 @@ tests/contract/test_contract_spend.py にある。
 from __future__ import annotations
 
 import ast
+import datetime
 import gzip
 import json
 import subprocess
@@ -92,6 +93,19 @@ class TestUsage:
                "output_tokens_details": {"reasoning_tokens": 2}}
         assert spend.normalize_usage("openai", raw) == spend.Usage(input=40, output=7, reasoning=2, cache_read=10)
 
+    @pytest.mark.parametrize("total, details", [
+        ("prompt_tokens", "prompt_tokens_details"), ("input_tokens", "input_tokens_details"),
+    ], ids=["chat", "responses"])
+    def test_openai_counts_the_written_part_apart_from_the_input(self, total, details):
+        """GPT-6 の世代は、覚えさせた分が入力の合計に含まれ、別の単価がかかる。"""
+        raw = {total: 100, details: {"cached_tokens": 60, "cache_write_tokens": 30}}
+        assert spend.normalize_usage("openai", raw) == spend.Usage(input=10, cache_read=60, cache_write_5m=30)
+
+    def test_openai_parts_never_exceed_the_total(self):
+        """内訳の足し算が合計を超えていても、入力は負にならない。"""
+        raw = {"input_tokens": 50, "input_tokens_details": {"cached_tokens": 40, "cache_write_tokens": 40}}
+        assert spend.normalize_usage("openai", raw) == spend.Usage(input=0, cache_read=40, cache_write_5m=10)
+
     def test_google_adds_thoughts_to_output_and_tool_prompt_to_input(self):
         raw = {"promptTokenCount": 100, "candidatesTokenCount": 5, "thoughtsTokenCount": 20,
                "cachedContentTokenCount": 30, "toolUsePromptTokenCount": 8}
@@ -136,6 +150,31 @@ class TestPrices:
         price = spend.PRICES[model]
         rate = price.long_rate if long else price.rate
         assert (rate.input, rate.output, rate.cache_read, rate.cache_write_5m, rate.cache_write_1h) == expected
+
+    @pytest.mark.parametrize("model, long, expected", [
+        ("gpt-6.3-astra", False, (8.00, 40.00, 0.40, 10.00)),
+        ("gpt-6.3-astra", True, (16.00, 60.00, 0.80, 20.00)),
+        ("gpt-6.2-sol", False, (2.00, 10.00, 0.10, 2.50)),
+        ("gpt-6.2-sol", True, (4.00, 15.00, 0.20, 5.00)),
+        ("gpt-6.1-terra", False, (1.00, 5.00, 0.05, 1.25)),
+        ("gpt-6.1-terra", True, (2.00, 7.50, 0.10, 2.50)),
+        ("gpt-6-luna", False, (0.10, 0.50, 0.01, 0.125)),
+        ("gpt-6-luna", True, (0.20, 0.75, 0.02, 0.25)),
+        ("gemini-4-neon", False, (3.00, 15.00, 0.15, None)),
+        ("gemini-helium", False, (1.50, 7.50, 0.075, None)),
+        ("gemini-3.5-flash-lite", False, (0.30, 2.50, 0.03, None)),
+    ])
+    def test_new_openai_and_gemini_rates_match_the_official_table(self, model, long, expected):
+        """入力、出力、キャッシュを読む、キャッシュへ書く、の順。"""
+        price = spend.PRICES[model]
+        rate = price.long_rate if long else price.rate
+        assert (rate.input, rate.output, rate.cache_read, rate.cache_write_5m) == expected
+
+    def test_written_input_costs_more_on_gpt_6_and_the_same_on_gpt_55(self):
+        """書いた分は、GPT-6 の世代では入力の 1.25 倍。書き込みの課金がない GPT-5.5 では、入力の単価のまま。"""
+        written = spend.Usage(cache_write_5m=100_000)
+        assert spend.cost_usd(spend.PRICES["gpt-6.2-sol"], written) == pytest.approx(0.25)
+        assert spend.cost_usd(spend.PRICES["gpt-5.5"], written) == pytest.approx(0.50)
 
     def test_haiku_55_counts_cached_input_toward_the_long_prompt_limit(self):
         """10 万 tokens ちょうどまでは安い帯。キャッシュから読んだ分も長さに入り、超えると全体が高い帯になる。"""
@@ -182,6 +221,21 @@ class TestPrices:
 
 
 # ─── 包み（同期、読み終えた応答） ────────────────────────────────
+
+
+class TestRetirementDates:
+    """点検が終了日を前もって知らせるので、表の日付は読める形でなければならない。"""
+
+    def test_every_date_is_blank_or_iso(self):
+        """retires_on は空か YYYY-MM-DD。読めない値があると、点検の model の行が例外で失われる。"""
+        for model, price in spend.PRICES.items():
+            if price.retires_on:
+                assert datetime.date.fromisoformat(price.retires_on).isoformat() == price.retires_on, model
+
+    def test_announced_dates_are_registered(self):
+        """提供元が発表した終了日。書き換わると知らせの時期がずれる。"""
+        dates = {model: price.retires_on for model, price in spend.PRICES.items() if price.retires_on}
+        assert dates == {"gpt-5.4-nano": "2027-04-01", "gemini-3.1-flash-lite": "2027-05-07"}
 
 
 class TestMeter:
@@ -260,6 +314,14 @@ class TestMeter:
             client.post("https://api.anthropic.com/v1/messages/batches", json=_body())
         assert seen == []
 
+    def test_unknown_route_on_azure_is_not_sent(self, ledger):
+        """Azure の宛先は、リソースの名前が人によって違う。host の終わりで見分ける。"""
+        seen = []
+        with spend.UsageMeter(ledger, "unit", max_usd=1.0), _client(lambda r: seen.append(r)) as client, \
+                pytest.raises(spend.UnpricedModel, match="Azure"):
+            client.post("https://example.openai.azure.com/openai/v1/batches", json=_body(model="gpt-6.2-sol"))
+        assert seen == []
+
     def test_unpriced_model_is_not_sent(self, ledger):
         seen = []
         with spend.UsageMeter(ledger, "unit", max_usd=1.0), _client(lambda r: seen.append(r)) as client, \
@@ -277,6 +339,33 @@ class TestMeter:
         (call,) = _calls(tmp_path)
         assert call["model"] == "gemini-3.1-flash-lite"
         assert call["tokens"]["input"] == 40
+
+    @pytest.mark.parametrize(("status", "charged"), [(400, True), (408, True), (401, False), (429, False)])
+    def test_refusal_by_azure_costs_the_prompt(self, ledger, tmp_path, status, charged):
+        """Azure は、内容の検査で断った要求（400）と時間切れ（408）にも、読んだ分の料金を取る。
+
+        WHY: 0 円と数えると、断られ続けたときに、上限を超えても止まらない。鍵の誤り（401）と混雑（429）は取られない。
+        """
+        body = _body(model="gpt-6.2-sol")
+        reply = {"error": {"code": "content_filter", "message": _SENTINEL}}
+        with spend.UsageMeter(ledger, "unit", max_usd=1.0) as meter, \
+                _client(lambda r: httpx.Response(status, json=reply)) as client:
+            sent = client.post("https://example.openai.azure.com/openai/v1/responses", json=body).request
+        expected = spend.estimate_usd(spend.PRICES["gpt-6.2-sol"], len(sent.content), 0) if charged else 0
+        assert ledger.total_usd == pytest.approx(expected) and (expected > 0) == charged
+        assert (meter.stats.http_errors, meter.stats.uncounted) == (1, 0)
+        assert [(c["status"], c["http_status"], c["tokens"]) for c in _calls(tmp_path)] == [("http_error", status, None)]
+        _assert_no_text(tmp_path)
+
+    def test_refusals_by_azure_reach_the_cap(self, ledger):
+        """断られ続けても、読む分が積み上がって、上限で止まる。"""
+        one = spend.estimate_usd(spend.PRICES["gpt-6.2-sol"], 4000, 20)
+        with spend.UsageMeter(ledger, "unit", max_usd=one * 3) as meter, \
+                _client(lambda r: httpx.Response(400, json={"error": {"code": "content_filter"}})) as client, \
+                pytest.raises(spend.BudgetExceeded):
+            for _ in range(20):
+                client.post("https://example.openai.azure.com/openai/v1/responses", json=_body(model="gpt-6.2-sol", pad="x" * 3800))
+        assert 1 <= meter.stats.sent < 20
 
     def test_http_error_costs_nothing(self, ledger, tmp_path):
         reply = {"type": "error", "error": {"message": _SENTINEL}}
@@ -479,12 +568,13 @@ class TestStream:
         payload = self._sse(
             {"type": "response.output_text.delta", "delta": _SENTINEL},
             {"type": "response.completed", "response": {"model": "gpt-5.4-mini",
-                                                       "usage": {"input_tokens": 30, "output_tokens": 4}}},
+                                                       "usage": {"input_tokens": 30, "output_tokens": 4,
+                                                                 "input_tokens_details": {"cache_write_tokens": 20}}}},
         )
         self._send_stream(ledger, payload, "text/event-stream", url="https://api.openai.com/v1/responses",
                           body={"model": "gpt-5.4-mini", "input": _SENTINEL, "stream": True})
         (call,) = _calls(tmp_path)
-        assert (call["tokens"]["input"], call["tokens"]["output"]) == (30, 4)
+        assert (call["tokens"]["input"], call["tokens"]["cache_write_5m"], call["tokens"]["output"]) == (10, 20, 4)
 
     def test_gemini_stream_takes_the_last_usage(self, ledger, tmp_path):
         payload = self._sse(
@@ -512,7 +602,7 @@ class TestStream:
         assert meter.stats.uncounted == 1
 
     def test_error_stream_closed_before_reading_costs_nothing(self, ledger, tmp_path):
-        """2xx 以外は各社とも課金しないので、読まずに閉じても 0 円の http_error にする。"""
+        """2xx 以外は（Azure の 400 と 408 を除いて）課金されないので、読まずに閉じても 0 円の http_error にする。"""
         stream = _Chunks(json.dumps({"error": {"message": _SENTINEL}}).encode())
 
         def handler(request):
@@ -716,7 +806,7 @@ class TestCommandLine:
 # ─── 本番のモジュールは計測の道具を import しない ────────────────
 
 
-_TOOL_MODULES = {"spend", "replay_set", "replay", "probe", "c2_probe"}
+_TOOL_MODULES = {"spend", "replay_set", "replay", "probe", "c2_probe", "stream_record"}
 # 道具どうし（と点検）は互いに import してよい。
 _TOOL_FILES = _TOOL_MODULES | {"preflight"}
 

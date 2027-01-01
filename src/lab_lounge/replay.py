@@ -87,7 +87,7 @@ DEFAULT_WORKERS = 4
 
 # 判定に効く環境変数。meta に値を残し、再開のときに同じであることを確かめる。
 _ENV_IN_META = ("L2_LLM_ROUTER_MODEL", "L2_INTENT_GATE_MODEL", "L2_USE_LLM_ROUTER", "L2_USE_INTENT_GATE",
-                "L2_ROUTER_LLM_TIMEOUT_SEC", "L2_LLM_MAX_RETRIES")
+                "L2_ROUTER_LLM_TIMEOUT_SEC", "L2_LLM_MAX_RETRIES", "L2_AZURE_MODELS")
 _SDKS = ("anthropic", "openai", "google-genai", "httpx", "httpx2")
 
 # 再開のときに一致を求める meta の鍵。
@@ -549,7 +549,7 @@ def _runs_dir(set_dir: Path) -> Path:
 
 # 合格基準（判定の変更の後の回を、基準の回と比べるときの線）。
 # WHY この線: 承認の反転は配信事故（断ったのに話し出す、承認したのに黙る）に直結するので 0。
-#     違う行の誤りは、temperature 0 でも残る揺れを見込んで少しだけ許す。callout → mention は呼んでも
+#     違う行の誤りは、同じ設定でも残る揺れを見込んで少しだけ許す。callout → mention は呼んでも
 #     答えない事故なので、さらに絞る。
 MAX_FLIPS = 0
 MAX_WRONG = 3
@@ -612,7 +612,7 @@ def compare_runs(rows: list[dict[str, Any]], base_lines: list[dict[str, Any]], r
     """基準の回と新しい回を、セットの全部の行で比べる。
 
     基準は base の rep 1。base の rep 1 と rep 2 で答えが揺れた行は「揺れる行」として数え、反転の数から外す
-    （temperature 0 でも揺れる行の違いは、変更のせいとは言えないため）。エラーの行は比べずに数だけ数える。
+    （同じ設定でも揺れる行の違いは、変更のせいとは言えないため）。エラーの行は比べずに数だけ数える。
     結果の無い行（途中で止まった、セットが変わった）は、基準と新しい回のそれぞれで数える（合格の前提に使う）。
     新しい回に rep 2 があれば、反転のうち rep 2 では基準と同じ答えに戻った行も別に数えて見せる（数え方は変えない）。
     """

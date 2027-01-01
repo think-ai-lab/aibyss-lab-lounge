@@ -1,0 +1,188 @@
+[
+  {
+    "path": "/v1/messages",
+    "header_names": [
+      "accept",
+      "accept-encoding",
+      "anthropic-version",
+      "authorization",
+      "connection",
+      "content-length",
+      "content-type",
+      "host",
+      "user-agent",
+      "x-stainless-arch",
+      "x-stainless-async",
+      "x-stainless-lang",
+      "x-stainless-os",
+      "x-stainless-package-version",
+      "x-stainless-raw-response",
+      "x-stainless-read-timeout",
+      "x-stainless-retry-count",
+      "x-stainless-runtime",
+      "x-stainless-runtime-version",
+      "x-stainless-timeout"
+    ],
+    "headers": {
+      "anthropic-version": "2023-06-01",
+      "content-type": "application/json"
+    },
+    "body": {
+      "max_tokens": 4096,
+      "messages": [
+        {
+          "content": "<str>",
+          "role": "user"
+        }
+      ],
+      "model": "claude-sonnet-5-6",
+      "output_config": {
+        "effort": "<str>"
+      },
+      "system": "<str>",
+      "tools": [
+        {
+          "description": "<str>",
+          "input_schema": {
+            "properties": {
+              "query": {
+                "type": "string"
+              },
+              "time_range": {
+                "anyOf": [
+                  {
+                    "enum": [
+                      "day",
+                      "week",
+                      "month",
+                      "year"
+                    ],
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "<str>"
+              }
+            },
+            "required": [
+              "query"
+            ],
+            "type": "object"
+          },
+          "name": "web_search_tool"
+        }
+      ]
+    }
+  },
+  {
+    "path": "/v1/messages",
+    "header_names": [
+      "accept",
+      "accept-encoding",
+      "anthropic-version",
+      "authorization",
+      "connection",
+      "content-length",
+      "content-type",
+      "host",
+      "user-agent",
+      "x-stainless-arch",
+      "x-stainless-async",
+      "x-stainless-lang",
+      "x-stainless-os",
+      "x-stainless-package-version",
+      "x-stainless-raw-response",
+      "x-stainless-read-timeout",
+      "x-stainless-retry-count",
+      "x-stainless-runtime",
+      "x-stainless-runtime-version",
+      "x-stainless-timeout"
+    ],
+    "headers": {
+      "anthropic-version": "2023-06-01",
+      "content-type": "application/json"
+    },
+    "body": {
+      "max_tokens": 4096,
+      "messages": [
+        {
+          "content": "<str>",
+          "role": "user"
+        },
+        {
+          "content": [
+            {
+              "signature": "<str>",
+              "thinking": "<str>",
+              "type": "thinking"
+            },
+            {
+              "id": "<str>",
+              "input": {
+                "query": "<str>",
+                "time_range": "<str>"
+              },
+              "name": "web_search_tool",
+              "type": "tool_use"
+            }
+          ],
+          "role": "assistant"
+        },
+        {
+          "content": [
+            {
+              "content": "<str>",
+              "is_error": false,
+              "tool_use_id": "<str>",
+              "type": "tool_result"
+            }
+          ],
+          "role": "user"
+        }
+      ],
+      "model": "claude-sonnet-5-6",
+      "output_config": {
+        "effort": "<str>"
+      },
+      "system": "<str>",
+      "tools": [
+        {
+          "description": "<str>",
+          "input_schema": {
+            "properties": {
+              "query": {
+                "type": "string"
+              },
+              "time_range": {
+                "anyOf": [
+                  {
+                    "enum": [
+                      "day",
+                      "week",
+                      "month",
+                      "year"
+                    ],
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "<str>"
+              }
+            },
+            "required": [
+              "query"
+            ],
+            "type": "object"
+          },
+          "name": "web_search_tool"
+        }
+      ]
+    }
+  }
+]

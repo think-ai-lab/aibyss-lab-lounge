@@ -97,6 +97,30 @@ class TestWebSearchTool:
             search_depth="basic",
         )
 
+    @pytest.mark.parametrize("value, used", [
+        ("day", "day"), ("week", "week"), ("month", "month"), ("year", "year"),
+        (None, None), ("", None), ("yesterday", None), ("Week", None), (7, None), (["week"], None),
+    ])
+    def test_known_time_range(self, value, used):
+        """使える 4 つの期間だけを通し、ほかの値は、型が違っても例外にせず「期間なし」にする。"""
+        from lab_lounge.mcp_servers.web_search import known_time_range
+
+        assert known_time_range(value) == used
+
+    def test_time_range_choices_match_tavily(self):
+        """LLM に見せる選択肢が、入っている langchain_tavily の受け付ける値と同じである。
+
+        WHY: langchain_tavily を上げて選択肢が変わったときに、使えない値を LLM に案内し続けないため。
+        """
+        from typing import get_args
+
+        tavily = pytest.importorskip("langchain_tavily")
+        from lab_lounge.mcp_servers.web_search import TimeRange
+
+        accepted = tavily.TavilySearch.model_fields["time_range"].annotation  # Optional[Literal[...]]
+        choices = {value for part in get_args(accepted) for value in get_args(part)}
+        assert choices == set(get_args(TimeRange))
+
     def test_missing_api_key_raises(self):
         mock_tavily = MagicMock()
 
@@ -250,6 +274,7 @@ class TestMCPServer:
     """MCP サーバーインスタンスのテスト。"""
 
     def test_get_server_returns_fastmcp(self):
+        pytest.importorskip("fastmcp")  # mcp-debug の extra に入っている部品
         from lab_lounge.mcp_servers.web_search import get_server
         server = get_server()
         assert server is not None

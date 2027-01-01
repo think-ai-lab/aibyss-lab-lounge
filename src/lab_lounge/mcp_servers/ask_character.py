@@ -147,6 +147,9 @@ _TARGET_FIRST_CHUNK_WAIT_SEC = 30.0
 _MAX_ASKS_PER_TURN = 2
 _ASK_LIMIT_REPLY = "もう聞けません。ここまでの答えでまとめてください"
 
+# 導入セリフを作るモデルの既定。話し手の filler_model が空のときに使う (起動前の点検も、この値で終了日を見る)。
+DEFAULT_INTRO_MODEL = "gpt-5.4-mini"
+
 
 def _collab_response_problem(response_text: str | None) -> str | None:
     """協働先の応答が、声にできない理由を返す。声にできるなら None を返す。
@@ -1384,36 +1387,30 @@ def _run_collaboration_agent(
     common: dict,
 ) -> str:
     """
-    協働先の ReAct Agent を構築・実行する。
+    協働先の Agent を組み立てて実行する。
 
-    ask_character を除外したツールセット (retrieve_memory + web_search) を持つ。
+    話し手の Agent (graph._build_agent_graph) と同じ create_agent で作る。違うのは次の 2 つ。
+
+    - 道具は検索 (web_search) と記憶 (retrieve_memory) だけ。ask_character は、協働先がさらに聞きに行かないように外す。
+      残る道具は声を出さないので、1 つの応答に並んだら同時に動いてよい (1 つずつ動かす決まりは付けない)
+    - 応答の型は渡さない。本文だけの答えも JSON の答えも、受け取る側 (tts._parse_voicepeak_json) が読む
+
     BubbleToolCallbackHandler も接続し、ツール呼び出し時の bubble 表示を維持。
 
     応答の終わり方も見る (_collab_reply_text): 拒否と、出力の上限で切れた応答は、どの経路 (Agent、そのフォールバック、
-    ツールなし、langgraph なし) でも例外にする。読み上げられない本文の判定は、呼び出し側の _collab_response_problem。
+    ツールなし) でも例外にする。読み上げられない本文の判定は、呼び出し側の _collab_response_problem。
 
     Raises:
         RuntimeError: 拒否、または出力の上限で切れた応答。ほかの例外は Agent と LLM の呼び出しのもの
     """
+    from langchain.agents import create_agent
+
     from ..graph import (
         _load_mcp_tools,
         _get_llm_for_agent,
         _run_agent,
         BubbleToolCallbackHandler,
     )
-
-    try:
-        from langgraph.prebuilt import create_react_agent
-    except ImportError:
-        # LangGraph なし → 単純 LLM 呼出しにフォールバック
-        # ログ強化 L-3: caller_slug=character_slug (target = 応答する側) でログ識別
-        from ..llm import call_llm
-        result = call_llm(
-            question, model=model, provider=provider,
-            system_prompt=combined_prompt,
-            caller_slug=character_slug,
-        )
-        return _collab_reply_text(result)
 
     # ツールセットから ask_character を除外 (再帰防止)
     # ログ強化 L-3: ask_character のターゲット (= target、応答する側) を渡してログ識別
@@ -1437,17 +1434,9 @@ def _run_collaboration_agent(
         exclude_event_ids=[],
     )
 
-    llm = _get_llm_for_agent(provider, model)
-    # 並列ツール呼び出しを抑制 (graph.py と同じ理由: S999 対策)。
-    # 協働先 Agent は ask_character を呼べないため再帰並列の懸念は無いが、
-    # web_search / retrieve_memory も同時実行されると音声レイテンシが乱れるため
-    # 抑制しておく。
-    bound_llm = (
-        llm.bind_tools(collab_tools, parallel_tool_calls=False)
-        if provider in ("openai", "anthropic")
-        else llm
+    agent = create_agent(
+        model=_get_llm_for_agent(provider, model), tools=collab_tools, system_prompt=combined_prompt,
     )
-    agent = create_react_agent(bound_llm, collab_tools, prompt=combined_prompt)
 
     # Agent 実行 (BubbleToolCallbackHandler で bubble.update を発行)
     # provider と system_prompt は、Agent が失敗したときの単一ノードのフォールバックが使う。
@@ -1533,7 +1522,7 @@ def _generate_intro(
     from ..characters import get_call_name, load_system_prompt
 
     # フィラー用の軽量モデルを使用
-    filler_model = getattr(caller_char, "filler_model", "") or "gpt-5.4-mini"
+    filler_model = getattr(caller_char, "filler_model", "") or DEFAULT_INTRO_MODEL
     filler_provider = caller_char.llm_provider or "openai"
 
     # 呼び出し元キャラの system_prompt を使用 (口調・キャラクター性を反映)

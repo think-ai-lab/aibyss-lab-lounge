@@ -12,7 +12,7 @@ preflight.py — 配信前の点検
   テストも緑のままになる。ここでは None や例外を「正常な失敗」として扱わず、すべて FAIL にする。
 
 【使い方】
-  # 課金なし。設定の嘘を見つける（実効モデル、キーの有無、版の一致、配信文脈の鮮度など）。
+  # 課金なし。設定の嘘を見つける（実効モデル、キーが通るか、版の一致、配信文脈の鮮度など）。
   # 本物の TTS なら、手元のエンジンで 1 人 1 回ずつ声も作る（一時フォルダに作って捨て、鳴らさない）
   uv run --frozen --all-extras --no-sync python -m lab_lounge.preflight --static --profile dev
 
@@ -64,12 +64,13 @@ import sys
 import tempfile
 import time
 import tomllib
+import unicodedata
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from importlib import metadata
 from pathlib import Path
 from typing import Any
@@ -78,7 +79,7 @@ from uuid import uuid4
 
 from dotenv import dotenv_values
 
-from . import degradation, voice_paths
+from . import degradation, llm_routes, voice_paths
 
 EXIT_OK = 0
 EXIT_FAILED = 1
@@ -136,6 +137,7 @@ _SECRET_ENV_NAMES = (
     "LANGSMITH_API_KEY",
     "LANGCHAIN_API_KEY",
     "VOYAGE_API_KEY",
+    llm_routes.AZURE_KEY_ENV,
     "L2_PORCUPINE_ACCESS_KEY",
     "L2_OBS_WS_PASSWORD",
 )
@@ -146,6 +148,7 @@ _SECRET_PATTERNS = (
     re.compile(r"\bghp_[A-Za-z0-9]{6,}"),
     re.compile(r"\beyJ[A-Za-z0-9_\-]{8,}(?:\.[A-Za-z0-9_\-]+)*"),
     re.compile(r"AIza[0-9A-Za-z_\-]{6,}"),
+    re.compile(r"\bAQ\.[0-9A-Za-z_\-]{6,}"),  # Google の新しい形の鍵
     re.compile(r"tvly-[A-Za-z0-9_\-]{6,}"),
     re.compile(r"lsv2_[A-Za-z0-9_\-]{6,}"),
     re.compile(r"pa-[A-Za-z0-9_\-]{16,}"),
@@ -165,6 +168,8 @@ _ENDPOINT_ENV_NAMES = (
     "L2_TTS_VOICEVOX_URL",
     "L2_TTS_IRODORI_URL",
     "L2_OBS_WS_URL",
+    # Azure のリソースの名前が host に入る。
+    llm_routes.AZURE_ENDPOINT_ENV,
 )
 
 # 値を表示してよい設定の許可リスト。秘匿値が混ざらないよう、名前を明示して絞る。
@@ -189,6 +194,8 @@ _OTHER_FLAGS = (
     "L2_DEFAULT_SPEAKER",
     "L2_LLM_REASONING_EFFORT",
     "L2_LLM_MAX_OUTPUT_TOKENS",
+    "L2_PROMPT_CACHE_TTL",
+    llm_routes.AZURE_MODELS_ENV,
 )
 
 # 配信の経路が int() / float() でそのまま読む設定。壊れていると、読む経路が例外で止まる。
@@ -239,6 +246,8 @@ _NUMERIC_ENV = (
     # Dispatcher の生成で読む。
     ("L2_HANDRAISE_LAPSE_SEC", float),
     ("L2_HANDRAISE_LAPSE_UTTERANCE_COUNT", int),
+    # 答えの途中で挙がった手の一言を、答えのあとに鳴らすときに読む。壊れていると、その一言が鳴らない。
+    ("L2_HANDRAISE_RESPONDING_PADDING_SEC", float),
     # faster-whisper の転写のたびに読む。bg-continuous では録音のスレッドが例外で無音のまま止まる。
     ("L2_STT_COMPRESSION_RATIO_THRESHOLD", float),
     ("L2_STT_LOG_PROB_THRESHOLD", float),
@@ -274,13 +283,23 @@ _PROVIDER_KEYS = {
     "openai": ("OPENAI_API_KEY",),
     "anthropic": ("ANTHROPIC_API_KEY",),
     "google": ("GOOGLE_API_KEY", "GEMINI_API_KEY"),
+    "azure": (llm_routes.AZURE_KEY_ENV,),
     "tavily": ("TAVILY_API_KEY",),
 }
+
+# キーとモデルを提供元に聞くときの、1 つごとの時間切れ。並べて聞くので、ふだんは全部で 1〜2 秒。つながらないときに、
+# 起動を長く待たせない。
+_ACCESS_TIMEOUT_SEC = 5.0
+
+# 断られても、配信での答えと呼びかけの判定は動く所。ここだけで使うモデルなら、知らせるだけで起動は止めない。
+_SPARE_PLACES = ("のつなぎ", "の導入セリフ", "録音してからの文字起こし")
 
 _DEFAULT_PORTS = {"http": 80, "https": 443, "redis": 6379, "ws": 80, "wss": 443}
 
 # 配信文脈が古いと、過去の配信の話を「今日の話」として全キャラの prompt に入れてしまう。
 _STREAM_CONTEXT_STALE_DAYS = 14
+# WHY 90 日: モデルの終了を知ってから、後継を聴き比べて選ぶのに要る余裕。
+_MODEL_RETIRE_WARN_DAYS = 90
 
 # 出力が途中で切れたことを示す finish_reason（graph.py の _TRUNCATED_FINISH と同じ集合）。
 # 本番の _run_agent は、切れた応答を失敗にしてフォールバックへ流す。点検は _run_agent を通さない経路
@@ -450,7 +469,9 @@ def _endpoint_hosts() -> list[str]:
 
     WHY: box と box.lan を設定していて短い方を先に置き換えると、[HOST].lan と host の一部が残る。
     """
-    values = (os.environ.get(name, "") for name in _ENDPOINT_ENV_NAMES)
+    values = (os.environ.get(name, "").strip() for name in _ENDPOINT_ENV_NAMES)
+    # https:// を省いた形（AZURE_FOUNDRY_OPENAI_ENDPOINT は受け付ける）からも、host を読む。
+    values = (value if "://" in value else f"//{value}" for value in values)
     hosts = {location[0] for value in values if (location := _url_location(value)) and not _is_loopback_url(value)}
     return sorted(hosts, key=len, reverse=True)
 
@@ -835,11 +856,6 @@ def _report_silenced_outputs(report: Report, production: dict[str, str | None]) 
 
 # ─── --static: 課金なしの点検 ─────────────────────────────────────
 
-def effective_filler_model(character: Any) -> str:
-    """filler.py の _generate_filler_text と同じ優先順位でモデルを決める。"""
-    return character.filler_model or os.environ.get("L2_LLM_FILLER_MODEL", "gpt-5.4-nano")
-
-
 def _canonical(name: str) -> str:
     """パッケージ名を比較できる形にそろえる（PEP 503）。"""
     return re.sub(r"[-_.]+", "-", name).lower()
@@ -954,24 +970,25 @@ def _check_imports(report: Report, providers: set[str], capture: _LogCapture | N
     """本番が遅延 import する SDK を実際に import する。
 
     WHY: 失敗しても本番は握りつぶすので、ここで見ないと気づけない。
-         - anthropic 0.125 以降は名前の長いファイルを含み、LongPathsEnabled=0 の Windows で venv の
-           パスが約 126 文字を超えると import が失敗する。版は一致するので _check_versions では
+         - anthropic は名前の長いファイルを含み、LongPathsEnabled=0 の Windows で venv の
+           パスが約 117 文字を超えると import が失敗する。版は一致するので _check_versions では
            見えない。router と filler は「パッケージなし」の WARNING で None を返すだけになる
-         - create_react_agent が消えると、協働先がログなしでツールなしの呼び出しへ落ちる
+         - agent_middleware（話し手の道具の動かし方の決まり）が読めないと、話し手の Agent を組み立てられず、
+           道具なしのフォールバックで答え続ける。langchain の口の名前が変わると起きる
     """
     modules = {"openai": ("openai", "langchain_openai"),
                "anthropic": ("anthropic", "langchain_anthropic"),
                "google": ("google.genai", "langchain_google_genai")}
-    targets = [name for provider in sorted(providers) for name in modules.get(provider, ())]
+    # Azure も OpenAI の SDK で呼ぶ。両方を使う設定でも、1 回だけ読み込む。
+    modules["azure"] = modules["openai"]
+    targets = list(dict.fromkeys(name for provider in sorted(providers) for name in modules.get(provider, ())))
     if _is_truthy(os.environ.get("L2_ENABLE_TOOLS")):
-        targets.extend(("langchain.agents", "langchain_tavily", "langgraph.prebuilt"))
+        targets.extend(("langchain.agents", "langchain_tavily", "lab_lounge.agent_middleware"))
 
     failed = False
     for target in targets:
         try:
-            module = importlib.import_module(target)
-            if target == "langgraph.prebuilt":
-                getattr(module, "create_react_agent")
+            importlib.import_module(target)
         except Exception as exc:  # noqa: BLE001 - import の失敗の種類は問わない
             failed = True
             if capture is not None:
@@ -993,42 +1010,204 @@ def _intent_route_enabled() -> bool:
     return is_intent_gate_enabled() or _handraise_enabled()
 
 
-def _check_models(report: Report, characters: list[Any]) -> set[str]:
-    """経路ごとの実効モデルを表示し、使うプロバイダの集合を返す。"""
-    from .filler import _detect_provider, is_filler_enabled
+def _target_of(provider: str, model: str) -> str:
+    """モデルをつなぐ先の名前を返す。Azure から呼ぶ GPT（llm_routes.py）は azure、ほかはプロバイダの名前。"""
+    return "azure" if provider == "openai" and llm_routes.uses_azure(model) else provider
+
+
+def _shown(model: str) -> str:
+    """点検の行に出すモデル名。Azure から呼ぶ GPT にだけ、azure: を付ける。"""
+    from .filler import _detect_provider
+
+    return f"azure:{model}" if _target_of(_detect_provider(model), model) == "azure" else model
+
+
+def _model_uses(characters: list[Any]) -> list[tuple[str, str, str]]:
+    """いまの設定で実際に呼ばれるモデルを、(提供元, モデル名, 使う所) の一覧で返す。使う所は「mimi の本応答」など。
+
+    提供元は、本番がその所で使うもの。名前から読み直すと、L2_LLM_PROVIDER とモデル名が食い違う設定を見のがす。
+    埋め込みと書き起こしのモデルは入らない（キャラや判定の設定では変わらないため）。
+    """
+    from .filler import _detect_provider, effective_filler_model, is_filler_enabled
+    from .pipeline import _get_llm_mode
+    from .router import _INTENT_GATE_MODEL, _LLM_ROUTER_MODEL, _is_llm_router_enabled
+
+    uses: list[tuple[str, str, str]] = []
+    tools_on = _is_truthy(os.environ.get("L2_ENABLE_TOOLS"))
+    for character in characters:
+        _, provider, model = _get_llm_mode(character)
+        uses.append((provider, model, f"{character.slug} の本応答"))
+        # 無効なら呼ばれない。
+        if is_filler_enabled():
+            filler = effective_filler_model(character)
+            uses.append((_detect_provider(filler), filler, f"{character.slug} のつなぎ"))
+        # ほかのキャラに聞く前の導入セリフは、つなぎを無効にしていても filler_model で作る。
+        if tools_on:
+            from .mcp_servers.ask_character import DEFAULT_INTRO_MODEL
+
+            intro = character.filler_model or DEFAULT_INTRO_MODEL
+            uses.append((getattr(character, "llm_provider", "") or "openai", intro, f"{character.slug} の導入セリフ"))
+    if tools_on and (override := os.environ.get("L2_ASK_CHARACTER_MODEL_OVERRIDE", "")):
+        uses.append((os.environ.get("L2_LLM_PROVIDER", "openai"), override, "協働先の上書き"))
+    if _is_llm_router_enabled():
+        router_model = os.environ.get("L2_LLM_ROUTER_MODEL", _LLM_ROUTER_MODEL)
+        uses.append((_detect_provider(router_model), router_model, "router"))
+    if _intent_route_enabled():
+        intent_model = os.environ.get("L2_INTENT_GATE_MODEL", _INTENT_GATE_MODEL)
+        uses.append((_detect_provider(intent_model), intent_model, "intent"))
+    return uses
+
+
+def _check_models(report: Report, characters: list[Any], *, today: date | None = None) -> set[str]:
+    """経路ごとの実効モデルを表示し、使うプロバイダの集合を返す。
+
+    終了日が近いモデルと、価格表にないモデル名は WARN で知らせる。GPT を Azure から呼ぶ設定も、ここで見る。
+
+    Args:
+        report:     結果の記録先
+        characters: 点検するキャラ
+        today:      終了日までの日数を数える基準の日。None なら今日（テストで日付を固定するための口）
+
+    Returns:
+        使うプロバイダの名前の集合。Azure から呼ぶ GPT は、openai の代わりに azure で入る（要る鍵が違うため）
+    """
+    from .filler import _detect_provider, effective_filler_model, is_filler_enabled
     from .pipeline import _get_llm_mode
     from .router import _INTENT_GATE_MODEL, _LLM_ROUTER_MODEL, _is_llm_router_enabled
 
     providers: set[str] = set()
+    uses: dict[str, list[str]] = {}  # モデル名 → 使う所
+    for _, name, place in _model_uses(characters):
+        uses.setdefault(name, []).append(place)
+    tools_on = _is_truthy(os.environ.get("L2_ENABLE_TOOLS"))
     for character in characters:
         _, provider, model = _get_llm_mode(character)
         filler = effective_filler_model(character)
-        providers.add(provider)
+        providers.add(_target_of(provider, model))
         # 無効なら呼ばれないので、使わない経路のキーがないだけで --paid を止めない。
         if is_filler_enabled():
-            providers.add(_detect_provider(filler))
-        report.add(f"model/{character.slug}", "INFO", f"main={provider}:{model} filler={filler}")
+            providers.add(_target_of(_detect_provider(filler), filler))
+        shown = f"main={_target_of(provider, model)}:{model} filler={_shown(filler)}"
+        report.add(f"model/{character.slug}", "INFO", shown)
 
     # ask_character.py はこれがあるとキャラの設定を無視し、全員の協働先を L2_LLM_PROVIDER のこのモデルにする。
     # ツールが無効なら読まれないので、使わない経路のキーがないだけで止めない。
     override = os.environ.get("L2_ASK_CHARACTER_MODEL_OVERRIDE", "")
-    if override and _is_truthy(os.environ.get("L2_ENABLE_TOOLS")):
+    if override and tools_on:
         override_provider = os.environ.get("L2_LLM_PROVIDER", "openai")
-        providers.add(override_provider)
-        report.add("model/collab-override", "WARN", f"協働先は全員 {override_provider}:{override} を使います")
+        providers.add(_target_of(override_provider, override))
+        shown = f"{_target_of(override_provider, override)}:{override}"
+        report.add("model/collab-override", "WARN", f"協働先は全員 {shown} を使います")
 
     router_model = os.environ.get("L2_LLM_ROUTER_MODEL", _LLM_ROUTER_MODEL)
     intent_model = os.environ.get("L2_INTENT_GATE_MODEL", _INTENT_GATE_MODEL)
-    report.add("model/router", "INFO", f"{router_model} enabled={_is_llm_router_enabled()}")
-    report.add("model/intent", "INFO", f"{intent_model} enabled={_intent_route_enabled()}")
+    report.add("model/router", "INFO", f"{_shown(router_model)} enabled={_is_llm_router_enabled()}")
+    report.add("model/intent", "INFO", f"{_shown(intent_model)} enabled={_intent_route_enabled()}")
     if _is_llm_router_enabled():
-        providers.add(_detect_provider(router_model))
+        providers.add(_target_of(_detect_provider(router_model), router_model))
     if _intent_route_enabled():
-        providers.add(_detect_provider(intent_model))
+        providers.add(_target_of(_detect_provider(intent_model), intent_model))
     # 埋め込みは OpenAI 固定（retriever._embed）なので、--characters で OpenAI のキャラを外しても要る。
     if _memory_tool_enabled():
         providers.add("openai")
+    # 導入セリフのモデルは、上では providers に入らないので、使うモデルの一覧から見る。
+    if any(_target_of(_detect_provider(model), model) == "azure" for model in uses):
+        providers.add("azure")
+        _check_azure_address(report)
+        # 書き起こしは、いつも OpenAI へ直接つなぐ。GPT を全部 Azure へ移したときに、要る鍵を見落とさない。
+        # L2_USE_REAL_STT は見ない（run_loop が、その値によらず書き起こすため）。
+        if os.environ.get("L2_STT_PROVIDER", "openai") == "openai":
+            providers.add("openai")
+    _warn_idle_azure_models(report, uses)
+    _warn_model_lifetimes(report, uses, today or date.today())
     return providers
+
+
+def _check_azure_address(report: Report) -> None:
+    """Azure の宛先（AZURE_FOUNDRY_OPENAI_ENDPOINT）の形を確かめる。通信はせず、宛先も表示しない。"""
+    try:
+        llm_routes.azure_base_url()
+    except llm_routes.RouteSettingError as exc:
+        broken = "FAIL" if _is_truthy(os.environ.get("L2_USE_REAL_LLM")) else "WARN"
+        report.add("url/azure", broken, str(exc))
+    else:
+        report.add("url/azure", "PASS", "Azure の宛先の形。モデル名と同じ名前のデプロイがあるかは、--paid で分かります")
+
+
+def _warn_idle_azure_models(report: Report, uses: dict[str, list[str]]) -> None:
+    """Azure から呼ぶモデルの一覧（L2_AZURE_MODELS）が、どこにも効いていないときに知らせる。
+
+    WHY: 書き間違いや、キャラのモデルを替えた後の直し忘れがあっても、GPT は OpenAI へ直接つないで声が出続ける。
+         請求を見るまで気づけない。デプロイしただけで、まだ使っていないモデルを書いておくのは構わないので、
+         知っている GPT の名前が 1 つでも効いていれば知らせない。
+
+    Args:
+        report: 結果の記録先
+        uses:   実際に使われるモデル名 → 使う所の一覧
+    """
+    listed = llm_routes.azure_models()
+    if not listed:
+        return
+
+    from .characters import get_all_characters
+    from .filler import _detect_provider, effective_filler_model
+    from .pipeline import _get_llm_mode
+    from .spend import UnpricedModel, provider_of
+
+    def is_known_gpt(name: str) -> bool:
+        try:
+            return provider_of(name) == "openai"
+        except UnpricedModel:
+            return False
+
+    # --characters で外したキャラのモデルを、使っていない名前に数えない。
+    models = {*uses, *(name for c in get_all_characters() for name in (_get_llm_mode(c)[2], effective_filler_model(c)))}
+    gpt_in_use = {name.lower() for name in models if _detect_provider(name) == "openai"}
+    idle = [name for name in listed if name not in gpt_in_use]
+    if odd := [name for name in idle if not is_known_gpt(name)]:
+        detail = f"{', '.join(odd)} は、知っている GPT の名前ではないので、どこにも効きません"
+    elif len(idle) == len(listed):
+        detail = "どのモデルも使っていません。GPT は、すべて OpenAI へ直接つなぎます"
+    else:
+        return
+    report.add(f"flag/{llm_routes.AZURE_MODELS_ENV}", "WARN", detail)
+
+
+def _warn_model_lifetimes(report: Report, uses: dict[str, list[str]], today: date) -> None:
+    """終了日が近いモデルと、価格表にないモデル名を、モデルごとに 1 行の WARN で知らせる。
+
+    WHY: つなぎなどは呼び出しに失敗しても声が出続けるので、モデルが終わると配信の当日に無音で消える。
+         前もって知らせるだけで、起動は止めない（終了コードは変えない）。
+
+    Args:
+        report: 結果の記録先
+        uses:   実際に使われるモデル名 → 使う所の一覧
+        today:  終了日までの日数を数える基準の日
+    """
+    from .spend import PRICES, UnpricedModel, lookup_price
+
+    for model, places in uses.items():
+        where = f"使う所: {', '.join(places)}"
+        try:
+            price = lookup_price(model, PRICES)
+        except UnpricedModel:
+            report.add(
+                f"model/unknown/{model}", "WARN",
+                f"価格表にない名前です。打ち間違いか、表（spend.py の PRICES）に足していない新しいモデルです。{where}",
+            )
+            continue
+        if not price.retires_on:
+            continue
+        days = (date.fromisoformat(price.retires_on) - today).days
+        if days > _MODEL_RETIRE_WARN_DAYS:
+            continue
+        if days > 0:
+            when = f"{price.retires_on} に終わります（あと {days} 日）"
+        elif days == 0:
+            when = f"今日で終わります（{price.retires_on}）"
+        else:
+            when = f"{price.retires_on} に終わっています"
+        report.add(f"model/retiring/{model}", "WARN", f"{when}。{where}")
 
 
 def _check_keys(report: Report, providers: set[str], file_names: set[str]) -> None:
@@ -1075,10 +1254,147 @@ def _check_keys(report: Report, providers: set[str], file_names: set[str]) -> No
         report.add(f"key/{name}", "INFO", "set" if os.environ.get(name) else "unset")
 
 
+def _ask_provider(target: str, model: str) -> None:
+    """提供元に、キーが通るかと、モデルがあるかを聞く。モデルの情報を 1 つ取るだけで、文は送らず、料金もかからない。
+
+    Args:
+        target: つなぐ先（"openai" / "azure" / "anthropic" / "google" / "tavily"）
+        model:  モデル名。tavily にはモデルが無いので、使った量を聞く口で代える（名前は見ない）
+
+    Raises:
+        Exception: 断られたか、つながらなかったとき。各社の SDK の例外が、そのまま出る
+    """
+    from .llm import open_anthropic, open_openai
+
+    if target == "tavily":
+        headers = {"Authorization": f"Bearer {os.environ['TAVILY_API_KEY']}"}
+        request = urllib.request.Request("https://api.tavily.com/usage", headers=headers)
+        urllib.request.urlopen(request, timeout=_ACCESS_TIMEOUT_SEC).close()
+    elif target == "google":
+        from google import genai
+        from google.genai import types
+
+        # 口の版は、つなぎと判定（filler.py、router.py）に合わせる。
+        options = types.HttpOptions(timeout=int(_ACCESS_TIMEOUT_SEC * 1000), api_version="v1beta")
+        client = genai.Client(http_options=options)  # 変数に持つ。持たないと、聞いている途中で片付けられて閉じる
+        client.models.get(model=model)
+    elif target == "anthropic":
+        with open_anthropic(timeout=_ACCESS_TIMEOUT_SEC, max_retries=0) as client:
+            client.models.retrieve(model)
+    else:
+        # 名前を渡すと、L2_AZURE_MODELS にあるモデルは Azure へつながる。openai の分は、渡さずに直接つなぐ。
+        with open_openai(
+            model=model if target == "azure" else None, timeout=_ACCESS_TIMEOUT_SEC, max_retries=0,
+        ) as client:
+            client.models.retrieve(model)
+
+
+def _refusal(exc: Exception) -> str:
+    """提供元の断り方を読む。
+
+    Returns:
+        "key"（キーが通らない）/ "model"（その名前のモデルが無い）/ ""（どちらとも言えない。混雑、つながらない、
+        キーがモデルの一覧を読む権限だけを持たない、など。答えは出るかもしれない）
+    """
+    # openai の code は文字、google と urllib の code は番号。番号だけを見る。
+    numbers = (getattr(exc, "status_code", None), getattr(exc, "code", None))
+    status = next((n for n in numbers if isinstance(n, int)), None)
+    text = str(exc).lower()  # 読むだけで、どこにも出さない
+    if status == 401:
+        # OpenAI は、一部の権限だけを付けたキーも 401 で断ることがある。答えは作れるかもしれないので、止めない。
+        return "" if "permission" in text or "scope" in text else "key"
+    # Gemini は、通らないキーを 400 で断る（理由は details にだけある。2026-12-31 に実 API で確認）。もれたと見なして
+    # 止めたキーと、料金の設定に問題があるときは 403（公式の説明）。どちらも、答えは 1 つも出ない。
+    if status == 400 and "API_KEY_INVALID" in str(getattr(exc, "details", "")):
+        return "key"
+    if getattr(exc, "status", None) == "PERMISSION_DENIED":
+        return "key"
+    return "model" if status == 404 else ""
+
+
+def _check_access(report: Report, characters: list[Any]) -> None:
+    """使うキーが通るか、使うモデルが提供元にあるかを、実際に聞いて確かめる。
+
+    WHY: キーの有無と名前の形だけを見ていると、期限の切れたキーや、提供の終わったモデルに、配信の最初の一声まで
+         気づけない。声が出ない理由を、配信の前に 1 行で読めるようにする。
+    WHY つながらないときは止めない: 提供元の一時の不調で、配信を始められなくなるほうが困る。
+
+    Args:
+        report:     結果の記録先
+        characters: 点検するキャラ
+    """
+    if not _is_truthy(os.environ.get("L2_USE_REAL_LLM")):
+        return  # モックの答えなら、どこへもつながない
+
+    from .retriever import EMBEDDING_MODEL
+    from .stt import OPENAI_MODEL
+
+    uses = [(_target_of(provider, model), model, place) for provider, model, place in _model_uses(characters)]
+    if _memory_tool_enabled():
+        uses.append(("openai", EMBEDDING_MODEL, "記憶の検索"))
+    if os.environ.get("L2_STT_PROVIDER", "openai") == "openai":
+        uses.append(("openai", OPENAI_MODEL, "文字起こし"))
+        # この設定を読むのは、先に録音してから文字にする入口（keyboard など）だけ。
+        if recorded := os.environ.get("L2_STT_MODEL"):
+            uses.append(("openai", recorded, "録音してからの文字起こし"))
+    if _is_truthy(os.environ.get("L2_ENABLE_TOOLS")):
+        uses.append(("tavily", "", "Web 検索"))
+    wanted: dict[str, dict[str, list[str]]] = {}  # つなぐ先 → モデル → 使う所
+    for target, model, place in uses:
+        wanted.setdefault(target, {}).setdefault(model, []).append(place)
+
+    def can_ask(target: str) -> bool:
+        """キーがあり、Azure なら宛先の形も正しいか。足りないものは、key と url/azure の行が知らせている。"""
+        if not any((os.environ.get(name) or "").strip() for name in _PROVIDER_KEYS.get(target, ())):
+            return False
+        try:
+            return target != "azure" or bool(llm_routes.azure_base_url())
+        except llm_routes.RouteSettingError:
+            return False
+
+    def ask(job: tuple[str, str]) -> Exception | None:
+        try:
+            _ask_provider(*job)
+        except Exception as exc:  # noqa: BLE001 - 断り方は、下でまとめて読む
+            return exc
+        return None
+
+    def note(name: str, places: list[str], what: str) -> None:
+        """断られたことを 1 行にする。答えか判定に使うなら FAIL、無くても答えが出る所だけなら WARN。"""
+        stopping = [place for place in places if not place.endswith(_SPARE_PLACES)]
+        others = tuple(f"{c.slug} " for c in characters if c.slug not in REQUIRED_CHARACTERS)
+        required = any(not place.startswith(others) for place in stopping) if others else True
+        report.add(name, "FAIL" if stopping else "WARN", f"{what}。使う所: {', '.join(stopping or places)}", required=required)
+
+    jobs = [(target, model) for target in sorted(wanted) if can_ask(target) for model in wanted[target]]
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        answers = dict(zip(jobs, pool.map(ask, jobs)))
+    for target in sorted({target for target, _ in jobs}):
+        models = wanted[target]
+        failed = {model: exc for model in models if (exc := answers[target, model])}
+        reasons = {model: _refusal(exc) for model, exc in failed.items()}
+        if "key" in reasons.values():
+            keys = " / ".join(_PROVIDER_KEYS[target])
+            places = [place for of_model in models.values() for place in of_model]
+            note(f"access/{target}", places, f"キー（{keys}）が断られました。書き間違い、期限切れ、提供元に止められたキー、のどれかです")
+            continue
+        for model in (m for m, reason in reasons.items() if reason == "model"):
+            note(f"access/{target}/{model}", models[model], "提供元に、この名前のモデルがありません。打ち間違いか、提供が終わっています")
+        if unsure := sorted({type(failed[m]).__name__ for m, reason in reasons.items() if not reason}):
+            # 例外の文は出さない（キーに改行などが混ざっていると、文の中にキーが入る）。
+            why = "ネットワークか提供元の不調、またはキーの権限の不足かもしれません"
+            report.add(f"access/{target}", "WARN", f"確かめられません（{', '.join(unsure)}）。{why}")
+        elif not reasons:
+            detail = f"キーが通り、使うモデル {len(models)} 個がある"
+            if target == "azure":  # Azure が答えるのは、もとのモデルがあるかどうかまで
+                detail = "キーが通る。モデル名と同じ名前のデプロイがあるかは、--paid で分かります"
+            report.add(f"access/{target}", "PASS", "キーが通る" if target == "tavily" else detail)
+
+
 def _check_silently_replaced_values(report: Report) -> None:
     """本番が例外にせず、黙って別の値で動く設定を知らせる。値の行は _check_flags が先に出している。"""
     from .characters import CHARACTER_REGISTRY
-    from .llm import get_llm_reasoning_effort
+    from .llm import PROMPT_CACHE_TTLS, get_llm_reasoning_effort
 
     speaker = os.environ.get("L2_DEFAULT_SPEAKER")
     # 空は既定と同じ octamaid になるので知らせない。
@@ -1094,6 +1410,9 @@ def _check_silently_replaced_values(report: Report) -> None:
     effort = get_llm_reasoning_effort()
     if effort and effort not in _REASONING_EFFORTS:
         report.add("flag/L2_LLM_REASONING_EFFORT", "WARN", "想定外の値です。API が拒否すると、ツールなしの経路と導入セリフが落ちます")
+    cache_ttl = (os.environ.get("L2_PROMPT_CACHE_TTL") or "").strip().lower()
+    if cache_ttl and cache_ttl not in PROMPT_CACHE_TTLS:
+        report.add("flag/L2_PROMPT_CACHE_TTL", "WARN", f"知らない値です。既定の {PROMPT_CACHE_TTLS[0]} で動きます")
     for name in _DEFAULT_TRUE_FLAGS:
         if os.environ.get(name) == "":
             report.add(f"flag/{name}", "WARN", "空は既定（真）へ戻らず、偽として読まれます")
@@ -1235,7 +1554,8 @@ def _numeric_env_use(name: str, characters: list[Any] | None) -> tuple[bool, boo
     WHY: 使わない経路の値で配信の起動を止めない。ここで挙げていない名前は、どの構成でも読む
          （tts.py の import、1 ターンの _get_rag_mode、run_loop の起動、リスナーと Dispatcher の生成）。
          wake backend は起動時の引数で決まり、ここからは見えないので、リスナーと Dispatcher の値は読むものとして扱う。
-         挙手の 2 つは L2_USE_HANDRAISE が偽でも Dispatcher の生成で読むので、このフラグでは分けない。
+         手を下げる条件の 2 つ（L2_HANDRAISE_LAPSE_…）は L2_USE_HANDRAISE が偽でも Dispatcher の生成で読むので、
+         このフラグでは分けない。
     """
     real_llm = _is_truthy(os.environ.get("L2_USE_REAL_LLM"))
     if name == "L2_LLM_TIMEOUT_SEC":
@@ -1270,6 +1590,8 @@ def _numeric_env_use(name: str, characters: list[Any] | None) -> tuple[bool, boo
         return _get_vad_backend() == "webrtc", True
     if name.startswith("L2_STT_"):
         return os.environ.get("L2_STT_PROVIDER", "openai") == "faster-whisper", True
+    if name == "L2_HANDRAISE_RESPONDING_PADDING_SEC":
+        return _is_truthy(os.environ.get("L2_USE_HANDRAISE", "true")), True  # 手が挙がったときだけ読む
     return True, True
 
 
@@ -1320,6 +1642,41 @@ def _check_personas(report: Report, characters: list[Any]) -> None:
             report.add(name, "WARN", f"{character.system_prompt_file} がなくサンプルで代替します")
 
 
+def _irodori_voice_problem(vd: dict | None, v5: dict | None) -> str | None:
+    """irodori の声の設定の、合成しなくても分かる誤りを 1 つ返す。無ければ None。
+
+    Args:
+        vd: voices.json の声（ひとつ前の版の設定。tts._resolve_irodori_voice の答え）。無ければ None
+        v5: voices-v5.json の声（新しい版の設定。tts._resolve_v5_voice の答え）。無ければ None
+
+    Raises:
+        Exception: 項目の形がおかしくて、確かめられない
+    """
+    if vd and vd["ref_wav"] and not Path(vd["ref_wav"]).is_file():
+        return "参照音声がありません (voices.json)"
+    if v5 is None:
+        return None
+    # v5 のタグの型 ("[warm]{}")。{} が [ ] の中にあると、合成は成功するのに、台詞が指示とみなされて無音になる。
+    # 全角のかっこも数える (v5 の本体は、全角を半角にそろえてから読む)。
+    poses = {"いつもの話し方": v5, **v5["pose_map"]}
+    for pose, control in poses.items():
+        if control.get("ref_wav") and not Path(control["ref_wav"]).is_file():
+            return f"参照音声がありません (voices-v5.json の {pose})"
+        before, mark, after = unicodedata.normalize("NFKC", control.get("tags", "{}")).partition("{}")
+        closed = all(part.count("[") == part.count("]") and part.count("<") == part.count(">") for part in (before, after))
+        if not mark or "{}" in after or not closed:
+            return f"タグの型には、かっこの外に {{}} が 1 つ要ります (voices-v5.json の {pose})"
+        if not isinstance(control.get("style", ""), str):
+            return f"話し方の説明が文字列ではありません (voices-v5.json の {pose})"
+        if not isinstance(control.get("base_style", True), bool):
+            return f"base_style は true か false です (voices-v5.json の {pose})"
+        lift = control.get("lift_db", 0)
+        # 上限 20 は、桁のまちがい (16 のつもりで 160) に気づくため。20 dB で 10 倍になる
+        if isinstance(lift, bool) or not isinstance(lift, (int, float)) or not 0 <= lift <= 20:
+            return f"lift_db は 0〜20 の数です (voices-v5.json の {pose})"
+    return None
+
+
 def _check_tts_config(
     report: Report, characters: list[Any], capture: _LogCapture | None = None, *, with_pipeline: bool = True,
 ) -> None:
@@ -1333,29 +1690,27 @@ def _check_tts_config(
     """
     if not _is_truthy(os.environ.get("L2_USE_REAL_TTS")):
         return
-    from .tts import _resolve_irodori_voice
+    from .tts import _resolve_irodori_voice, _resolve_v5_voice, irodori_versions
 
     for character in characters:
         name = f"tts-config/{character.slug}"
         required = character.slug in REQUIRED_CHARACTERS and with_pipeline
         if character.tts_provider == "irodori_vd":
             try:
-                voice = _resolve_irodori_voice(character.tts_voice)
+                v5 = _resolve_v5_voice(character.tts_voice)
+                # どちらのファイルにも声が無ければ、_resolve_irodori_voice が、理由の分かる例外を出す。
+                vd = None if irodori_versions(character.tts_voice) == ["v5"] else _resolve_irodori_voice(character.tts_voice)
+                problem = _irodori_voice_problem(vd, v5)
+            except FileNotFoundError as exc:
+                if capture is not None:
+                    capture.note_exception(name, exc)
+                problem = "声の設定がありません。L2_IRODORI_VOICES_V5_JSON か L2_IRODORI_VOICES_JSON を確かめてください"
             except Exception as exc:  # noqa: BLE001 - 壊れた JSON や形の違う JSON も、このキャラの行に留める
                 if capture is not None:
                     capture.note_exception(name, exc)
-                if isinstance(exc, FileNotFoundError):
-                    report.add(name, "FAIL", "voices.json がありません。L2_IRODORI_VOICES_JSON を確かめてください", required=required)
-                else:
-                    report.add(
-                        name, "FAIL",
-                        f"voice={character.tts_voice} を voices.json から読めません ({type(exc).__name__})",
-                        required=required,
-                    )
-                continue
-            ref_wav = voice.get("ref_wav")
-            if ref_wav and not Path(ref_wav).is_file():
-                report.add(name, "FAIL", f"voice={character.tts_voice} の参照音声がありません", required=required)
+                problem = f"設定を読めません ({type(exc).__name__})"
+            if problem is not None:
+                report.add(name, "FAIL", f"voice={character.tts_voice}: {problem}", required=required)
         elif character.tts_provider == "voicepeak":
             if shutil.which(os.environ.get("L2_TTS_VOICEPEAK_PATH", "voicepeak")) is None:
                 report.add(name, "FAIL", "voicepeak の実行ファイルがありません", required=required)
@@ -1454,8 +1809,23 @@ def _make_voice(character: Any) -> int:
         ).duration_ms
 
 
+def _running_irodori() -> str:
+    """動いている irodori サイドカーの版 ("v5" / "vd") を返す。分からなければ空文字。
+
+    つながらないときも空文字にする。つながらないことは、声を作る行 (tts-synth) が知らせる。
+    """
+    url = os.environ.get("L2_TTS_IRODORI_URL", "http://127.0.0.1:18080").rstrip("/")
+    try:
+        with urllib.request.urlopen(f"{url}/health", timeout=2.0) as response:  # noqa: S310 - 設定された URL のみ
+            return str(json.load(response)["models"][0])
+    except Exception:  # noqa: BLE001 - 届かない理由も、答えの形のちがいも問わない
+        return ""
+
+
 def _check_tts_synth(report: Report, characters: list[Any], capture: _LogCapture | None = None) -> None:
     """声の道を見張っているキャラの声を、1 人 1 回ずつ実際に作る。課金はなく、音は鳴らさない。
+
+    irodori は、動いている版も INFO で知らせる。その版の設定がない声は、作らずに FAIL にする。
 
     Args:
         report:     結果の記録先
@@ -1467,10 +1837,12 @@ def _check_tts_synth(report: Report, characters: list[Any], capture: _LogCapture
          1 回目を点検が引き受けるので、配信の最初の発話も待たされにくい。
     """
     from . import voice_paths
+    from .tts import irodori_versions
 
     if not _is_truthy(os.environ.get("L2_USE_REAL_TTS")):
         return
     misconfigured = {check.name for check in report.checks if check.status == "FAIL"}
+    running: str | None = None  # 動いている irodori の版。irodori の声を作る、最初の人のところで聞く
     # つながらないか、時間切れになった provider → 残りの人の行に出す理由。残りの人は試さない。
     # WHY 時間切れも: エンジンが固まっていると、1 人ずつ上限まで待ち、起動が 10 分以上待たされる。
     given_up: dict[str, str] = {}
@@ -1482,7 +1854,17 @@ def _check_tts_synth(report: Report, characters: list[Any], capture: _LogCapture
             if f"tts-config/{character.slug}" in misconfigured:
                 continue  # 作れない理由は、もう設定の行に出ている
             name = f"tts-synth/{character.slug}"
+            if provider == "irodori_vd" and running is None:
+                running = _running_irodori()
+                if running:
+                    report.add("tts-engine/irodori", "INFO", running)
             problem = given_up.get(provider)
+            # WHY ここで見る: サイドカーは 400 で断るが、画面の行には応答の本文を出さないので、理由が分からない。
+            if problem is None and provider == "irodori_vd" and running and running not in irodori_versions(character.tts_voice):
+                problem = (
+                    f"動いている irodori サイドカーは {running} ですが、voice={character.tts_voice} の {running} 用の設定がありません。"
+                    "設定を足すか、run_irodori_sidecar.ps1 の -Models で立て直してください"
+                )
             if problem is None:
                 started = time.monotonic()
                 try:
@@ -1796,16 +2178,22 @@ def _check_obs(report: Report, characters: list[Any]) -> None:
         report.add("obs", "WARN", "L2_OBS_WS_URL の形が不正です。OBS 連携は無効のまま起動します（値は表示しません）")
         return
 
-    obs.init_obs()
+    # 見張りは始めない。1 回つないで、下の finally で閉じるだけなので
+    obs.init_obs(watch=False)
     try:
         if obs._client is None:
             # init_obs は失敗を握りつぶし、host を含まない例外の型だけを WARNING のログに残す。
             report.add("obs", "WARN", "接続できません（理由は logs/preflight/ のログにあります）")
             return
-        missing = [
-            character.slug for character in characters
-            if obs._get_item_id(character.slug, f"{character.slug}_neutral") is None
-        ]
+        try:
+            missing = [
+                character.slug for character in characters
+                if obs._get_item_id(character.slug, f"{character.slug}_neutral") is None
+            ]
+        except Exception as exc:  # noqa: BLE001 - 途中で切れたか、OBS がまだ起動の途中。例外の型は場合による
+            report.add("obs", "WARN", f"接続できましたが、立ち絵を調べられませんでした ({type(exc).__name__})。"
+                                      "OBS の起動が終わっているか確かめて、もう一度点検してください")
+            return
         if missing:
             report.add("obs", "WARN", f"接続できましたが、立ち絵（<slug>_neutral）がありません: {', '.join(missing)}")
         else:
@@ -1859,6 +2247,7 @@ def run_static(
         providers = {"openai", "anthropic", "google"}
     run("import", _check_imports, providers, capture)
     run("key", _check_keys, providers, file_names)
+    run("access", _check_access, characters)
     run("flag", _check_flags, file_names)
     run("env/quoting", _check_env_quoting, file_names)
     run("flag/numeric", _check_numeric_env, characters)
@@ -1992,23 +2381,22 @@ def _validate_filler_answer(text: str) -> str | None:
     WHY: max_tokens で切れた JSON は本番の _parse_voicepeak_json を通らず、断片がそのまま読み上げの
          材料になる。一方、プレーンな文やコードブロック付きの JSON は本番でも読めるので通す。
     """
-    stripped = re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip())
-    if not re.match(r'\{\s*"', stripped):
+    from .tts import _read_answer_json
+
+    if not re.match(r'(?:```(?:json)?\s*)?\{\s*"', text.strip()):
         return None
-    try:
-        data = json.loads(stripped)
-    except ValueError:
-        return f"JSON として読めません (len={len(text)})"
-    # {" で始まるので data は必ず dict。null は本番の抽出器が空文字にするので、読み上げる本文がない。
-    response = data.get("response")
-    if not (isinstance(response, str) and response.strip()):
+    answer, problem = _read_answer_json(text)
+    if answer is None:
+        return f"JSON から本文を取り出せません ({problem})"
+    # null は本番の抽出器が空文字にするので、読み上げる本文がない。
+    if not (isinstance(answer["response"], str) and answer["response"].strip()):
         return "JSON に response がありません"
     return None
 
 
 def check_filler(report: Report, capture: _LogCapture, character: Any, *, required: bool) -> None:
     """キャラごとの filler の raw 経路を、本番と同じ prompt で確かめる。"""
-    from .filler import _build_filler_prompt, _call_filler_llm, is_filler_enabled
+    from .filler import _build_filler_prompt, _call_filler_llm, effective_filler_model, is_filler_enabled
 
     name = f"filler/{character.slug}"
     model = effective_filler_model(character)
@@ -2046,6 +2434,8 @@ def _api_kind(metadata: dict[str, Any]) -> str:
 
 def _summarize_agent_result(result: dict[str, Any]) -> dict[str, Any]:
     """agent.invoke の結果から、判定に使う値だけを取り出す。本文は長さしか残さない。"""
+    from .llm import finish_from_metadata
+
     structured = result.get("structured_response")
     response = getattr(structured, "response", None)
     if isinstance(structured, dict):
@@ -2072,7 +2462,7 @@ def _summarize_agent_result(result: dict[str, Any]) -> dict[str, Any]:
         "output_tokens": output_tokens,
         "steps": len(ai_messages),
         "tools": tools,
-        "finish": last_metadata.get("finish_reason") or last_metadata.get("stop_reason") or "",
+        "finish": finish_from_metadata(last_metadata) or "",
         "api": _api_kind(last_metadata),
     }
 
@@ -2718,7 +3108,7 @@ def _collab_problems(logs: list[str], target_slug: str) -> list[str]:
     elif any(re.search(r"""導入セリフ生成完了: \[\w+\] \[(?:\{|'|"|\])""", message) for message in logs):
         problems.append("導入セリフが list の repr です")
     if not any(f"Agent 実行完了 [character={target_slug}]" in message for message in logs):
-        # create_react_agent が消えると、ログなしでツールなしの call_llm へ落ちる。
+        # 道具が 1 つも読み込めないと、ログなしでツールなしの call_llm へ落ちる。
         problems.append("協働先が Agent を通っていません")
     if any("Agent 実行失敗" in message for message in logs):
         problems.append("Agent が失敗してフォールバックしました")

@@ -123,6 +123,65 @@ class TestRukaExcludedFromRouting:
         assert result.reason == "text_match"
 
 
+class TestOrdinaryWordsAreNotCalls:
+    """名前と同じ文字が入った、ふだんの言葉（桜、ミミズ、アルカリ）を、呼びかけの候補にしない。
+
+    WHY: 候補になると、「呼びかけか、言及か」を LLM が判定するまで気が抜けない。桜の場面が続くと、発話のたびに
+    判定が走り、まちがえた回に、呼んでいないさくらさんが返事をする。
+    """
+
+    @pytest.mark.parametrize("text", [
+        "桜が咲きました", "この桜、きれいですね", "桜花を覚えました", "さくら、すごいですね",
+        "釣りの餌はミミズです", "フクロウじゃなくてミミズクですね", "宝箱だと思ったらミミックでした",
+        "光るのはハワイミミイカです", "ミミックオクトパスは、まねが得意です",
+        "アルカリ性の熱水が出ています", "リアルカメラの映像です", "さくらインターネットのサーバーです",
+    ])
+    def test_ordinary_word_is_not_a_call(self, text):
+        assert route(text).reason == "default"
+
+    @pytest.mark.parametrize("text, speaker", [
+        ("さくらさん、桜が咲きましたよ", "sakura"),
+        ("桜さん、聞こえますか?", "sakura"),
+        ("おーい、さくらさーん", "sakura"),
+        ("お嬢様、枯れていた桜が一斉に花を開きましたよ", "mimi"),
+        ("ミミズがいます\nミミ様、見てください", "mimi"),
+        ("アルカ、アルカリ性って何ですか?", "aruka"),
+        ("アルカメンバーを紹介して", "aruka"),
+        ("アルカナイスです", "aruka"),
+        ("アルカリスナーの質問に答えて", "aruka"),
+        ("ミミズームして", "mimi"),
+    ])
+    def test_name_is_still_found_without_waiting_for_the_llm(self, text, speaker, monkeypatch):
+        """呼べば届く。ふだんの言葉が混ざっても、候補は 1 人のまま（2 人になると、相手を LLM が選ぶまで待つ）。"""
+        if speaker not in {c.slug for c in get_all_characters()}:
+            pytest.skip(f"{speaker} は登録にない (アルカを登録しない branch など)")
+        monkeypatch.setenv("L2_USE_LLM_ROUTER", "true")
+        with patch("lab_lounge.router._call_router_llm") as mock_llm:
+            result = route(text)
+        assert (result.speaker, result.reason) == (speaker, "text_match")
+        mock_llm.assert_not_called()
+
+    def test_fallback_does_not_pick_an_ordinary_word(self, monkeypatch):
+        """相手を選ぶ LLM が失敗したときも、「アルカリ」の中のアルカは選ばない。"""
+        monkeypatch.setenv("L2_USE_LLM_ROUTER", "true")
+        with patch("lab_lounge.router._call_router_llm", return_value=None):
+            result = route("お嬢様とちさめに、アルカリの話をします")
+        assert (result.speaker, result.reason) == ("mimi", "text_match")
+
+    def test_every_character_can_still_be_called(self):
+        """数えない言葉を足しても、呼ぶときの名前（wake_word と display_name）は、必ず候補になる。"""
+        for c in get_all_characters():
+            for name in filter(None, (c.wake_word, c.display_name)):
+                assert _find_all_matches(name, [c]) == [c], name
+
+    def test_llm_still_sees_every_name(self):
+        """判定の LLM に見せる名前は、減らさない（指示の文が変わると、判定の答えまで変わりうる）。"""
+        sakura = [c for c in get_all_characters() if c.slug == "sakura"]
+        with patch("lab_lounge.router._call_router_llm", return_value="none") as mock_llm:
+            _route_by_llm("テスト", sakura)
+        assert "- sakura: さくらさん, 八重笠さくら, さくら, 桜さん, 桜\n" in mock_llm.call_args.args[1]
+
+
 class TestFindAllMatches:
     """_find_all_matches のユニットテスト。"""
 
@@ -173,7 +232,7 @@ class TestLLMRouter:
 
         mock_openai = MagicMock()
         mock_client = MagicMock()
-        mock_openai.OpenAI.return_value = mock_client
+        mock_openai.OpenAI.return_value.__enter__.return_value = mock_client
         mock_client.chat.completions.create.return_value = self._mock_completion("chisame")
 
         with patch.dict("sys.modules", {"openai": mock_openai}):
@@ -193,7 +252,7 @@ class TestLLMRouter:
 
         mock_openai = MagicMock()
         mock_client = MagicMock()
-        mock_openai.OpenAI.return_value = mock_client
+        mock_openai.OpenAI.return_value.__enter__.return_value = mock_client
         mock_client.chat.completions.create.return_value = self._mock_completion("unknown")
 
         with patch.dict("sys.modules", {"openai": mock_openai}):
@@ -209,7 +268,7 @@ class TestLLMRouter:
 
         mock_openai = MagicMock()
         mock_client = MagicMock()
-        mock_openai.OpenAI.return_value = mock_client
+        mock_openai.OpenAI.return_value.__enter__.return_value = mock_client
         mock_client.chat.completions.create.side_effect = RuntimeError("API error")
 
         with patch.dict("sys.modules", {"openai": mock_openai}):
@@ -226,7 +285,7 @@ class TestLLMRouter:
 
         mock_openai = MagicMock()
         mock_client = MagicMock()
-        mock_openai.OpenAI.return_value = mock_client
+        mock_openai.OpenAI.return_value.__enter__.return_value = mock_client
         mock_client.chat.completions.create.return_value = self._mock_completion("none")
 
         with patch.dict("sys.modules", {"openai": mock_openai}):
@@ -243,7 +302,7 @@ class TestLLMRouter:
 
         mock_openai = MagicMock()
         mock_client = MagicMock()
-        mock_openai.OpenAI.return_value = mock_client
+        mock_openai.OpenAI.return_value.__enter__.return_value = mock_client
         mock_client.chat.completions.create.return_value = self._mock_completion("none")
 
         with patch.dict("sys.modules", {"openai": mock_openai}):
@@ -254,6 +313,26 @@ class TestLLMRouter:
         system_msg = next(m for m in messages if m["role"] == "system")
         assert "none" in system_msg["content"]
         assert "呼びかけが存在しない" in system_msg["content"]
+
+
+    @pytest.mark.parametrize(("answer", "expected"), [
+        ("chisame\n\n**理由**: ミミ様は話題に出ただけで", "chisame"),
+        ("**mimi**", "mimi"),
+        ("mimi。", "mimi"),
+        ("none\n\n**理由**: chisame は引用されているだけで", "none"),
+    ])
+    def test_answer_followed_by_a_reason_is_read(self, answer, expected):
+        """理由を続けた答えも、先頭の 1 語で読む。理由の文に出る別の名前は拾わない。"""
+        candidates = [c for c in get_all_characters() if c.slug in ("mimi", "chisame")]
+        with patch("lab_lounge.router._call_router_llm", return_value=answer):
+            result = _route_by_llm("ミミ様の話、ちさめさんはどう思う？", candidates)
+        assert (result if isinstance(result, str) else result.slug) == expected
+
+    def test_answer_starting_with_an_explanation_is_not_read(self):
+        """先頭が答えでなければ、後ろに名前があっても読まない（None。名前の一致で決める道へ落ちる）。"""
+        candidates = [c for c in get_all_characters() if c.slug in ("mimi", "chisame")]
+        with patch("lab_lounge.router._call_router_llm", return_value="この発話は mimi への呼びかけ"):
+            assert _route_by_llm("テスト", candidates) is None
 
 
 class TestHybridRouting:
@@ -411,6 +490,28 @@ class TestCheckIntent:
             result = check_intent("テスト", "mimi")
         assert result.intent == "unknown"
         assert result.target_slug == "mimi"
+
+    @pytest.mark.parametrize(("answer", "expected"), [
+        ("mention\n\n**理由**: 第三者に説明しているだけで、callout ではない", "mention"),
+        ("callout\n\n**理由**: 直接質問している", "callout"),
+        ("**mention**", "mention"),
+        ("mention。", "mention"),
+        ("「callout」", "callout"),
+        ("この発話は mention", "unknown"),
+        ("calloutではなくmention", "unknown"),
+    ])
+    def test_reads_the_first_word_of_the_answer(self, answer, expected):
+        """理由を続けた答えも、先頭の 1 語で読む。先頭が答えでなければ、これまでどおり unknown。
+
+        WHY 効くか: unknown は呼びかけとして通るので、「mention」に理由が付いただけで読めなくなると、名前が出ただけの
+             キャラが答え始めてしまう。
+        """
+        from lab_lounge.router import check_intent
+        with patch("lab_lounge.router._call_router_llm", return_value=answer):
+            result = check_intent("ミミ様の仕組みは、すごいですね", "mimi")
+        assert result.intent == expected
+        assert result.target_slug == "mimi"
+        assert result.confidence == (0.0 if expected == "unknown" else 1.0)
 
     def test_uses_env_model(self, monkeypatch):
         """L2_INTENT_GATE_MODEL が _call_router_llm に渡される。"""
@@ -807,6 +908,23 @@ class TestCheckApproval:
         with patch("lab_lounge.router._call_router_llm", return_value="maybe"):
             result = check_approval("テスト", ["mimi"])
         assert result is None
+
+    @pytest.mark.parametrize(("answer", "expected"), [
+        ("granted:mimi\n\n**理由**: 発話を促している", (True, "mimi")),
+        ("denied:mimi\n\n**理由**: granted:chisame ではない", (False, "mimi")),
+        ("**granted:mimi**", (True, "mimi")),
+        ("granted: mimi", (True, "mimi")),
+        ("granted : mimi\n理由: 促している", (True, "mimi")),
+        ("none\n\n**理由**: granted:mimi とは言えない", None),
+        ("none: 別の話題", None),
+        ("この発話は granted:mimi", None),
+        ("granted", None),
+    ])
+    def test_reads_the_first_word_of_the_answer(self, answer, expected):
+        """理由を続けた答えも、先頭の 1 語で読む。理由の文の中の granted / denied は拾わない。"""
+        with patch("lab_lounge.router._call_router_llm", return_value=answer):
+            result = check_approval("ミミ、どうぞ", ["mimi", "chisame"])
+        assert (result and (result.granted, result.target_slug)) == expected
 
     def test_returns_none_when_candidates_empty(self):
         """candidate_slugs が空なら LLM 呼ばずに None。"""

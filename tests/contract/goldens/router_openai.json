@@ -35,8 +35,7 @@
           "role": "user"
         }
       ],
-      "model": "gpt-5.4-mini",
-      "temperature": 0
+      "model": "gpt-5.4-mini"
     }
   }
 ]

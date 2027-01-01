@@ -121,6 +121,34 @@ def test_new_models_reject_what_the_real_api_rejects(fake_llm, extra, sonnet_55,
             assert reply["error"]["message"].startswith(expected), (model, reply)
 
 
+_TOOLS = {"tools": [{"type": "function", "function": {"name": "t", "parameters": {"type": "object"}}}]}
+
+
+@pytest.mark.parametrize("path, model, extra, expected", [
+    ("/v1/chat/completions", "gpt-6.2-sol", {"reasoning_effort": "low"}, 200),
+    ("/v1/chat/completions", "gpt-6.2-sol", {"reasoning_effort": "none"}, 400),
+    ("/v1/chat/completions", "gpt-6.2-sol", {"reasoning_effort": "low", **_TOOLS}, 400),
+    ("/v1/chat/completions", "gpt-6-luna", {"reasoning_effort": "none", **_TOOLS}, 200),
+    ("/v1/chat/completions", "gpt-6-luna", _TOOLS, 400),
+    ("/v1/chat/completions", "gpt-5.5", {"reasoning_effort": "none", **_TOOLS}, 200),
+    ("/v1/responses", "gpt-6.3-astra", {"reasoning": {"effort": "none"}}, 400),
+    ("/v1/responses", "gpt-6.3-astra", {"reasoning": {"effort": "low"}, **_TOOLS}, 200),
+    ("/v1beta/models/gemini-4-neon:generateContent", None,
+     {"generationConfig": {"thinkingConfig": {"thinking_level": "MINIMAL"}}}, 400),
+    ("/v1beta/models/gemini-4-neon:generateContent", None,
+     {"generationConfig": {"thinkingConfig": {"thinkingLevel": "low"}}}, 200),
+    ("/v1beta/models/gemini-helium:generateContent", None,
+     {"generationConfig": {"thinkingConfig": {"thinkingLevel": "minimal"}}}, 200),
+])
+def test_openai_and_gemini_rules_follow_the_documents(fake_llm, path, model, extra, expected):
+    """受け付けない考える量と、Chat Completions での道具だけが 400 になる（どれも公式の資料から）。"""
+    body = {"contents": [{"role": "user", "parts": [{"text": "hi"}]}]} if model is None else {"model": model}
+    if path.endswith("/completions"):
+        body["messages"] = [{"role": "user", "content": "hi"}]
+
+    assert _post(fake_llm.url, path, {**body, **extra}, {}) == expected
+
+
 def test_ok_answers_the_anthropic_output_format_with_required_values(fake_llm):
     """output_config.format（json_schema）の要求には、必須の項目だけの JSON の本文で答える。"""
     fake_llm.scene("anthropic", "ok", text="こんにちは")
@@ -146,6 +174,19 @@ def test_schema_enforcement_failed_scene_is_only_for_models_that_return_it(fake_
     assert _anthropic_reply(fake_llm, "claude-sonnet-5-5")[0] == 500
     assert len(fake_llm.errors) == 1 and "返さないモデル" in fake_llm.errors[0]
     fake_llm.errors.clear()  # このテストは失敗を起こす側
+
+
+def test_tool_calls_scene_lists_the_calls_in_one_reply(fake_llm):
+    """道具の呼び出しを、書いた順に 1 つの応答へ並べる。id は呼び出しごとに違う。"""
+    fake_llm.scene("anthropic", "tool_calls", calls=[("search", {"q": "a"}), ("ask", {"q": "b"})])
+
+    status, reply = _anthropic_reply(fake_llm, "claude-a")
+
+    assert (status, reply["stop_reason"]) == (200, "tool_use")
+    assert [(b["type"], b["name"], b["input"]) for b in reply["content"]] == [
+        ("tool_use", "search", {"q": "a"}), ("tool_use", "ask", {"q": "b"}),
+    ]
+    assert len({b["id"] for b in reply["content"]}) == 2
 
 
 def test_script_replies_in_order_then_falls_back_to_scene(fake_llm):

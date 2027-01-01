@@ -5,9 +5,12 @@ Sprint Axis D Block 1: OBS セリフテロップ表示
 worker が speaking / done の bubble.update を正しいタイミングで publish することを検証。
 """
 
+import logging
 import queue
+import sys
 import threading
 import time
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
@@ -1277,6 +1280,30 @@ class TestCreateReplayRunnerAndCallbacks:
         for cb in result:
             assert callable(cb), f"factory の return 要素が callable ではない: {cb}"
 
+    @pytest.mark.parametrize("value, pause", [(None, 1.5), ("0.4", 0.4)])
+    def test_only_a_hand_raised_during_an_answer_waits_before_speaking(self, monkeypatch, value, pause):
+        """答えの途中で挙がった手の一言は、答えのあとに間を置いて鳴らす。だれも話していないときは、すぐに鳴らす。"""
+        from lab_lounge import run_loop
+
+        monkeypatch.delenv("L2_HANDRAISE_RESPONDING_PADDING_SEC", raising=False)
+        if value is not None:
+            monkeypatch.setenv("L2_HANDRAISE_RESPONDING_PADDING_SEC", value)
+        played = []
+        monkeypatch.setattr(
+            run_loop, "_spawn_handraise_phrase_playback",
+            lambda slug, path, padding_sec=0.0: played.append((slug, padding_sec)),
+        )
+        on_started, on_released, _, _ = run_loop._create_replay_runner_and_callbacks(
+            session_stream_id="s1", session_id_root="ses1", stream_context=None,
+        )
+        phrase = Path("hand.wav")
+
+        on_started("mimi", phrase, False)
+        on_started("sakura", phrase, True)  # 答えの途中。まだ鳴らさない
+        on_released("sakura", phrase)
+
+        assert played == [("mimi", 0.0), ("sakura", pause)]
+
     def test_on_handraise_close_is_no_op(self, caplog):
         """on_handraise_close は no-op (= 案 R では cancel 不要)。
 
@@ -1443,6 +1470,97 @@ class TestDegradedPublisher:
         publisher = run_loop_mod._make_degraded_publisher("stream-1", "session-1")
         with pytest.raises(ValueError):
             publisher("bubble.update", {})
+
+
+class TestPreloadAnthropic:
+    """起動のときに、Anthropic の SDK を先に読み込む (最初の発話の判定を、読み込みの分だけ遅らせない)。"""
+
+    def test_the_sdk_is_loaded_before_the_microphone_opens(self, monkeypatch):
+        from lab_lounge import run_loop as run_loop_mod
+
+        order: list[str] = []
+
+        def open_microphone(**_kwargs):
+            order.append("マイク")
+            raise RuntimeError("順番を見れば足りるので、ここで止める")
+
+        monkeypatch.setattr(run_loop_mod, "_preload_anthropic", lambda: order.append("SDK"))
+        monkeypatch.setattr(run_loop_mod, "_init_listener", open_microphone)
+        with pytest.raises(RuntimeError, match="順番を見れば足りる"):
+            run_loop_mod.run_loop(max_turns=0)
+
+        assert order == ["SDK", "マイク"]
+
+    @pytest.mark.parametrize(
+        "key, installed, expected",
+        [
+            ("dummy-not-a-real-key", True, "読み込みました"),
+            ("dummy-not-a-real-key", False, "読み込めません"),
+            ("", False, ""),
+            (None, False, ""),
+        ],
+    )
+    def test_it_needs_a_key_and_never_stops_the_start(self, monkeypatch, caplog, key, installed, expected):
+        """鍵が無ければ読まない (WARNING も出さない)。鍵があってパッケージが無ければ、WARNING だけで続ける。"""
+        from lab_lounge import run_loop as run_loop_mod
+
+        if key is not None:
+            monkeypatch.setenv("ANTHROPIC_API_KEY", key)
+        if not installed:
+            monkeypatch.setitem(sys.modules, "anthropic", None)  # import すると ImportError になる
+        with caplog.at_level(logging.INFO, logger="lab_lounge.run_loop"):
+            run_loop_mod._preload_anthropic()
+
+        lines = [r.getMessage() for r in caplog.records]
+        assert len(lines) == (1 if expected else 0) and all(expected in line for line in lines), lines
+
+
+class TestPreloadStt:
+    """起動のときに、手元の文字起こしのモデルを読む。どの設定で読むかは、聞き方で決まる。"""
+
+    def test_it_is_loaded_before_the_microphone_opens(self, monkeypatch):
+        from lab_lounge import run_loop as run_loop_mod
+        from lab_lounge.wake_word import BackgroundContinuousListener
+
+        order: list = []
+
+        def open_microphone(self, **_kwargs):
+            order.append("マイク")
+            raise RuntimeError("順番を見れば足りるので、ここで止める")
+
+        monkeypatch.setattr(BackgroundContinuousListener, "start", open_microphone)
+        monkeypatch.setattr(run_loop_mod, "publish", lambda event: None)
+        monkeypatch.setattr(run_loop_mod, "warm_up_stt", lambda provider, **kwargs: order.append(provider))
+        with pytest.raises(RuntimeError, match="順番を見れば足りる"):
+            run_loop_mod.run_loop(max_turns=0, wake_backend="bg-continuous", stt_provider="faster-whisper")
+
+        assert order == ["faster-whisper", "マイク"]
+
+    @pytest.mark.parametrize("backend, env, expected", [
+        ("speech", {}, [("faster-whisper", {})]),
+        ("continuous", {}, [("faster-whisper", {})]),
+        ("bg-continuous", {"L2_STT_PROVIDER": "openai"}, [("faster-whisper", {})]),
+        # 録音した後で書き起こす聞き方は、環境変数の設定で読む
+        ("keyboard", {}, []),
+        ("porcupine", {"L2_USE_REAL_STT": "true"}, [("openai", {"model": None})]),
+        (
+            "keyboard",
+            {"L2_USE_REAL_STT": "true", "L2_STT_PROVIDER": "faster-whisper", "L2_STT_MODEL": "small"},
+            [("faster-whisper", {"model": "small"})],
+        ),
+        ("sherpa", {"L2_USE_REAL_STT": "true"}, []),
+    ])
+    def test_it_follows_the_settings_the_backend_uses(self, monkeypatch, backend, env, expected):
+        from lab_lounge import run_loop as run_loop_mod
+
+        calls: list = []
+        monkeypatch.setattr(run_loop_mod, "warm_up_stt", lambda provider, **kwargs: calls.append((provider, kwargs)))
+        for key, value in env.items():
+            monkeypatch.setenv(key, value)
+
+        run_loop_mod._preload_stt(backend, "faster-whisper")
+
+        assert calls == expected
 
 
 class TestLeftoverBandsAtStart:

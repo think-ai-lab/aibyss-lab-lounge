@@ -32,6 +32,8 @@ import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, replace
 
+from .llm import open_openai
+
 logger = logging.getLogger(__name__)
 
 EMBEDDING_MODEL = "text-embedding-3-small"
@@ -181,15 +183,15 @@ def _embed(text: str) -> list[float]:
     OPENAI_API_KEY 環境変数が必要。
     """
     try:
-        from openai import OpenAI
+        import openai  # noqa: F401  (入っているかを先に確かめる。クライアントは open_openai が作る)
     except ImportError as exc:
         raise ImportError(
             "openai が必要です。"
             " uv add --optional rag openai でインストールしてください。"
         ) from exc
 
-    client = OpenAI()
-    response = client.embeddings.create(input=text, model=EMBEDDING_MODEL)
+    with open_openai() as client:
+        response = client.embeddings.create(input=text, model=EMBEDDING_MODEL)
     return response.data[0].embedding
 
 

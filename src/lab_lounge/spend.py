@@ -62,6 +62,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, NoReturn
 
+from . import llm_routes
+
 # ─── 定数 ─────────────────────────────────────────────────────────
 
 EXIT_OK = 0
@@ -81,6 +83,10 @@ DEFAULT_ASSUMED_MAX_OUTPUT = 8192
 # WHY 2: 日本語の UTF-8 は 1 文字 3 bytes で、だいたい 1〜1.5 文字が 1 token。英語は 4 文字が 1 token 前後。
 #     どちらでも bytes/2 は実際より多い側に出るので、上限の判定が甘くならない。
 _BYTES_PER_TOKEN_ESTIMATE = 2
+
+# Azure が、断っても料金を取る HTTP の番号。400 は内容の検査で止めたとき、408 は時間切れ。どちらも、送った文を読んだ分が
+# かかる（公式の FAQ、2026-12-30 に確認: https://learn.microsoft.com/en-us/azure/foundry-classic/openai/faq ）。
+_AZURE_CHARGED_ERRORS = (400, 408)
 
 # 2xx の応答がこの回数続いて、usage を 1 件も拾えていなければ、次を送る前に止める。
 _ZERO_USAGE_LIMIT = 3
@@ -152,7 +158,8 @@ class Rate:
         input:          キャッシュに当たらない入力
         output:         出力（reasoning / thinking も出力として数える）
         cache_read:     キャッシュから読んだ入力
-        cache_write_5m: キャッシュへ書いた入力（5 分）。None なら書き込みの課金がない（入力の単価で数える）
+        cache_write_5m: キャッシュへ書いた入力（Anthropic の 5 分、OpenAI の 30 分）。None なら書き込みの課金がない
+                        （入力の単価で数える）
         cache_write_1h: キャッシュへ書いた入力（1 時間）。None なら cache_write_5m と同じに数える
     """
 
@@ -175,6 +182,8 @@ class Price:
         long_rate:       長い入力の価格帯。無ければ None
         long_over_tokens: 入力（キャッシュを含む）がこれを超えると long_rate
         note:            条件の補足（音声の入力は別の単価、など）
+        retires_on:      提供元が発表した終了日（YYYY-MM-DD）。発表がなければ空。
+                         「この日より前には終わらない」という日は終了日ではないので、note に書く
     """
 
     provider: str
@@ -184,6 +193,7 @@ class Price:
     long_rate: Rate | None = None
     long_over_tokens: int | None = None
     note: str = ""
+    retires_on: str = ""
 
     def rate_for(self, prompt_tokens: int) -> Rate:
         """入力の tokens（キャッシュを含む）に応じた価格帯を返す。"""
@@ -195,8 +205,15 @@ class Price:
 _ANTHROPIC_SOURCE = "https://platform.claude.com/docs/en/about-claude/pricing"
 _OPENAI_SOURCE = "https://developers.openai.com/api/docs/pricing"
 _GOOGLE_SOURCE = "https://ai.google.dev/gemini-api/docs/pricing"
+_GEMINI_CACHE_WRITE_NOTE = (
+    "2027-01-12 から、キャッシュへ書いた分に入力の 1.25 倍がかかる（https://aistudio.google.com/docs/caching）。"
+    "ここではまだ数えていないので、その日からは少なめに出る"
+)
 
 # 公式の価格表で確かめた単価（標準の層、グローバルの経路）。確かめられない値は入れない。
+# Azure から呼ぶ GPT（llm_routes.py）も、この単価で数える。デプロイの種類が Global Standard なら、OpenAI へ直接つなぐ
+# ときと同じ額（2026-12-30 に、Azure の公開の価格の API で gpt-6.2-sol、gpt-6.1-terra、gpt-6-luna、gpt-5.4-mini、
+# gpt-5.4-nano を確かめた）。Data Zone は 1〜2 割高いが、要求からは種類が分からないので、少なめに出る。
 # 表にないモデルは流さない（UnpricedModel）。一時的な上書きは --price で渡し、支出の記録に残す。
 # WHY 支出の上限はこの表に依る: 表がずれると上限の判定もずれる。実際の請求は、各社の管理画面で確かめる。
 PRICES: dict[str, Price] = {
@@ -205,7 +222,8 @@ PRICES: dict[str, Price] = {
     ),
     "claude-sonnet-4-6": Price(
         "anthropic", Rate(3.00, 15.00, 0.30, 3.75, 6.00), _ANTHROPIC_SOURCE, "2026-11-16",
-        note="1M の文脈まで同じ単価",
+        note="1M の文脈まで同じ単価。早くても 2027-02-17 まではある"
+             "（https://platform.claude.com/docs/en/about-claude/model-deprecations）",
     ),
     "claude-sonnet-5-5": Price(
         "anthropic", Rate(2.00, 10.00, 0.10, 2.50, 4.00), _ANTHROPIC_SOURCE, "2026-12-24",
@@ -223,8 +241,29 @@ PRICES: dict[str, Price] = {
         "openai", Rate(5.00, 30.00, 0.50), _OPENAI_SOURCE, "2026-11-16",
         long_rate=Rate(10.00, 45.00, 1.00), long_over_tokens=272_000,
     ),
+    # GPT-6 の世代は、覚えさせた分（30 分）に入力の 1.25 倍がかかる。覚えさせる印は送らなくても、自動で書かれる。
+    "gpt-6.3-astra": Price(
+        "openai", Rate(8.00, 40.00, 0.40, 10.00), _OPENAI_SOURCE, "2026-12-27",
+        long_rate=Rate(16.00, 60.00, 0.80, 20.00), long_over_tokens=272_000,
+    ),
+    "gpt-6.2-sol": Price(
+        "openai", Rate(2.00, 10.00, 0.10, 2.50), _OPENAI_SOURCE, "2026-12-27",
+        long_rate=Rate(4.00, 15.00, 0.20, 5.00), long_over_tokens=272_000,
+    ),
+    "gpt-6.1-terra": Price(
+        "openai", Rate(1.00, 5.00, 0.05, 1.25), _OPENAI_SOURCE, "2026-12-27",
+        long_rate=Rate(2.00, 7.50, 0.10, 2.50), long_over_tokens=272_000,
+    ),
+    "gpt-6-luna": Price(
+        "openai", Rate(0.10, 0.50, 0.01, 0.125), _OPENAI_SOURCE, "2026-12-27",
+        long_rate=Rate(0.20, 0.75, 0.02, 0.25), long_over_tokens=272_000,
+    ),
     "gpt-5.4-mini": Price("openai", Rate(0.75, 4.50, 0.075), _OPENAI_SOURCE, "2026-11-16"),
-    "gpt-5.4-nano": Price("openai", Rate(0.20, 1.25, 0.02), _OPENAI_SOURCE, "2026-11-16"),
+    "gpt-5.4-nano": Price(
+        "openai", Rate(0.20, 1.25, 0.02), _OPENAI_SOURCE, "2026-11-16",
+        note="後継の案内は gpt-6-luna（https://developers.openai.com/api/docs/deprecations）",
+        retires_on="2027-04-01",
+    ),
     "gemini-3.1-pro-preview": Price(
         "google", Rate(2.00, 12.00, 0.20), _GOOGLE_SOURCE, "2026-11-16",
         long_rate=Rate(4.00, 18.00, 0.40), long_over_tokens=200_000,
@@ -232,7 +271,19 @@ PRICES: dict[str, Price] = {
     ),
     "gemini-3.1-flash-lite": Price(
         "google", Rate(0.25, 1.50, 0.025), _GOOGLE_SOURCE, "2026-11-16",
-        note="テキストの単価。音声の入力は別（L2 は送らない）",
+        note="テキストの単価。音声の入力は別（L2 は送らない）。後継の案内は gemini-3.5-flash-lite"
+             "（https://aistudio.google.com/docs/deprecations）",
+        retires_on="2027-05-07",
+    ),
+    "gemini-4-neon": Price(
+        "google", Rate(3.00, 15.00, 0.15), _GOOGLE_SOURCE, "2026-12-27", note=_GEMINI_CACHE_WRITE_NOTE,
+    ),
+    "gemini-helium": Price(
+        "google", Rate(1.50, 7.50, 0.075), _GOOGLE_SOURCE, "2026-12-27", note=_GEMINI_CACHE_WRITE_NOTE,
+    ),
+    "gemini-3.5-flash-lite": Price(
+        "google", Rate(0.30, 2.50, 0.03), _GOOGLE_SOURCE, "2026-12-27",
+        note="キャッシュの保管料（時間あたり）は含まない。明示のキャッシュは使っていない",
     ),
 }
 
@@ -287,7 +338,7 @@ class Usage:
         output:         出力（reasoning を含む）
         reasoning:      出力のうちの reasoning / thinking（記録だけ。金額は output で数える）
         cache_read:     キャッシュから読んだ入力
-        cache_write_5m: キャッシュへ書いた入力（5 分）
+        cache_write_5m: キャッシュへ書いた入力（Anthropic の 5 分、OpenAI の 30 分）
         cache_write_1h: キャッシュへ書いた入力（1 時間）
     """
 
@@ -320,7 +371,8 @@ def normalize_usage(provider: str, raw: dict[str, Any]) -> Usage | None:
 
     3 社で「入力」の意味が違うので、ここでそろえる:
         - Anthropic: input_tokens はキャッシュの読み書きを含まない
-        - OpenAI:    prompt_tokens / input_tokens はキャッシュの読みを含む（cached_tokens を引く）。
+        - OpenAI:    prompt_tokens / input_tokens はキャッシュの読み書きを含む（cached_tokens と、GPT-6 の世代から
+                     付いた cache_write_tokens を引く。公式の見本の計算と同じ）。
                      completion_tokens / output_tokens は reasoning を含む
         - Gemini:    promptTokenCount はキャッシュの読みを含む。candidatesTokenCount は thoughts を含まないので足す。
                      道具の結果の入力（toolUsePromptTokenCount）は入力に足す
@@ -337,16 +389,18 @@ def normalize_usage(provider: str, raw: dict[str, Any]) -> Usage | None:
     if provider == "openai":
         if "prompt_tokens" in raw or "completion_tokens" in raw:  # Chat Completions
             prompt, out = _int(raw.get("prompt_tokens")), _int(raw.get("completion_tokens"))
-            cached = _int(_sub(raw, "prompt_tokens_details").get("cached_tokens"))
+            details = _sub(raw, "prompt_tokens_details")
             reasoning = _int(_sub(raw, "completion_tokens_details").get("reasoning_tokens"))
         elif "input_tokens" in raw or "output_tokens" in raw:  # Responses
             prompt, out = _int(raw.get("input_tokens")), _int(raw.get("output_tokens"))
-            cached = _int(_sub(raw, "input_tokens_details").get("cached_tokens"))
+            details = _sub(raw, "input_tokens_details")
             reasoning = _int(_sub(raw, "output_tokens_details").get("reasoning_tokens"))
         else:
             return None
-        cached = min(cached, prompt)
-        return Usage(input=prompt - cached, output=out, reasoning=reasoning, cache_read=cached)
+        cached = min(_int(details.get("cached_tokens")), prompt)
+        written = min(_int(details.get("cache_write_tokens")), prompt - cached)
+        return Usage(input=prompt - cached - written, output=out, reasoning=reasoning,
+                     cache_read=cached, cache_write_5m=written)
     if provider == "google":
         if "promptTokenCount" not in raw and "candidatesTokenCount" not in raw:
             return None
@@ -665,12 +719,16 @@ class MeterStats:
 
 @dataclass
 class _Call:
-    """送る前に決めた、1 呼び出しの情報。本文は持たない。"""
+    """送る前に決めた、1 呼び出しの情報。本文は持たない。
+
+    refused_usd は、宛先が断っても料金を取るとき（Azure）の、読む分の多めの見積もり。取らない宛先なら 0。
+    """
 
     provider: str
     model: str
     price: Price | None
     reserved: float
+    refused_usd: float = 0.0
     selftest_key: str | None = None
     settled: bool = False
     lock: threading.Lock = field(default_factory=threading.Lock)
@@ -727,13 +785,13 @@ def last_call() -> dict[str, Any] | None:
 
 
 def _classify(request: Any) -> tuple[str, str | None, bool] | None:
-    """要求が 3 社の生成の API かどうかを見る。
+    """要求が 3 社の生成の API かどうかを見る。GPT を Azure から呼ぶ要求も、OpenAI と同じ道の終わりで見分ける。
 
     Returns:
         (provider, 道から読んだモデル名, stream を頼んだか)。生成の API でなければ None
 
     Raises:
-        UnpricedModel: 3 社のホストへの、知らない道の POST（数えられないので送らない）
+        UnpricedModel: 3 社と Azure のホストへの、知らない道の POST（数えられないので送らない）
     """
     if str(request.method).upper() != "POST":
         return None
@@ -746,8 +804,9 @@ def _classify(request: Any) -> tuple[str, str | None, bool] | None:
     if path.endswith("/chat/completions") or path.endswith("/responses"):
         return "openai", None, False
     host = (request.url.host or "").lower()
-    if host in _PROVIDER_HOSTS:
-        raise UnpricedModel(f"{_PROVIDER_HOSTS[host]} の、数え方を知らない道へは送りません")
+    provider = "Azure" if llm_routes.is_azure_host(host) else _PROVIDER_HOSTS.get(host)
+    if provider:
+        raise UnpricedModel(f"{provider} の、数え方を知らない道へは送りません")
     return None
 
 
@@ -777,7 +836,8 @@ class UsageMeter:
         - 2xx が続いたのに usage を 1 件も拾えていなければ UsageCaptureLost
     受けた後:
         - usage を読めたら、その金額で記録する
-        - 2xx 以外で usage が無ければ 0 円（各社とも失敗した要求は課金しない）
+        - 2xx 以外で usage が無ければ 0 円（各社とも失敗した要求は課金しない）。ただし Azure の 400 と 408 は、読む分が
+          かかるので、入力だけの見積もりで記録する（tokens の数は返らない）
         - 2xx で usage を読めない、送信の例外、stream を最後まで読まずに閉じた、は見積もりの金額で記録する
           （WHY: 実際に課金されたかが分からないので、多い側で数えて上限を甘くしない）
 
@@ -984,7 +1044,8 @@ class UsageMeter:
             self._pending += estimate
             self.stats.sent += 1
             self.stats.bump(provider, "sent")
-            call = _Call(provider, model, price, estimate)
+            refused = estimate_usd(price, size, 0) if llm_routes.is_azure_host(request.url.host or "") else 0.0
+            call = _Call(provider, model, price, estimate, refused_usd=refused)
             self._inflight[id(call)] = call
         return call
 
@@ -1006,7 +1067,8 @@ class UsageMeter:
             status, usd = "usage", cost_usd(call.price, usage)
         elif status in ("response", "stream_unfinished") and http_status is not None \
                 and not 200 <= http_status < 300:
-            status, usd = "http_error", 0.0
+            # WHY 形の誤りの 400 も同じに数える: 本文を読んで見分けるより、上限の側では多めに出るほうが安全。
+            status, usd = "http_error", call.refused_usd if http_status in _AZURE_CHARGED_ERRORS else 0.0
         else:
             status = "no_usage" if status == "response" else status
             usd = call.reserved

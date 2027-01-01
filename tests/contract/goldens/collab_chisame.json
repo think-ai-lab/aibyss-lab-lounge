@@ -1,0 +1,184 @@
+[
+  {
+    "path": "/v1beta/models/gemini-helium:generateContent",
+    "header_names": [
+      "accept",
+      "accept-encoding",
+      "connection",
+      "content-length",
+      "content-type",
+      "host",
+      "user-agent",
+      "x-goog-api-client",
+      "x-goog-api-key",
+      "x-server-timeout"
+    ],
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "contents": [
+        {
+          "parts": [
+            {
+              "text": "<str>"
+            }
+          ],
+          "role": "user"
+        }
+      ],
+      "generationConfig": {
+        "candidateCount": 1,
+        "maxOutputTokens": 4096,
+        "thinkingConfig": {
+          "thinking_level": "<str>"
+        }
+      },
+      "safetySettings": [],
+      "systemInstruction": {
+        "parts": [
+          {
+            "text": "<str>"
+          }
+        ]
+      },
+      "tools": [
+        {
+          "functionDeclarations": [
+            {
+              "description": "<str>",
+              "name": "web_search_tool",
+              "parameters": {
+                "properties": {
+                  "query": {
+                    "type": "STRING"
+                  },
+                  "time_range": {
+                    "description": "<str>",
+                    "enum": [
+                      "day",
+                      "week",
+                      "month",
+                      "year"
+                    ],
+                    "nullable": true,
+                    "type": "STRING"
+                  }
+                },
+                "required": [
+                  "query"
+                ],
+                "type": "OBJECT"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "path": "/v1beta/models/gemini-helium:generateContent",
+    "header_names": [
+      "accept",
+      "accept-encoding",
+      "connection",
+      "content-length",
+      "content-type",
+      "host",
+      "user-agent",
+      "x-goog-api-client",
+      "x-goog-api-key",
+      "x-server-timeout"
+    ],
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "contents": [
+        {
+          "parts": [
+            {
+              "text": "<str>"
+            }
+          ],
+          "role": "user"
+        },
+        {
+          "parts": [
+            {
+              "functionCall": {
+                "args": {
+                  "query": "<str>",
+                  "time_range": "<str>"
+                },
+                "name": "web_search_tool"
+              },
+              "thoughtSignature": "<str>"
+            }
+          ],
+          "role": "model"
+        },
+        {
+          "parts": [
+            {
+              "functionResponse": {
+                "name": "web_search_tool",
+                "response": {
+                  "output": "<str>"
+                }
+              }
+            }
+          ],
+          "role": "user"
+        }
+      ],
+      "generationConfig": {
+        "candidateCount": 1,
+        "maxOutputTokens": 4096,
+        "thinkingConfig": {
+          "thinking_level": "<str>"
+        }
+      },
+      "safetySettings": [],
+      "systemInstruction": {
+        "parts": [
+          {
+            "text": "<str>"
+          }
+        ]
+      },
+      "tools": [
+        {
+          "functionDeclarations": [
+            {
+              "description": "<str>",
+              "name": "web_search_tool",
+              "parameters": {
+                "properties": {
+                  "query": {
+                    "type": "STRING"
+                  },
+                  "time_range": {
+                    "description": "<str>",
+                    "enum": [
+                      "day",
+                      "week",
+                      "month",
+                      "year"
+                    ],
+                    "nullable": true,
+                    "type": "STRING"
+                  }
+                },
+                "required": [
+                  "query"
+                ],
+                "type": "OBJECT"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  }
+]

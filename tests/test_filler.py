@@ -790,7 +790,7 @@ def _make_openai_mock(response_text: str = "えーと、そうですわねぇ…
     mock_resp = MagicMock()
     mock_resp.choices = [MagicMock()]
     mock_resp.choices[0].message.content = response_text
-    mock_openai.OpenAI.return_value.chat.completions.create.return_value = mock_resp
+    mock_openai.OpenAI.return_value.__enter__.return_value.chat.completions.create.return_value = mock_resp
     return mock_openai
 
 
@@ -805,7 +805,8 @@ class TestGenerateFillerText:
 
     def test_returns_none_on_api_error(self):
         mock_openai = MagicMock()
-        mock_openai.OpenAI.return_value.chat.completions.create.side_effect = RuntimeError("API error")
+        client = mock_openai.OpenAI.return_value.__enter__.return_value
+        client.chat.completions.create.side_effect = RuntimeError("API error")
 
         with patch.dict(sys.modules, {"openai": mock_openai}):
             result = _generate_filler_text("mimi")

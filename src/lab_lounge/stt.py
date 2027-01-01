@@ -8,24 +8,24 @@ stt.py — STT アダプタ
   - emitter.py から呼ばれる（pipeline.py は STT を直接呼ばない）
 
 【対応 provider】
-  "openai"        : OpenAI Whisper API (openai パッケージ必要)
+  "openai"        : OpenAI の書き起こし API (openai パッケージ必要。モデルの既定は gpt-transcribe)
                     同じ OPENAI_API_KEY で LLM / STT 両方使える
   "faster-whisper": ローカル Whisper (faster-whisper パッケージ必要)
                     uv sync --extra stt-local
 
 【prompt / initial_prompt について】
   transcribe_audio_file(path, prompt="ミミ様、ちさめさん、...") のように渡すと
-  OpenAI Whisper では prompt パラメータ、faster-whisper では initial_prompt に
+  OpenAI では prompt パラメータ、faster-whisper では initial_prompt に
   転送される。キャラクター固有名詞を含めると転写精度が向上する。
 
 【前提パッケージ (real mode)】
-  uv sync --extra stt              → OpenAI Whisper API
+  uv sync --extra stt              → OpenAI の書き起こし API
   uv sync --extra stt-local        → faster-whisper (ローカル)
   環境変数: OPENAI_API_KEY=sk-...  (openai プロバイダのみ)
 
 【STTResult の各フィールド】
   text         : 書き起こしテキスト
-  confidence   : 信頼度 (0.0-1.0 or None — Whisper API は返さない)
+  confidence   : 信頼度 (0.0-1.0 or None — OpenAI の API は返さない)
   lang         : 実際に認識した言語コード (例: "ja")
   duration_ms  : 音声ファイルの時間長 [ms]
   words        : 単語タイムスタンプ (optional)
@@ -34,8 +34,11 @@ stt.py — STT アダプタ
 
 import logging
 import os
+import time
 from dataclasses import dataclass
 from pathlib import Path
+
+from .llm import open_openai
 
 logger = logging.getLogger(__name__)
 
@@ -193,29 +196,38 @@ def _apply_hallucination_filter(result: STTResult) -> STTResult:
     return result
 
 
-# ─── OpenAI Whisper API adapter ──────────────────────────────────
+# ─── OpenAI の書き起こし API adapter ───────────────────────────────────
 
-def _call_openai_whisper(
+# 書き起こしのモデルの既定。起動前の点検（preflight）も、これを見る
+OPENAI_MODEL = "gpt-transcribe"
+
+
+def _call_openai_transcription(
     path: str,
     *,
     lang: str,
-    model: str = "whisper-1",
+    model: str = OPENAI_MODEL,
     prompt: str | None = None,
     **kwargs,
 ) -> STTResult:
     """
-    OpenAI Whisper API を使って音声ファイルを文字起こしする。
+    OpenAI の書き起こし API を使って音声ファイルを文字起こしする。
 
     openai パッケージが未インストールの場合は ImportError を送出する。
     API キーは OPENAI_API_KEY 環境変数から取得する（LLM と共用可）。
 
+    WHY 言語を languages で渡し、返事を json で受ける: gpt-transcribe の決まり。前のモデル (whisper-1) は、language と
+        verbose_json だった。2027-02-26 に終わるので、その形は残していない
+        （https://developers.openai.com/api/docs/deprecations）。
+
     Args:
-        path:  音声ファイルのパス (WAV / MP3 / M4A / OGG 等を受け付ける)
-        lang:  言語コード (ISO 639-1, 例: "ja", "en")
-        model: Whisper モデル名 (デフォルト: "whisper-1")
+        path:   音声ファイルのパス (WAV / MP3 / M4A / OGG 等を受け付ける)
+        lang:   言語コード (ISO 639-1, 例: "ja", "en")
+        model:  書き起こしのモデル名
+        prompt: 転写ヒント。キャラの名前を並べて渡すと、名前がその綴りで書かれる
     """
     try:
-        import openai
+        import openai  # noqa: F401  (入っているかを先に確かめる。クライアントは open_openai が作る)
     except ImportError as exc:
         raise ImportError(
             "openai パッケージが必要です。"
@@ -226,38 +238,20 @@ def _call_openai_whisper(
     if not audio_path.is_file():
         raise FileNotFoundError(f"音声ファイルが見つかりません: {path}")
 
-    client = openai.OpenAI()  # OPENAI_API_KEY を環境変数から自動取得
-
-    create_kwargs: dict = dict(
-        model=model,
-        language=lang,
-        response_format="verbose_json",
-    )
+    create_kwargs: dict = dict(model=model, languages=[lang], response_format="json")
     if prompt:
         create_kwargs["prompt"] = prompt
 
-    with audio_path.open("rb") as audio_file:
-        create_kwargs["file"] = audio_file
-        transcript = client.audio.transcriptions.create(**create_kwargs)
-
-    duration_raw = getattr(transcript, "duration", None)
-    duration_ms = int(float(duration_raw) * 1000) if duration_raw is not None else _file_duration_ms(path)
-
-    # verbose_json の words フィールド (timestamp_granularities が必要。現在は None)
-    words_raw = getattr(transcript, "words", None)
-    words = None
-    if words_raw:
-        words = [
-            {"word": w.word, "start": float(w.start), "end": float(w.end)}
-            for w in words_raw
-        ]
+    # OPENAI_API_KEY は SDK が環境変数から読む。
+    with open_openai() as client, audio_path.open("rb") as audio_file:
+        transcript = client.audio.transcriptions.create(file=audio_file, **create_kwargs)
 
     return STTResult(
         text=transcript.text,
-        confidence=None,  # Whisper API は per-transcript confidence を返さない
-        lang=getattr(transcript, "language", None) or lang,
-        duration_ms=duration_ms,
-        words=words,
+        confidence=None,
+        lang=lang,
+        # 返事の長さは、料金の計算に使う 1 秒きざみの値。ファイルから読めなかったときだけ使う
+        duration_ms=_file_duration_ms(path) or int(getattr(transcript.usage, "seconds", 0) * 1000),
     )
 
 
@@ -288,6 +282,9 @@ def _file_duration_ms(path: str) -> int:
 
 # ─── faster-whisper ローカル provider ────────────────────────────────
 
+# 文字起こしのモデルの既定
+FASTER_WHISPER_MODEL = "large-v3"
+
 # モデルインスタンスを process 内でキャッシュする
 _faster_whisper_cache: dict = {}
 
@@ -313,11 +310,54 @@ def _get_faster_whisper_model(model_name: str, device: str, compute_type: str):
     return _faster_whisper_cache[key]
 
 
+def _resolve_faster_whisper_runtime(device: str | None = None, compute_type: str | None = None) -> tuple[str, str]:
+    """使う装置と型を決める。引数が無ければ L2_STT_DEVICE / L2_STT_COMPUTE_TYPE、それも無ければ既定。
+
+    WHY 関数にする: 起動のときの先読み (warm_up) と、実際の文字起こしが別の決め方をすると、モデルを 2 回読む。
+
+    Returns:
+        (装置, 型)。装置の既定は "cuda"、型の既定は GPU なら "float16"、CPU なら "int8"
+    """
+    resolved_device = device or os.environ.get("L2_STT_DEVICE", "cuda")
+    default_compute = "float16" if resolved_device == "cuda" else "int8"
+    return resolved_device, compute_type or os.environ.get("L2_STT_COMPUTE_TYPE", default_compute)
+
+
+def warm_up(provider: str, *, model: str | None = None) -> None:
+    """手元の文字起こしのモデルを先に読み、短い無音を 1 回書き起こして、準備を済ませる。
+
+    WHY: モデルの読み込みと、最初の 1 回だけの準備には数秒かかる。そのままだと、起動して最初の発話の反応が
+         その分だけ遅れる。無音は配列で直接渡し、ファイルも書き起こした文も残さない。
+
+    Args:
+        provider: STT プロバイダ。"faster-whisper" のときだけ働く (ほかは手元にモデルが無いので、何もしない)
+        model:    モデル名。省略時は、文字起こしと同じ既定
+
+    失敗しても例外は出さず、警告を残す (最初の発話のときに、いつもの失敗の道へ進む)。
+    """
+    if provider != "faster-whisper":
+        return
+    t0 = time.monotonic()
+    try:
+        import numpy as np
+
+        wmodel = _get_faster_whisper_model(model or FASTER_WHISPER_MODEL, *_resolve_faster_whisper_runtime())
+        # 16 kHz で 1 秒分。temperature=0.0 は、無音で低い温度からのやり直しを繰り返させないため
+        segments, _info = wmodel.transcribe(
+            np.zeros(16000, dtype=np.float32), language="ja", beam_size=5, temperature=0.0,
+        )
+        list(segments)  # 書き起こしは、結果を読み出したときに動く
+    except Exception as exc:  # noqa: BLE001 - 先読みの失敗で起動を止めない
+        logger.warning("文字起こしのモデルを先に読めません (最初の発話のときに、もう一度読みます): %s", exc)
+        return
+    logger.info("文字起こしのモデルを読み込みました (%.1f 秒)", time.monotonic() - t0)
+
+
 def _call_faster_whisper(
     path: str,
     *,
     lang: str,
-    model: str = "large-v3",
+    model: str = FASTER_WHISPER_MODEL,
     device: str | None = None,
     compute_type: str | None = None,
     prompt: str | None = None,
@@ -352,10 +392,7 @@ def _call_faster_whisper(
         prompt:       初期プロンプト (固有名詞等)。initial_prompt に転送。
         beam_size:    ビームサーチ幅 (大きいほど精度向上・速度低下)
     """
-    resolved_device = device or os.environ.get("L2_STT_DEVICE", "cuda")
-    default_compute = "float16" if resolved_device == "cuda" else "int8"
-    resolved_compute = compute_type or os.environ.get("L2_STT_COMPUTE_TYPE", default_compute)
-    wmodel = _get_faster_whisper_model(model, resolved_device, resolved_compute)
+    wmodel = _get_faster_whisper_model(model, *_resolve_faster_whisper_runtime(device, compute_type))
 
     # hallucination 抑止パラメータ (環境変数で上書き可)
     compression_ratio_threshold = float(
@@ -396,7 +433,7 @@ def _call_faster_whisper(
 # ─── プロバイダ登録テーブル ─────────────────────────────────────────
 
 _PROVIDERS: dict = {
-    "openai": _call_openai_whisper,
+    "openai": _call_openai_transcription,
     "faster-whisper": _call_faster_whisper,
 }
 

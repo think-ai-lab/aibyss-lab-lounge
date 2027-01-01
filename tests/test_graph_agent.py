@@ -339,8 +339,27 @@ class TestGetCharacterResponseSchema:
         from lab_lounge.graph import _get_character_response_schema
         schema = _get_character_response_schema("octamaid")
         assert schema.__name__ == "OctamaidResponse"
-        assert set(schema.model_fields.keys()) == {"response", "speed", "pose"}
         assert "emotion" not in schema.model_fields
+
+    @pytest.mark.parametrize("prompt, fields", [
+        ('出力は次の形。"pose" : "<neutral|happy>"', {"response", "speed", "pose"}),
+        ("立ち絵には触れない設定文", {"response", "speed"}),
+    ], ids=["listed", "not-listed"])
+    def test_pose_is_asked_only_when_the_persona_lists_them(self, monkeypatch, prompt, fields):
+        """設定文に立ち絵の一覧が無いキャラには、立ち絵の名前を書かせない (一覧に無い名前を作るため)。"""
+        from lab_lounge import characters
+        from lab_lounge.graph import _get_character_response_schema
+        monkeypatch.setattr(characters, "load_system_prompt", lambda config: prompt)
+        schema = _get_character_response_schema.__wrapped__("octamaid")  # 覚えてある型を使わない
+        assert set(schema.model_fields) == fields
+
+    def test_every_pose_in_a_persona_can_be_answered(self):
+        """実際の設定文でも、立ち絵の一覧があるキャラだけが、立ち絵の名前を答える。"""
+        from lab_lounge.characters import CHARACTER_REGISTRY, load_system_prompt
+        from lab_lounge.graph import _get_character_response_schema
+        for slug, config in CHARACTER_REGISTRY.items():
+            listed = '"pose"' in load_system_prompt(config)
+            assert ("pose" in _get_character_response_schema(slug).model_fields) == listed, slug
 
     def test_ruka_schema_has_no_emotion(self):
         """ruka も emotion 無し (voicepeak_emotion_keys 空)。"""
@@ -362,29 +381,36 @@ class TestGetCharacterResponseSchema:
         s2 = _get_character_response_schema("mimi")
         assert s1 is s2
 
-    def test_speed_validation(self):
-        """speed フィールドは 50-200 の範囲制約付き。"""
+    def test_out_of_range_numbers_are_accepted_and_ranges_stay_in_the_schema(self, monkeypatch):
+        """範囲の外の speed や感情でも型は断らず、範囲はモデルへ送る JSON Schema に残る。
+
+        WHY: 型が断ると、本文が正しくても答えを作り直して 1 往復ぶん待つ。外れた値は受け取った後に直す。
+        """
+        from lab_lounge import characters
+        from lab_lounge.characters import CharacterConfig
         from lab_lounge.graph import _get_character_response_schema
-        from pydantic import ValidationError
-        Schema = _get_character_response_schema("mimi")
-        # 範囲内 OK
-        Schema(
-            response="test",
-            emotion={"happy": 50, "fun": 0, "angry": 0, "sad": 0, "sulky": 0},
-            speed=100,
-            pose="neutral",
+
+        def schema_range(prop):
+            return prop["minimum"], prop["maximum"]
+
+        for slug in ("mimi", "octamaid", "nonexistent"):
+            schema = _get_character_response_schema(slug)
+            assert schema(response="test", speed=500).speed == 500
+            assert schema(response="test", speed=1).speed == 1
+            assert schema_range(schema.model_json_schema()["properties"]["speed"]) == (50, 200)
+
+        fake = CharacterConfig(
+            slug="vprange", display_name="VP", wake_word=None,
+            tts_provider="voicepeak", tts_voice="X", system_prompt_file="system_mimi.txt",
+            voicepeak_emotion_keys=("happy",),
         )
-        # 範囲外 NG
-        try:
-            Schema(
-                response="test",
-                emotion={"happy": 50, "fun": 0, "angry": 0, "sad": 0, "sulky": 0},
-                speed=500,  # 200 超過
-                pose="neutral",
-            )
-            raise AssertionError("ValidationError が出るはず")
-        except ValidationError:
-            pass
+        monkeypatch.setattr(characters, "get_character", lambda s: fake)
+        schema = _get_character_response_schema("vprange")
+        answer = schema(response="test", emotion={"happy": 250}, speed=500)
+        assert (answer.emotion.happy, answer.speed) == (250, 500)
+        json_schema = schema.model_json_schema()
+        assert schema_range(json_schema["properties"]["speed"]) == (50, 200)
+        assert schema_range(json_schema["$defs"]["VprangeEmotion"]["properties"]["happy"]) == (0, 100)
 
 
 class TestRunAgentStructuredResponse:
@@ -475,7 +501,9 @@ class TestBuildAgentGraphWithStructuredOutput:
     """Phase 0.5-A フェーズ 8: _build_agent_graph が response_format を渡す。"""
 
     def test_passes_response_format_when_character_slug_set(self, monkeypatch):
-        """character_slug 指定時に create_agent の response_format に Pydantic スキーマが渡される。"""
+        """character_slug 指定時に、Pydantic スキーマが、渡し方 (道具として渡す ToolStrategy) を決めた形で渡される。"""
+        from langchain.agents.structured_output import ToolStrategy
+
         from lab_lounge import graph as graph_mod
 
         # _load_mcp_tools が空でない tool list を返すよう mock
@@ -487,7 +515,6 @@ class TestBuildAgentGraphWithStructuredOutput:
 
         # _get_llm_for_agent も mock (実 LLM 呼出を避ける)
         mock_llm = MagicMock()
-        mock_llm.bind_tools.return_value = mock_llm
         monkeypatch.setattr(graph_mod, "_get_llm_for_agent", lambda *a: mock_llm)
 
         # langchain.agents.create_agent を spy
@@ -506,14 +533,34 @@ class TestBuildAgentGraphWithStructuredOutput:
             )
 
         # response_format に Pydantic スキーマが渡されている
-        assert "response_format" in captured_kwargs
-        schema = captured_kwargs["response_format"]
-        assert schema.__name__ == "MimiResponse"
+        response_format = captured_kwargs["response_format"]
+        assert isinstance(response_format, ToolStrategy)
+        assert response_format.schema.__name__ == "MimiResponse"
+        # LLM は、道具を bind せずに渡す (create_agent が自分で bind する)
+        assert captured_kwargs["model"] is mock_llm
+        mock_llm.bind_tools.assert_not_called()
         # system_prompt も渡される (旧 prompt= からのリネーム)
         assert "system_prompt" in captured_kwargs
         # tools も渡される
         assert "tools" in captured_kwargs
         assert captured_kwargs["tools"] == [mock_tool]
+
+    @pytest.mark.parametrize("model,as_tool", [
+        ("gemini-2.5-flash-lite", True), ("models/gemini-2.5-flash-lite", True),
+        ("gemini-3.1-flash-lite", False), ("models/gemini-3.1-pro-preview", False), ("gemini-4-neon", False),
+    ])
+    def test_old_gemini_gets_the_schema_as_a_tool(self, monkeypatch, model, as_tool):
+        """Gemini 3 より前は、道具と API の構造化出力を一緒に使えない。送ると断られ、道具なしの答えに落ち続ける。"""
+        from langchain.agents.structured_output import ProviderStrategy, ToolStrategy
+
+        from lab_lounge import graph as graph_mod
+
+        monkeypatch.setattr(graph_mod, "_load_mcp_tools", lambda **_kw: [MagicMock()])
+        monkeypatch.setattr(graph_mod, "_get_llm_for_agent", lambda *a: MagicMock())
+        with patch("langchain.agents.create_agent") as create_agent:
+            graph_mod._build_agent_graph(provider="google", model=model, character_slug="octamaid")
+        response_format = create_agent.call_args.kwargs["response_format"]
+        assert type(response_format) is (ToolStrategy if as_tool else ProviderStrategy)
 
     def test_no_response_format_when_character_slug_none(self, monkeypatch):
         """character_slug=None なら response_format は渡されない (旧経路互換)。"""
@@ -719,6 +766,29 @@ class TestRunAgentChecksTheReply:
         lines = [r.getMessage() for r in caplog.records]
         assert any(line.startswith("Agent 実行失敗 [character=mimi]") for line in lines)
         assert not any(line.startswith("Agent 実行完了 ") for line in lines)
+
+    def test_log_tells_where_the_json_breaks(self, caplog):
+        """読めなかった JSON は、崩れの種類と位置をログに残す。答えの文は、この行に書かない。"""
+        from lab_lounge.graph import _run_agent
+
+        broken = _ai('{"response": "彼は"バ"と言った。", "pose": "neutral"}')
+        with patch("lab_lounge.graph.call_llm", return_value=_FALLBACK):
+            _run_agent(_agent_returning(broken), "テスト", "model-x", character_slug="chisame")
+
+        line = next(m for r in caplog.records if (m := r.getMessage()).startswith("Agent 実行失敗 [character=chisame]"))
+        assert "Expecting ',' delimiter" in line
+        assert "彼は" not in line
+
+    def test_raw_newline_in_the_json_is_not_a_failure(self):
+        """文字列の中に生の改行があるだけなら、フォールバックへ落とさず、そのまま答えにする。"""
+        from lab_lounge.graph import _run_agent
+
+        reply = _ai('{"response": "一つめです。\n二つめです。", "pose": "neutral"}')
+        with patch("lab_lounge.graph.call_llm") as fallback:
+            result = _run_agent(_agent_returning(reply), "テスト", "model-x", character_slug="chisame")
+
+        fallback.assert_not_called()
+        assert "二つめです。" in result.text
 
     def test_structured_reply_with_tool_call_finish_is_a_success(self):
         """構造化の応答は最後のメッセージの理由が tool_calls でも完全な応答 (llm.final の finish_reason は stop)。"""

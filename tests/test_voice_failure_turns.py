@@ -10,6 +10,7 @@ import re
 import threading
 import time
 import wave
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -117,6 +118,9 @@ def show(monkeypatch, tmp_path):
         voice = url if "/" not in url and "\\" not in url else re.split(r"[/\\]", url)[-1].split("_")[0]
         state.heard.append(voice)
         state.pauses[voice], state.pause = round(state.pause, 1), 0.0
+        # WHY 待つ: 帯の出し入れは、先に流しているスレッドに任せて戻ることがある（voice_paths._flush）。
+        #   任せた直後に見ると、ごくまれに、消える前の帯が写る
+        _until(lambda: not voice_paths._state.flushing)
         state.screens[voice] = state.bands()
         state.at_play.get(voice, lambda: None)()
 
@@ -485,8 +489,8 @@ class TestQuietBeforeANotice:
             monkeypatch.setattr(run_loop.threading, "Timer", lambda *a, **k: SimpleNamespace(start=lambda: None, daemon=True))
             seen.free = clock.now
             if before is not None:  # 列を通らない音が、ターンの頭からこの秒数で鳴り終わった
-                clock.now += before
-                voice_notices.note_sound_ended()
+                with voice_notices.sounding("mimi"):
+                    clock.now += before
                 clock.now -= before
             queue = run_loop.queue.Queue()
             for task in tasks:
@@ -543,14 +547,20 @@ class TestQuietBeforeANotice:
     def test_the_filler_leaves_the_time(self, show, monkeypatch):
         """つなぎの輪は、列を通らずに直接鳴らす。その音からも数える。"""
         noted = []
-        monkeypatch.setattr(voice_notices, "note_sound_ended", lambda: noted.append(list(show.heard)))
+
+        @contextmanager
+        def sounding(slug):
+            yield
+            noted.append((slug, list(show.heard)))
+
+        monkeypatch.setattr(voice_notices, "sounding", sounding)
         stop = threading.Event()
         show.at_play["bridge"] = stop.set
         filler_ready = threading.Event()
         monkeypatch.setattr(filler, "_generate_filler_text", lambda slug, user_text="": filler_ready.wait(timeout=5) and None)
         filler.run_filler_loop("mimi", stop)
         filler_ready.set()
-        assert noted == [["opener"], ["opener", "bridge"]]
+        assert noted == [("mimi", ["opener"]), ("mimi", ["opener", "bridge"])]
 
 
 # ─── 2 回目から ───────────────────────────────────────────────────

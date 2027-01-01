@@ -66,8 +66,8 @@ def _transcribe_audio(audio_path: str) -> tuple[str, dict[str, Any]]:
         from .stt import transcribe_audio_file as _transcribe
         provider = os.environ.get("L2_STT_PROVIDER", "openai")
         lang = os.environ.get("L2_STT_LANG", "ja")
-        model = os.environ.get("L2_STT_MODEL", "whisper-1")
-        result = _transcribe(audio_path, provider=provider, lang=lang, model=model)
+        model = os.environ.get("L2_STT_MODEL")  # 無ければ、provider ごとの既定（stt.py）
+        result = _transcribe(audio_path, provider=provider, lang=lang, **({"model": model} if model else {}))
         meta: dict[str, Any] = {
             "lang": result.lang,
             "confidence": result.confidence if result.confidence is not None else 0.0,

@@ -12,8 +12,8 @@ graph.py — LangGraph state graph（Agent 対応）
   MCP サーバー（mcp_servers/web_search.py 等）のツールを LLM が自律的に呼び出す。
 
 【前提パッケージ】
-  基本:       uv sync --extra llm    → langgraph, langchain-openai
-  ツール:     uv sync --extra tools  → fastmcp, langchain-mcp-adapters, langchain-tavily
+  基本:       uv sync --extra llm    → langgraph, langchain, langchain-openai, openai
+  ツール:     uv sync --extra tools  → langchain-tavily
   Google:     uv sync --extra llm-google
   Anthropic:  uv sync --extra llm-anthropic
 """
@@ -36,10 +36,13 @@ from .llm import (
     LLMResult,
     call_llm,
     extract_text,
+    finish_from_metadata,
     get_llm_max_output_tokens,
     get_llm_timeout_config,
     get_model_settings,
-    reason_text,
+    get_prompt_cache_ttl,
+    openai_connection,
+    shared_anthropic_http_client,
 )
 
 logger = logging.getLogger(__name__)
@@ -116,7 +119,7 @@ def _get_llm_for_agent(provider: str, model: str):
     except がフォールバック (単一ノード) へ流して配信が自力復帰する。値は env で調整可能。
     ただし OpenAI の Agent だけは再試行しない (下の分岐の WHY を参照)。
 
-    Anthropic のモデルごとの設定 (考える量、考えない設定) は llm.get_model_settings の表に従う。協働先の
+    モデルごとの設定 (考える量、考えない設定、OpenAI の道の選び方) は llm.get_model_settings の表に従う。協働先の
     Agent (ask_character) もこの関数でモデルを作るので、同じ設定になる。
     """
     timeout, max_retries = get_llm_timeout_config("agent")
@@ -129,13 +132,10 @@ def _get_llm_for_agent(provider: str, model: str):
         from langchain_google_genai import ChatGoogleGenerativeAI
         # google genai は max_retries=0 を「デフォルト(5 回)」と解釈するため、
         # 0 を避けて最低 1 を渡す (明示的に有限回へ抑える)。
-        # WHY temperature を書く: langchain-google-genai 4.2.1 は、指定が無いと Gemini 3 に 1.0 を埋めて送っていた。
-        # 4.3 から埋めなくなったので、ライブラリの版で送る中身が変わらないように、ここで決める。
-        # Gemini 4 系へ替えるときは、llm._call_google の同じ値と一緒に外す (4 系はこの値を使わず、Google は今後
-        # 400 にすると案内している。4.6 は、4 系への要求からはこの値を自分で除いて UserWarning を出す)。
+        # temperature と考える量は、llm._call_google と同じく、モデルごとの設定で決める。
         kwargs: dict[str, Any] = {
             "model": model, "timeout": timeout, "max_retries": max(1, max_retries),
-            "temperature": 1.0,
+            **get_model_settings(model).google_options(),
         }
         if max_out is not None:
             kwargs["max_output_tokens"] = max_out
@@ -145,9 +145,10 @@ def _get_llm_for_agent(provider: str, model: str):
         kwargs = {"model": model, "timeout": timeout, "max_retries": max_retries}
         if max_out is not None:
             kwargs["max_tokens"] = max_out
-        # モデルごとの設定。表にないモデルでは何も足さない。
+        # 表にないモデルでは何も足さない。
         kwargs.update(get_model_settings(model).request_options())
-        return ChatAnthropic(**kwargs)
+        # http_client: 混雑のときに提供元が求める長い待ち時間に、従わないため (llm._drop_long_retry_after)。
+        return ChatAnthropic(http_client=shared_anthropic_http_client(), **kwargs)
     else:
         from langchain_openai import ChatOpenAI
         # WHY 再試行 0 (OpenAI の Agent の経路だけ): gpt-5.5 は道具の結果を受けた次の step で考え続け、出力の上限
@@ -155,18 +156,24 @@ def _get_llm_for_agent(provider: str, model: str):
         # step 15 回のうち 4 回が 40 秒超)。同じ入力で再試行しても同じように考え続けるので、時間切れ (40 秒) の後の
         # 再試行は待ちを延ばすだけ (最悪 約 85 秒 → 約 45 秒)。時間切れは 40 秒のまま (後継の候補の道具の後の step が
         # 34 秒まであったので、縮めると普段の答えを切る)。ほかの提供元と、フォールバック (llm.call_llm) の再試行は今のまま。
-        kwargs = {"model": model, "timeout": timeout, "max_retries": 0}
+        # いまミミが使う gpt-6.2-sol も、再試行 0 のまま計測して、32 問に時間切れは無かった (1 往復は長くても 4 秒)。
+        # GPT-6 の世代は、Responses API で、考える量を付けて呼ぶ (openai_agent_options。表にないモデルでは空)。
+        kwargs = {
+            "model": model, "timeout": timeout, "max_retries": 0,
+            **get_model_settings(model).openai_agent_options(),
+        }
         if max_out is not None:
             kwargs["max_tokens"] = max_out
-        # NOTE: ここでは reasoning_effort を付与しない。
+        # NOTE: 表にないモデル (gpt-5.5 など) には、reasoning_effort を付与しない。
         # gpt-5.5 は「function tools + reasoning_effort」の組合せを /v1/chat/completions で
         # 拒否する (400 BadRequest、要 /v1/responses。実走 run_loop_20260531_193332 で観測)。
         # Agent は必ず bind_tools するため、ここで reasoning_effort を付けると毎回 400 →
         # フォールバック (ツールなし) に落ち、ask_character が一切呼ばれなくなる regression に
-        # なる。reasoning_effort はツールを使わない経路 (llm._call_openai = フォールバック /
-        # 導入セリフ) でのみ適用する。Agent 経路で推論を抑えたい場合は Responses API
-        # (use_responses_api=True) への移行が必要 (別途検討)。
-        return ChatOpenAI(**kwargs)
+        # なる。gpt-5.5 の reasoning_effort は、ツールを使わない経路 (llm._call_openai =
+        # フォールバック / 導入セリフ) でのみ適用する。
+        # openai_connection: つなぐ先 (OpenAI か Azure) と、Anthropic と同じ理由の http_client。今は再試行しないので
+        # 待つことは無いが、回数を戻したときに抜けないように渡す。
+        return ChatOpenAI(**openai_connection(model), **kwargs)
 
 
 def _is_rag_enabled() -> bool:
@@ -228,12 +235,27 @@ def _load_mcp_tools(
         # web_search ツール
         if "web_search" not in disable_set:
             try:
-                from .mcp_servers.web_search import web_search
+                from pydantic import BeforeValidator, Field
 
+                from .mcp_servers.web_search import TimeRange, known_time_range, web_search
+
+                # WHY time_range を LLM に見せる: Skills (skills/common/research.md) が「時事性が高い話題は
+                # time_range で直近に絞る」と案内している。道具に引数が無いと、LLM は従いようがない。
                 @lc_tool
-                def web_search_tool(query: str) -> str:
+                def web_search_tool(
+                    query: str,
+                    time_range: Annotated[
+                        TimeRange | None,
+                        BeforeValidator(known_time_range),  # 知らない値でも断らず、期間なしで検索する
+                        Field(description=(
+                            "結果を直近の期間に絞る (day=1日 / week=1週間 / month=1か月 / year=1年)。"
+                            "ニュース、モデルや製品の新しい版、価格など、新しさが大事なときに使う。それ以外では省く。"
+                            "見つからなければ、期間を広げるか、省いて検索し直す。"
+                        )),
+                    ] = None,
+                ) -> str:
                     """インターネットで情報を検索する。最新のニュース、天気、事実確認など、リアルタイムの情報が必要な場合に使用する。"""
-                    return web_search(query)
+                    return web_search(query, time_range=time_range)
 
                 tools.append(web_search_tool)
                 registered.append("web_search")
@@ -306,8 +328,12 @@ def _get_character_response_schema(character_slug: str):
     の混入を構造的に防ぐ。VOICEPEAK CLI の引数破壊バグ (実走 2026-05-08 で観測)
     の根本対策。
 
-    voicepeak_emotion_keys が空のキャラ (octamaid 等) は emotion フィールド無し
-    のスキーマを返す。
+    voicepeak_emotion_keys が空のキャラは emotion フィールド無しのスキーマを返す。そのうち、設定文に
+    立ち絵の一覧が無いキャラ (octamaid) は、pose フィールドも無い (立ち絵は neutral のまま)。
+
+    speed と emotion の範囲は、JSON Schema の minimum / maximum としてモデルに伝えるだけで、受け取りでは断らない。
+    WHY: 範囲の外の数が 1 つあるだけで断ると、本文が正しくても答えを丸ごと作り直し、1 往復ぶん待つ。
+    外れた値は、受け取った後に tts._parse_voicepeak_json が安全な値にする (型を使わない応答も同じ所を通る)。
 
     @lru_cache でキャッシュしているのは、生成された Pydantic クラスを LangChain
     側が schema として参照する際に「同一スキーマ ≒ 同一クラス」の同一性を維持
@@ -320,7 +346,12 @@ def _get_character_response_schema(character_slug: str):
         Pydantic BaseModel サブクラス (動的生成)
     """
     from pydantic import Field, create_model
-    from .characters import get_character
+    from .characters import get_character, load_system_prompt
+    from .tts import EMOTION_RANGE, SPEED_RANGE
+
+    # WHY ge / le でなく json_schema_extra: 送る JSON Schema は同じまま、pydantic の検証だけを外す。
+    speed_range = {"minimum": SPEED_RANGE[0], "maximum": SPEED_RANGE[1]}
+    emotion_range = {"minimum": EMOTION_RANGE[0], "maximum": EMOTION_RANGE[1]}
 
     # 未登録 slug は KeyError を投げる仕様なので try/except で吸収して generic に
     try:
@@ -332,24 +363,28 @@ def _get_character_response_schema(character_slug: str):
         return create_model(
             "GenericResponse",
             response=(str, Field(..., description="応答テキスト")),
-            speed=(int, Field(default=100, ge=50, le=200, description="発話速度")),
+            speed=(int, Field(default=100, json_schema_extra=speed_range, description="発話速度")),
             pose=(str, Field(default="neutral", description="OBS 立ち絵 pose")),
         )
 
     emotion_keys = char.voicepeak_emotion_keys
 
     if not emotion_keys:
-        # emotion 不要キャラ (octamaid / ruka 等、voicevox 等の non-emotion TTS)
-        return create_model(
-            f"{character_slug.capitalize()}Response",
-            response=(str, Field(..., description="ユーザーへの応答テキスト")),
-            speed=(int, Field(default=100, ge=50, le=200, description="発話速度")),
-            pose=(str, Field(default="neutral", description="OBS 立ち絵 pose")),
-        )
+        # emotion 不要キャラ (irodori の声のキャラと、octamaid / ruka)
+        fields: dict[str, Any] = {
+            "response": (str, Field(..., description="ユーザーへの応答テキスト")),
+            "speed": (int, Field(default=100, json_schema_extra=speed_range, description="発話速度")),
+        }
+        # 立ち絵の名前は、設定文に一覧 ("pose" : "<neutral|…>") があるキャラにだけ書かせる。octamaid には無い。
+        # WHY: 一覧を知らせずに書かせると、モデルが名前を作る (gpt-6-luna は、15 回のうち 14 回)。立ち絵は
+        #      neutral に戻るだけだが、HUD の状態の画面には、作った名前がそのまま出る。
+        if '"pose"' in load_system_prompt(char):
+            fields["pose"] = (str, Field(default="neutral", description="OBS 立ち絵 pose"))
+        return create_model(f"{character_slug.capitalize()}Response", **fields)
 
     # キャラ別の emotion フィールドを動的構築
     emotion_fields = {
-        k: (int, Field(default=0, ge=0, le=100, description=f"{k} 強度 (0-100)"))
+        k: (int, Field(default=0, json_schema_extra=emotion_range, description=f"{k} 強度 (0-100)"))
         for k in emotion_keys
     }
     emotion_schema = create_model(
@@ -361,9 +396,36 @@ def _get_character_response_schema(character_slug: str):
         f"{character_slug.capitalize()}Response",
         response=(str, Field(..., description="ユーザーへの応答テキスト")),
         emotion=(emotion_schema, Field(..., description="感情パラメータ")),
-        speed=(int, Field(default=100, ge=50, le=200, description="発話速度")),
+        speed=(int, Field(default=100, json_schema_extra=speed_range, description="発話速度")),
         pose=(str, Field(default="neutral", description="OBS 立ち絵 pose")),
     )
+
+
+def _mark_prompt_for_cache(prompt: str | None):
+    """Anthropic の話し手の system prompt の終わりに、「ここまでを覚える」印 (cache_control) を付ける。
+
+    話し手の要求は、道具の説明と system prompt (人格、配信文脈、日付、Skills) の 1 万〜1 万 6 千 tokens が
+    毎回同じになる。Anthropic は、印までを覚えておき、次に同じ前置きが来たら安い単価で読む。モデルが読む中身は同じなので、
+    答え方は変わらない。1 文字でも違うと覚え直しになるので、ターンごとに変わるものを system prompt に入れない。
+
+    WHY 話し手の本応答だけ (_build_agent_graph の外では付けない):
+      - 協働先: 呼ばれる間隔が空き、書くときの割り増しを取り戻せない
+      - つなぎ、ルーター、挙手の判定: 前置きが短く、覚えられる最小の長さに届かない
+      - OpenAI: 印がなくても、自動で覚える
+    WHY langchain-anthropic の AnthropicPromptCachingMiddleware を使わない: 会話の終わりにも印を付ける。そこは
+      ターンごとに変わるので、割り増しだけが増える。
+
+    Returns:
+        印を付けた SystemMessage。覚えさせない設定 (L2_PROMPT_CACHE_TTL=off) と、空の prompt では、渡されたまま
+    """
+    ttl = get_prompt_cache_ttl()
+    if not prompt or ttl is None:
+        return prompt
+    from langchain_core.messages import SystemMessage
+
+    return SystemMessage(content=[
+        {"type": "text", "text": prompt, "cache_control": {"type": "ephemeral", "ttl": ttl}},
+    ])
 
 
 def _build_agent_graph(
@@ -382,18 +444,20 @@ def _build_agent_graph(
     Sprint Axis D Block 4: Skills 定義ファイルから行動判断基準を読み込み、
     system_prompt と結合して Agent に注入する。
 
-    Phase 0.5-A フェーズ 8: 旧 ``langgraph.prebuilt.create_react_agent`` (deprecated)
-    から ``langchain.agents.create_agent`` (新 API、LangChain v1) に移行。
-    Anthropic Claude 4.x の "assistant message prefill" 制約と衝突して
-    response_format=Pydantic 利用時に 400 エラーが出ていた問題を解消する。
-    新 API は tool-based structured output (ProviderStrategy) を使うため、
-    Markdown コードブロック / 絵文字 / 装飾文字なしの strict JSON が返る
-    (実測でレイテンシも -15% 短縮)。
+    組み立てには ``langchain.agents.create_agent`` (LangChain v1) を使う。応答の型を付けるので、
+    Markdown のコードブロックや絵文字の混ざらない JSON が返る。
 
-    応答の型の渡し方: ふつうは型をそのまま渡し、create_agent に選ばせる。道具の強制 (tool_choice の any) を
-    受け付けないモデルは、llm.get_model_settings の表に従って ProviderStrategy で包み、API の構造化出力を使う。
-    このとき、型に合わないまま終わった応答 (stop_reason=schema_enforcement_failed) は、道具を動かす前に
-    例外にして、フォールバックへ流す。
+    応答の型の渡し方は、create_agent に選ばせず、ここで決める (選ばせると、langchain の版が持つモデルの表しだいで、
+    送る中身が黙って変わる)。
+
+    - ProviderStrategy (API の構造化出力): Gemini 3 以降と、道具の強制 (tool_choice の any / required) を受け付けないか、
+      強制すると答えを終えられないモデル (llm.get_model_settings の表)。表のモデルでは、使えない応答を、道具を動かす前に
+      例外にする。型に合わないまま終わった応答 (Anthropic の stop_reason=schema_enforcement_failed) はフォールバックへ
+      流し、断られた応答は同じモデルへ送り直さない
+    - ToolStrategy (型を道具として渡し、必ずどれかを呼ばせる): ほかのモデル。Gemini 3 より前もこちら
+      (道具と API の構造化出力を、1 つの要求で一緒に使えない)
+
+    1 つの応答に「ほかのキャラに聞く」が並んでも、声が重ならないように 1 つずつ動かす (agent_middleware)。
 
     Args:
         provider:        LLM プロバイダ (openai/anthropic/google)
@@ -409,6 +473,7 @@ def _build_agent_graph(
             "langchain (v1+) が必要です。"
             " uv sync --extra llm でインストールしてください。"
         ) from exc
+    from .agent_middleware import one_voice_at_a_time
 
     # ログ強化 L-2: character_slug を渡して、ツール登録ログにキャラ情報を含める
     # バグ 3 修正: disable_tools を伝播して fallback パスでは ask_character を除外
@@ -430,18 +495,6 @@ def _build_agent_graph(
     parts = [p for p in [system_prompt, skills_text] if p]
     combined_prompt = "\n\n".join(parts) if parts else None
 
-    llm = _get_llm_for_agent(provider, model)
-    # 並列ツール呼び出しを抑制する (S999 で観測された複数 ask_character の同時発火対策)。
-    # parallel_tool_calls=False を bind_tools 時に渡すことで、LLM の 1 応答内で
-    # 同時に複数のツールが呼ばれなくなる (= 同一ターンで ask_character を 2 回並列発行
-    # しなくなる)。LangChain v0.3+ で OpenAI / Anthropic 共通の引数。
-    # Gemini は本パラメータ非対応のため bind_tools せず素通しする (Skills の文言で誘導)。
-    bound_llm = (
-        llm.bind_tools(tools, parallel_tool_calls=False)
-        if provider in ("openai", "anthropic")
-        else llm
-    )
-
     # Phase 0.5-A フェーズ 8: キャラ別 Pydantic スキーマで構造化出力を強制。
     # スキーマは voicepeak_emotion_keys から動的生成 (mimi/chisame/sakura で
     # emotion キーが異なる)。response_format=Pydantic で LLM が必ず JSON
@@ -451,44 +504,55 @@ def _build_agent_graph(
         _get_character_response_schema(character_slug) if character_slug else None
     )
 
+    # WHY bind_tools した LLM を渡さない: create_agent は道具を自分で bind し直すので、先に付けた引数は要求に残らない。
+    middleware: list = [one_voice_at_a_time]
     kwargs: dict = {
-        "model": bound_llm,
+        "model": _get_llm_for_agent(provider, model),
         "tools": tools,
-        "system_prompt": combined_prompt,
+        "system_prompt": _mark_prompt_for_cache(combined_prompt) if provider == "anthropic" else combined_prompt,
+        "middleware": middleware,
     }
     if response_schema is not None:
-        kwargs["response_format"] = response_schema
-        if get_model_settings(model).native_structured_output:
+        from langchain.agents.structured_output import ProviderStrategy, StructuredOutputError, ToolStrategy
+
+        native = get_model_settings(model).native_structured_output
+        old_gemini = model.removeprefix("models/").startswith(("gemini-1.", "gemini-2."))
+        strategy = ProviderStrategy if native or (provider == "google" and not old_gemini) else ToolStrategy
+        kwargs["response_format"] = strategy(response_schema)
+        if native:
             from langchain.agents.middleware import wrap_model_call
-            from langchain.agents.structured_output import ProviderStrategy
 
             @wrap_model_call
-            def discard_schema_failure(request, handler):
-                """型に合わないまま終わった応答を、道具を動かす前に例外にする。
+            def discard_unusable_reply(request, handler):
+                """断られた応答と、型に合わないまま終わった応答を、道具を動かす前に例外にする。
 
-                WHY: この応答には、道具の呼び出しが残っていることがある。create_agent は呼び出しがあれば
+                WHY 型に合わない応答: 道具の呼び出しが残っていることがある。create_agent は呼び出しがあれば
                      そのまま道具を動かすが、公式の説明は「応答を捨てる。中の呼び出しも動かさない」。
                      例外は _run_agent が受け、単一ノードのフォールバックが送り直しになる。
+                WHY 断られた応答: 本文が型の JSON でないので、型の読み取り (handler の中) が先に例外になる。そのままでは
+                     拒否だと分からず、フォールバックが同じモデルへもう一度送ってしまう。
                 WHY ここで見る: コールバック (BubbleToolCallbackHandler) の例外は LangChain が握るので、止められない。
                 """
-                response = handler(request)
+                try:
+                    response = handler(request)
+                except StructuredOutputError as exc:
+                    _raise_if_refused(exc.ai_message)
+                    raise
                 for message in response.result:
+                    _raise_if_refused(message)
                     if _message_finish(message) == "schema_enforcement_failed":
                         raise _AgentNoReply(
                             "応答が型に合わないまま終わりました (finish_reason=schema_enforcement_failed)"
                         )
                 return response
 
-            kwargs["response_format"] = ProviderStrategy(response_schema)
-            kwargs["middleware"] = [discard_schema_failure]
+            middleware.append(discard_unusable_reply)
 
     agent = create_agent(**kwargs)
     # ログ強化 L-2: キャラ識別子を先頭に出して、ターン毎にどのキャラの Agent か判別容易に
     logger.info(
-        "Agent 構築完了 (新 API) [character=%s]: tools=%d model=%s skills=%s "
-        "parallel_tool_calls=%s structured_output=%s",
+        "Agent 構築完了 (新 API) [character=%s]: tools=%d model=%s skills=%s structured_output=%s",
         character_slug or "?", len(tools), model, bool(skills_text),
-        False if provider in ("openai", "anthropic") else "(provider非対応)",
         response_schema.__name__ if response_schema else "(無効)",
     )
     return agent
@@ -632,7 +696,9 @@ def _extract_llm_usage(response: Any) -> dict[str, Any]:
             in_details = usage.get("input_token_details") or {}
             out_details = usage.get("output_token_details") or {}
             info["cache_read"] = in_details.get("cache_read") or 0
-            info["cache_creation"] = in_details.get("cache_creation") or 0
+            # Anthropic へ書いた量は、覚える長さごとの項目に入り、そのとき cache_creation は 0 になる。
+            by_ttl = sum(in_details.get(f"ephemeral_{ttl}_input_tokens") or 0 for ttl in ("5m", "1h"))
+            info["cache_creation"] = by_ttl or in_details.get("cache_creation") or 0
             info["reasoning"] = out_details.get("reasoning") or 0
         else:
             llm_output = getattr(response, "llm_output", None) or {}
@@ -642,11 +708,8 @@ def _extract_llm_usage(response: Any) -> dict[str, Any]:
                 info["output"] = legacy.get("output_tokens") or legacy.get("completion_tokens") or 0
 
         meta = getattr(message, "response_metadata", None) or {}
-        # finish: OpenAI Chat / Gemini は finish_reason、Anthropic は stop_reason。
-        # OpenAI Responses API はどちらも持たず status ("completed" / "incomplete") のみ。
-        info["finish"] = (
-            meta.get("finish_reason") or meta.get("stop_reason") or meta.get("status")
-        )
+        # status は、終わった理由を入れない形 (古い langchain-openai の Responses API) のための控え。
+        info["finish"] = finish_from_metadata(meta) or meta.get("status")
         # モデル名: OpenAI / Anthropic は model_name、Gemini は model_version (model_name の版もある)。
         info["model"] = meta.get("model_name") or meta.get("model_version") or meta.get("model")
         if info["model"] is None:
@@ -730,7 +793,7 @@ class BubbleToolCallbackHandler:
         # Phase 0.5-F-6-f: Agent 内部 LLM step の境界観察用 (= hang 調査ログ強化)。
         # `on_chat_model_start` / `on_llm_end` で step 開始/完了を INFO 出力し、
         # tool 呼出後の継続 LLM step がどこで応答停止したかを再発時に追えるようにする。
-        # parallel_tool_calls=False で逐次実行のため、単純な counter + t0 で十分。
+        # 本応答の LLM step は 1 つずつ進む (同時に動くことがあるのは道具だけ) ので、単純な counter + t0 で十分。
         self._llm_step_count = 0
         self._llm_step_t0: float | None = None
         # 道具の run_id と、その子として走った「補助」LLM 呼び出し (run_id → 開始時刻)。
@@ -1055,8 +1118,9 @@ def _get_agent_invoke_timeout() -> float:
     再試行は OpenAI の Agent が 0 回、ほかの提供元が L2_LLM_MAX_RETRIES (既定 1) 回なので、1 step の最悪は
     約 40s (OpenAI) / 約 80s (ほか)。90s はそれを上回りつつ、ハング時の dead air を抑える値。
     普段の step は数秒〜十数秒 (2026-11 の計測で、道具の結果を受けた次の step も多くは 16 秒以内)。
-    なお Agent の経路は reasoning_effort を付けない (_get_llm_for_agent を参照) ので、推論の量はモデルの
-    既定のまま。考えすぎた step は per-request の上限で切れ、フォールバックへ流れる。
+    なお Agent の経路は、環境変数の考える量 (L2_LLM_REASONING_EFFORT) を読まない (_get_llm_for_agent を参照)。
+    llm.get_model_settings の表に行があるモデルは表の量、無いモデルはモデルの既定の量で考える。考えすぎた step は
+    per-request の上限で切れ、フォールバックへ流れる。
     env (L2_AGENT_INVOKE_TIMEOUT_SEC) で調整可能。
     """
     return float(os.environ.get("L2_AGENT_INVOKE_TIMEOUT_SEC", "90"))
@@ -1191,18 +1255,16 @@ def _last_ai_message(messages: Any) -> Any:
 
 
 def _message_finish(msg: Any) -> str | None:
-    """AI メッセージの終わった理由 (finish_reason、無ければ Anthropic の stop_reason)。読めなければ None。"""
-    meta = getattr(msg, "response_metadata", None)
-    if not isinstance(meta, dict):
-        return None
-    return reason_text(meta.get("finish_reason")) or reason_text(meta.get("stop_reason"))
+    """AI メッセージの終わった理由 (読み方は llm.finish_from_metadata)。読めなければ None。"""
+    return finish_from_metadata(getattr(msg, "response_metadata", None))
 
 
 def _message_refused(msg: Any) -> bool:
     """AI メッセージが拒否かどうか。
 
     拒否の形: Anthropic は stop_reason=refusal、Gemini は finish_reason=SAFETY など、
-    OpenAI は finish_reason が stop のまま additional_kwargs["refusal"] に拒否の文が入る。
+    OpenAI は finish_reason が stop のまま additional_kwargs["refusal"] に拒否の文が入る
+    (Responses API では、LangChain がそろえた綴りが refusal になる)。
     """
     if msg is None:
         return False
@@ -1210,6 +1272,13 @@ def _message_refused(msg: Any) -> bool:
         return True
     extra = getattr(msg, "additional_kwargs", None)
     return isinstance(extra, dict) and isinstance(extra.get("refusal"), str) and bool(extra.get("refusal"))
+
+
+def _raise_if_refused(msg: Any) -> None:
+    """AI メッセージが拒否なら、_AgentRefused を投げる。"""
+    if _message_refused(msg):
+        finish = _message_finish(msg)
+        raise _AgentRefused(f"モデルが応答を拒みました (finish_reason={finish or '-'})", finish)
 
 
 def _spoken_text(text: str) -> str:
@@ -1246,12 +1315,18 @@ def _unspeakable_reason(spoken: str) -> str | None:
 
     Args:
         spoken: _spoken_text で取り出した本文
+
+    Returns:
+        理由 (ログに出す。JSON の断片なら、崩れの種類と位置も添える。本文は含めない)。読み上げてよければ None
     """
     stripped = spoken.strip()
     if not stripped or stripped == "None":
         return "本文が空です"
     if stripped.startswith(("{", "```")):
-        return "JSON の断片です"
+        from .tts import _read_answer_json
+
+        why = _read_answer_json(stripped)[1]
+        return f"JSON の断片です ({why})" if why else "JSON の断片です"
     if stripped.startswith("[") and _is_list_repr(stripped):
         return "list の repr です"
     if stripped.startswith("エラー:"):
@@ -1503,8 +1578,8 @@ def _run_agent(
         # WHY この順: preflight と probe は「Agent 実行完了」の行を成功として数える。読み上げられない応答を
         # 成功の行に残すと、点検が緑のまま配信で無音になる。
         finish = _message_finish(last_ai)
-        if structured is None and _message_refused(last_ai):
-            raise _AgentRefused(f"モデルが応答を拒みました (finish_reason={finish or '-'})", finish)
+        if structured is None:
+            _raise_if_refused(last_ai)
         problem = _unspeakable_reason(_spoken_text(response_text))
         if problem is not None:
             raise _AgentNoReply(f"読み上げられる本文がありません: {problem} (finish_reason={finish or '-'})")
@@ -1815,7 +1890,7 @@ def _build_retriever_from_env(
         L2_C2_RETRIEVER_TOP_K      — C2Retriever 単独の取得件数 (default: 3)
         L2_C2_RETRIEVER_BUDGET_MS  — C2 HTTP タイムアウト ms (default: 800)
         L2_USE_C2_RECENT           — RecentC2Retriever を追加するか (default: true)
-        L2_C2_RECENT_TOP_K         — RecentC2Retriever の取得件数 (default: 5)
+        L2_C2_RECENT_TOP_K         — RecentC2Retriever の取得件数 (default: 10)
         L2_C2_RECENT_SCOPE         — 検索範囲 (default: global)
                                       global  = 全ストリーム横断 (セッションまたぎメモリ)
                                       session = 現ストリームのみ (セッション内メモリ)
@@ -1908,7 +1983,10 @@ def _build_retriever_from_env(
 
 
 def _retrieval_node(state: PipelineGraphState) -> dict:
-    """検索ノード: RAG 検索 (無効時はスキップ)。"""
+    """検索ノード: RAG 検索 (無効時はスキップ)。
+
+    いまのグラフには入っていない (記憶の検索は、話し手が道具 retrieve_memory を呼んだときだけ動く)。
+    """
     import time
     from .pipeline import _publish_bubble
     from .debug import write_retrieval

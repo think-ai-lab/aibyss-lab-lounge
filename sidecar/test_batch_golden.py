@@ -1,11 +1,13 @@
-"""B=1 golden — /synthesize_batch の 1 件が /synthesize とバイト一致するか検証する。
+"""B=1 golden — vd の /synthesize_batch の 1 件が /synthesize とバイト一致するか検証する。
 
 なぜ必要か:
   batch.py は upstream irodori_tts の synthesize() オーケストレーションを「忠実に転記」している。
   B=1 のバッチは row-0 noise ＋ 共有 max 長が単発に収束するため、**バイト一致するはず**。
   upstream の bump で duration/decode/trim の振る舞いがズレるとここで即失敗する（ドリフト検知のカナリア）。
 
-使い方（サイドカーを新コードで起動した状態で）:
+v5 は、まとめて作る処理を上流の本体が持っているので、この確かめは要らない（batch.py を使わない）。
+
+使い方（`run_irodori_sidecar.ps1 -Models vd` で起動した状態で）:
   python sidecar/test_batch_golden.py [--url http://127.0.0.1:18080]
 """
 import argparse

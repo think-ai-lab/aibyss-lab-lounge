@@ -57,7 +57,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from . import degradation, voice_notices, voice_paths
-from .llm import get_llm_timeout_config, get_model_settings, read_sdk_reply
+from .llm import get_llm_timeout_config, get_model_settings, open_anthropic, open_openai, read_sdk_reply
 
 # Phase 0.5-J: google.genai を module top で eager import することで、複数スレッド間の
 # 並列 import (= filler スレッド + 本命 LLM スレッド経由の langchain-google-genai が
@@ -748,8 +748,11 @@ def _call_filler_llm(
     None を返すときは degradation の filler_none に数える（2 回続くと V2 の帯に出る）。呼び出し元は
     キャッシュの continue へ落とすので、声は止まらない。
 
-    Anthropic のモデルごとの設定（考える量、考えない設定、temperature を送るか）は llm.get_model_settings の
-    表に従う。出力の上限は 150 で、考えるのを切れないモデルだけ、考える分（extra_output_tokens）を足す。
+    モデルごとの設定（考える量、考えない設定）は llm.get_model_settings の表に従い、表にないモデルには何も足さない。
+    出力の上限は 150 で、考えるのを切れないモデルだけ、考える分（extra_output_tokens）を足す。
+
+    temperature は、どの提供元にも送らない（理由は router._call_router_llm の説明と同じ）。各社の既定に任せても、
+    独り言の言い回しは毎回変わる。
 
     Returns:
         前後の空白を除いた本文。失敗（例外、本文なし）は None
@@ -759,22 +762,19 @@ def _call_filler_llm(
     # per-request timeout + 自動 retry。filler も raw SDK クライアントを直接生成するため
     # timeout 無しだとハングし、本応答の前段で固まりうる。scope="router" (短め timeout)。
     _timeout, _max_retries = get_llm_timeout_config("router")
+    settings = get_model_settings(model)
+    max_output = 150 + settings.extra_output_tokens
 
     try:
         if provider == "anthropic":
-            import anthropic
-            client = anthropic.Anthropic(timeout=_timeout, max_retries=_max_retries)
-            settings = get_model_settings(model)
-            options = settings.request_options()
-            if settings.send_temperature:
-                options["temperature"] = 0.9
-            resp = client.messages.create(
-                model=model,
-                max_tokens=150 + settings.extra_output_tokens,
-                system=system_prompt,
-                messages=[{"role": "user", "content": user_text}],
-                **options,
-            )
+            with open_anthropic(timeout=_timeout, max_retries=_max_retries) as client:
+                resp = client.messages.create(
+                    model=model,
+                    max_tokens=max_output,
+                    system=system_prompt,
+                    messages=[{"role": "user", "content": user_text}],
+                    **settings.request_options(),
+                )
 
         elif provider == "google":
             # Phase 0.5-J: module top の eager import を参照 (= 旧 lazy import を削除)。
@@ -795,23 +795,25 @@ def _call_filler_llm(
                 contents=user_text,
                 config=_GOOGLE_GENAI_TYPES.GenerateContentConfig(
                     system_instruction=system_prompt,
-                    max_output_tokens=150,
-                    temperature=0.9,
+                    max_output_tokens=max_output,
+                    # None なら、SDK は要求に書かない。
+                    thinking_config=(
+                        _GOOGLE_GENAI_TYPES.ThinkingConfig(thinking_level=settings.effort) if settings.effort else None
+                    ),
                 ),
             )
 
         else:
-            import openai
-            client = openai.OpenAI(timeout=_timeout, max_retries=_max_retries)
-            resp = client.chat.completions.create(
-                model=model,
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_text},
-                ],
-                max_completion_tokens=150,
-                temperature=0.9,
-            )
+            with open_openai(model=model, timeout=_timeout, max_retries=_max_retries) as client:
+                resp = client.chat.completions.create(
+                    model=model,
+                    messages=[
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_text},
+                    ],
+                    max_completion_tokens=max_output,
+                    **({"reasoning_effort": settings.effort} if settings.effort else {}),
+                )
 
         text, reason = read_sdk_reply(provider, resp)
 
@@ -833,6 +835,21 @@ def _call_filler_llm(
     return text
 
 
+# つなぎのモデルの既定。キャラの設定にも、環境変数にも無いときに使う。
+DEFAULT_FILLER_MODEL = "gpt-6-luna"
+
+
+def effective_filler_model(character) -> str:
+    """キャラのつなぎに使うモデルを決める。キャラの filler_model > L2_LLM_FILLER_MODEL > 既定の順。
+
+    起動前の点検（preflight）と計測（probe）も、これを呼ぶ。別々に書くと、本番と違うモデルを点検してしまう。
+
+    Args:
+        character: キャラの設定（CharacterConfig）
+    """
+    return character.filler_model or os.environ.get("L2_LLM_FILLER_MODEL", DEFAULT_FILLER_MODEL)
+
+
 def _generate_filler_text(slug: str, *, user_text: str = "") -> str | None:
     """
     LLM でキャラクターらしいフィラー独り言を生成する。
@@ -840,8 +857,7 @@ def _generate_filler_text(slug: str, *, user_text: str = "") -> str | None:
     ユーザーの入力テキストが提供された場合、それに応じた文脈的な
     独り言を生成する。
 
-    キャラクターの filler_model を使用。未設定なら L2_LLM_FILLER_MODEL env。
-    モデル名からプロバイダー（OpenAI / Anthropic / Google）を自動判定。
+    モデルは effective_filler_model で決め、その名前からプロバイダー（OpenAI / Anthropic / Google）を自動判定。
     エラー時は None を返す（呼び出し元でフォールバック処理）。
     """
     from .characters import get_character
@@ -853,11 +869,7 @@ def _generate_filler_text(slug: str, *, user_text: str = "") -> str | None:
 
     system_prompt = _build_filler_prompt(slug)
 
-    # キャラクター設定 > 環境変数 > デフォルト
-    if char.filler_model:
-        model = char.filler_model
-    else:
-        model = os.environ.get("L2_LLM_FILLER_MODEL", "gpt-5.4-nano")
+    model = effective_filler_model(char)
 
     if user_text:
         user_msg = f"ユーザーが「{user_text}」と聞いています。（独り言）"
@@ -959,8 +971,8 @@ def run_filler_loop(slug: str, stop_event: threading.Event, *, user_text: str = 
     import time
 
     def play(path: "str | Path") -> None:
-        play_audio_file(str(path))
-        voice_notices.note_sound_ended()
+        with voice_notices.sounding(slug):
+            play_audio_file(str(path))
 
     opener_path, _ = select_filler_path(slug, "opener")
     if opener_path is None:

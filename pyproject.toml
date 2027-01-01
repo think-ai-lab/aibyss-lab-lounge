@@ -6,82 +6,104 @@ build-backend = "hatchling.build"
 name = "lab-lounge"
 version = "0.1.0"
 description = "A.I.byss Lab Lounge — 会話ランタイム（Walking Skeleton Step 4）"
-requires-python = ">=3.11"
+# 3.12 以上: 開発、CI、配信のどれも 3.12 で動かしている（.python-version）。それより古い版では確かめていない。
+# 3.15 未満: onnxruntime と webrtcvad-wheels に、3.15 用の wheel がまだ無い。出たら上限を上げる。
+requires-python = ">=3.12,<3.15"
 dependencies = [
-    "jsonschema>=4.23",
-    "redis[hiredis]>=5.0",
-    "python-dotenv>=1.0",
+    "jsonschema>=4.26",
+    "redis[hiredis]>=8.2",
+    "python-dotenv>=1.2",
 ]
 
+# コードが直接 import する部品は、ほかの部品が連れてくるものも省かずに、使う extra へ書く。
+# WHY: 連れてくる側が手放したり、extra を選んで入れたりすると、動かしている途中で初めて import に失敗する。
+#      書き忘れは tests/test_declared_dependencies.py が見つける。
+# 下限は、全部のテストを通した版（uv.lock の版の、先頭の 2 桁）。それより古い版でも動くかもしれないが、確かめていない。
 [project.optional-dependencies]
 dev = [
-    "pytest>=8.0",
-    "pytest-asyncio>=0.23",
+    "pytest>=9.2",
+    "pytest-asyncio>=1.5",
 ]
 llm = [
-    "langgraph>=0.2",
-    "langchain-openai>=0.2",
-    "python-dotenv>=1.0",
+    "langgraph>=1.3",
+    "langchain>=1.7",
+    "langchain-core>=1.9",
+    "langchain-openai>=1.8",
+    # 判定とつなぎの言葉は、LangChain を通さずに OpenAI の SDK を直接呼ぶ。
+    "openai>=3.74",
+    "pydantic>=2.14",
+    "python-dotenv>=1.2",
 ]
 llm-google = [
     # 4.6 は、空の GOOGLE_API_KEY を飛ばして GEMINI_API_KEY を読む（4.2 は読まずに止まる）。
     # preflight の key/google の判定が、この読み方を前提にしている。
     "langchain-google-genai>=4.6",
-    "python-dotenv>=1.0",
+    # 判定とつなぎの言葉が、SDK を直接呼ぶ。
+    "google-genai>=3.12",
+    "python-dotenv>=1.2",
 ]
 llm-anthropic = [
-    "langchain-anthropic>=0.3",
-    "python-dotenv>=1.0",
+    "langchain-anthropic>=1.9",
+    # 判定とつなぎの言葉が、SDK を直接呼ぶ。
+    "anthropic>=2.23",
+    "python-dotenv>=1.2",
 ]
 tts = [
-    "edge-tts>=6.1",
-    "mutagen>=1.47",
-    "python-dotenv>=1.0",
+    "edge-tts>=7.4",
+    "mutagen>=1.48",
+    "python-dotenv>=1.2",
 ]
 stt = [
-    "openai>=1.0",
-    "python-dotenv>=1.0",
+    "openai>=3.74",
+    "python-dotenv>=1.2",
 ]
 obs = [
-    "langsmith>=0.1",
-    "python-dotenv>=1.0",
+    "langsmith>=0.18",
+    # aibyss-workspace の scripts/observe.py が、この extra の環境を借りて C2 の記録も読む。
+    "httpx>=0.29",
+    "python-dotenv>=1.2",
 ]
 mic = [
-    "sounddevice>=0.4",
-    "soundfile>=0.12",
-    "numpy>=1.26",
-    "python-dotenv>=1.0",
+    "sounddevice>=0.5",
+    "soundfile>=0.14",
+    "numpy>=2.5",
+    "python-dotenv>=1.2",
 ]
 rag = [
-    "openai>=1.0",
-    "numpy>=1.26",
-    "python-dotenv>=1.0",
+    "openai>=3.74",
+    "numpy>=2.5",
+    # C2 の検索 API を呼ぶ。
+    "httpx>=0.29",
+    "python-dotenv>=1.2",
 ]
 wake = [
-    "pvporcupine>=3.0",
-    "python-dotenv>=1.0",
+    "pvporcupine>=4.0",
+    "python-dotenv>=1.2",
 ]
 vad-webrtc = [
     "webrtcvad-wheels>=2.0",
-    "python-dotenv>=1.0",
+    "python-dotenv>=1.2",
 ]
 stt-local = [
-    "faster-whisper>=1.0",
-    "python-dotenv>=1.0",
+    "faster-whisper>=1.2",
+    "python-dotenv>=1.2",
 ]
 stt-sherpa = [
-    "sherpa-onnx>=1.10",
-    "python-dotenv>=1.0",
+    "sherpa-onnx>=2.0",
+    "python-dotenv>=1.2",
 ]
 tools = [
-    "fastmcp>=2.0",
-    "langchain-mcp-adapters>=0.2",
-    "langchain-tavily>=0.1",
-    "python-dotenv>=1.0",
+    "langchain-tavily>=0.2",
+    "python-dotenv>=1.2",
+]
+# ツールを MCP サーバーとして単独で起動して試すときだけ要る（python -m lab_lounge.mcp_servers.web_search など）。
+# 会話の中では graph.py がツールの関数を直接呼ぶので、使わない。
+mcp-debug = [
+    "fastmcp>=4.2",
 ]
 obsws = [
-    "obsws-python>=1.7",
-    "python-dotenv>=1.0",
+    "obsws-python>=1.8",
+    "python-dotenv>=1.2",
 ]
 
 [tool.hatch.build.targets.wheel]
@@ -96,18 +118,16 @@ exclude-newer = "7 days"
 
 # uv lock が版を選ぶときの上限。間接に入る部品にも効く。上げるときは、横の理由を片付けてから外す。
 constraint-dependencies = [
-    # anthropic 1.x では、SDK から temperature の引数が無くなる。router と filler は temperature を送っている。
-    "anthropic<1",
-    # 協働先が使う create_react_agent は、langgraph 2.0 で消える予定。協働先を create_agent へ乗り換えたら外す。
-    "langgraph<2",
-    # openai 2.52 から、Retry-After に従う上限が 60 秒から 120 秒になる。429 のときに、つなぎの言葉、導入セリフ、
-    # router、書き起こしが最大 2 分黙りうる。openai 3 へは、L2 の側でこれに備えてから上げる。
-    "openai<2.52",
+    # faster-whisper 1.2.1 が av.open へ渡す設定（metadata_errors）が、av 19 で無くなった。一緒に入れると、書き起こしが
+    # 毎回 TypeError で止まる。直した faster-whisper が出たら外す。
+    "av<19",
 ]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+# 非同期の fixture が使うループの範囲。これから既定になる値を先に書く（書かないと、その予告の警告が毎回出る）。
+asyncio_default_fixture_loop_scope = "function"
 # xfail の印のテストが通ったら（XPASS）、失敗にする。
 # WHY: 直した commit で xfail の印を外し忘れると、その時点で赤くなる。網の印がコードの状態と必ず一致し、
 #      「直ったのに xfail のまま」「壊れ直しても xfail に隠れる」が残らない。

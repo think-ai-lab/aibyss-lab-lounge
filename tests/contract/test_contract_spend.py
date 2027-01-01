@@ -84,6 +84,23 @@ def test_langchain_adapter_usage_is_counted(fake_llm, tmp_path, provider):
     _assert_no_text(tmp_path)
 
 
+def test_gpt_on_azure_is_counted_the_same(fake_llm, tmp_path, monkeypatch):
+    """GPT を Azure から呼ぶ設定でも、raw の SDK と LangChain の両方が、同じ単価で数えられる。"""
+    model = _MODELS["openai"]
+    monkeypatch.setenv("L2_AZURE_MODELS", model)
+    fake_llm.scene("openai", "ok", text=_SENTINEL)
+    ledger = spend.SpendLedger(tmp_path)
+
+    with spend.UsageMeter(ledger, "contract", max_usd=1.0) as meter:
+        _call_router_llm(model, "判定", _SENTINEL)
+        call_llm(_SENTINEL, model=model, provider="openai", system_prompt=_SENTINEL)
+
+    assert [sent.azure for sent in fake_llm.requests] == [True, True]
+    assert (meter.stats.sent, meter.stats.counted) == (2, 2)
+    assert ledger.total_usd == pytest.approx(_expected_usd(model, 2))
+    _assert_no_text(tmp_path)
+
+
 def test_budget_stop_is_not_swallowed_by_the_router(fake_llm, tmp_path):
     """上限で止める例外は、router の ``except Exception`` を抜けて呼び出し側へ届き、要求は送られない。
 

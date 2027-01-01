@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 
 import pytest
 
-from fake_llm import DUMMY_API_KEY, FakeLLMServer
+from fake_llm import DUMMY_API_KEY, DUMMY_AZURE_KEY, FakeLLMServer
 
 # 失敗の場面（400 や時間切れ）を速くする。既定は 20〜40 秒の時間切れと 1 回の再試行。
 _FAST_TIMEOUT_SEC = "5"
@@ -37,11 +37,15 @@ def fake_llm(monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeLLMServer]:
         - ANTHROPIC_BASE_URL:     anthropic.Anthropic と ChatAnthropic
         - OPENAI_BASE_URL:        openai.OpenAI と ChatOpenAI（値に /v1 を含める）
         - GOOGLE_GEMINI_BASE_URL: google.genai.Client と ChatGoogleGenerativeAI
+        - AZURE_FOUNDRY_OPENAI_ENDPOINT: GPT を Azure から呼ぶときの宛先（L2 が読む）
+
+    Azure は、宛先と鍵だけを入れ、どのモデルを通すか（L2_AZURE_MODELS）は入れない。
+    WHY: 鍵があるだけでは切り替わらないことを、ここを使うすべてのテストが確かめることになる。
 
     ANTHROPIC_API_URL と OPENAI_API_BASE は入れない。LangChain はこちらを先に読むので、入っていると
     raw の SDK と LangChain で向け先が分かれる。上の conftest が消しているので、ここでは入れないだけでよい。
 
-    鍵は 3 社ともダミー（DUMMY_API_KEY）。鍵の形にしないので、万一外へ出ても使えない。
+    鍵はどれもダミー。鍵の形にしないので、万一外へ出ても使えない。
     外への接続そのものは、上の conftest の socket の網が止めて、テストを失敗にする。
 
     使い方（ログを確かめるテストでも同じ）::
@@ -70,6 +74,8 @@ def fake_llm(monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeLLMServer]:
         "ANTHROPIC_API_KEY": DUMMY_API_KEY,
         "OPENAI_API_KEY": DUMMY_API_KEY,
         "GOOGLE_API_KEY": DUMMY_API_KEY,
+        "AZURE_FOUNDRY_OPENAI_ENDPOINT": server.url,
+        "AZURE_FOUNDRY_API_KEY": DUMMY_AZURE_KEY,
         # WHY 0: 400 や 5xx の場面で、SDK が待って再試行するぶんテストが遅くなる。
         #     google の adapter は 0 を「既定の回数」と読むので、L2 の側が 1 に直す（そのまま 1 回は再試行する）。
         "L2_LLM_MAX_RETRIES": "0",
@@ -128,7 +134,7 @@ def agent_env(fake_llm: FakeLLMServer, monkeypatch: pytest.MonkeyPatch) -> Itera
 
     やること:
         - L2_ENABLE_TOOLS=true（Agent を組み立てる）、L2_ENABLE_RAG=false（retrieve_memory を付けない。C2 へ行くため）
-        - TAVILY_API_KEY にダミーを入れる。web_search_tool は一覧に載るが、テストは呼ばせない
+        - TAVILY_API_KEY にダミーを入れる。web_search_tool は一覧に載る。呼ばせるテストは、外へ出ないように検索の本体を差し替える
         - bus の publish を記録係に差し替える。上の conftest が L2_BUS_FAIL_OPEN=false にしているので、
           差し替え漏れは Redis への接続の失敗として赤くなる
         - 吹き出しの文面を BUBBLE_TEXT に固定する

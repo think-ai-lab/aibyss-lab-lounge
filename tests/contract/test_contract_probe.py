@@ -74,8 +74,8 @@ def test_raw_measures_every_group_without_text(probe_env, fake_llm, capsys):
     # モデルは本物の関数が選んだもの。キャラごとの filler_model と、router の既定。
     assert {g: {line["model"] for line in rows} for g, rows in by_group.items()} == {
         "router:interjection": {"claude-haiku-4-5"}, "router:approval": {"claude-haiku-4-5"},
-        "filler:mimi": {"gpt-5.4-mini"}, "filler:chisame": {"gemini-3.1-flash-lite"},
-        "filler:sakura": {"claude-haiku-4-5"}, "filler:octamaid": {"gpt-5.4-nano"},
+        "filler:mimi": {"gpt-5.4-mini"}, "filler:chisame": {"gemini-3.5-flash-lite"},
+        "filler:sakura": {"claude-haiku-4-5"}, "filler:octamaid": {"gpt-6-luna"},
     }
     assert all(line["error"] is None and line["elapsed_ms"] is not None for line in lines)
     # tokens は HTTP の層の写し。3 社とも拾えて、費用が付く。
@@ -84,7 +84,7 @@ def test_raw_measures_every_group_without_text(probe_env, fake_llm, capsys):
     assert all(line["model_on_wire"] for line in lines)
 
     meta = json.loads((out_dir / "raw_contract.meta.json").read_text(encoding="utf-8"))
-    assert meta["n"] == 3 and meta["models"]["filler"]["octamaid"] == "gpt-5.4-nano"
+    assert meta["n"] == 3 and meta["models"]["filler"]["octamaid"] == "gpt-6-luna"
     assert meta["pools"] == {"interjection": 1, "approval": 1, "filler": 2}
     assert set(meta["summary"]) == set(by_group)
     spent = json.loads((spend_dir / "spent.json").read_text(encoding="utf-8"))
@@ -177,7 +177,7 @@ def _metrics(out_dir, label="agt"):
 
 def _llm_of(slug):
     char = get_character(slug)
-    return char.llm_provider, char.llm_model or "gpt-5.4-mini"
+    return char.llm_provider, char.llm_model
 
 
 def _tool_names(body):
@@ -260,6 +260,16 @@ def test_llm_override_sends_every_character_to_one_model(agent_probe_env):
     meta = json.loads((out_dir / "agent_agt.meta.json").read_text(encoding="utf-8"))
     assert set(meta["models"].values()) == {"anthropic:claude-haiku-4-5"}
     assert {line["model"] for line in _metrics(out_dir)} == {"claude-haiku-4-5"}
+
+
+def test_agent_counts_tools_on_the_responses_api(agent_probe_env):
+    """GPT-6 の世代（Responses API）でも、道具を呼んだこと、往復の数、終わり方を数える。"""
+    agent, out_dir, _spend_dir, _utterances, _context = agent_probe_env
+    agent.llm.script("gpt-6.2-sol", [("tool_call", {"name": "web_search_tool", "args": {"query": "q"}})])
+    assert _agent_run(agent_probe_env, "--characters", "mimi", "--llm", "openai:gpt-6.2-sol", "--limit", "1") == 0
+    (line,) = _metrics(out_dir)
+    assert (line["error"], line["tools_fired"], line["finish"]) == (None, ["web_search_tool"], "stop")
+    assert [step["finish"] for step in line["steps"]] == ["tool_call", "stop"]
 
 
 def test_failed_agent_calls_are_recorded_by_type_and_exit_1(agent_probe_env, capsys):
