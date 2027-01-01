@@ -759,6 +759,34 @@ class TestV5Request:
         assert payload["v5"]["text"] == f"[warm]{spoken}"  # 設定のタグは、そのまま残る
         assert payload["text"] == text                      # ひとつ前の版には、いままでどおり
 
+    def test_a_quoted_yo_gets_a_period_only_for_v5(self, v5_voices):
+        """かぎかっこの終わりの「よ」は、この版だけ句点を足す (そのままだと「よ」が落ちて読まれることがある)。"""
+        line = "「大丈夫ですよ」と「楽しいですよ」と言った。"
+        payload = self._payload(line)
+
+        assert payload["v5"]["text"] == "[warm]「大丈夫ですよ。」と「楽しいですよ。」と言った。"
+        assert payload["text"] == line  # 前の版への文は、元のまま
+
+    def test_the_screen_keeps_the_quoted_yo(self, tmp_path, cap_gen, v5_voices):
+        shown = []
+        tts_mod._call_irodori(
+            "「大丈夫ですよ」と言った。", voice="mimi", output_dir=str(tmp_path),
+            on_chunk_ready=lambda url, t, last, sp: shown.append(t),
+        )
+        assert shown == ["「大丈夫ですよ」と言った。"]
+        assert "「大丈夫ですよ。」と" in cap_gen.calls[0]["v5"]["text"]
+
+    @pytest.mark.parametrize("text", [
+        "「大丈夫ですよ。」と言った。",  # もう句点がある (2 つにしない)
+        "「大丈夫ですよ」って言った。",
+        "『大丈夫ですよ』と言った。",
+        "「大丈夫ですね」と言った。",
+        "大丈夫ですよと言った。",
+        "大丈夫ですよ、と言った。",
+    ])
+    def test_other_endings_are_left_as_they_are(self, v5_voices, text):
+        assert self._payload(text)["v5"]["text"] == f"[warm]{text}"
+
     def test_experiment_variables_change_only_the_old_form(self, monkeypatch, v5_voices):
         for name, value in (("NUM_STEPS", "32"), ("SCHEDULE", "linear"), ("SEED", "99")):
             monkeypatch.setenv(f"L2_TTS_IRODORI_{name}", value)

@@ -1562,6 +1562,22 @@ def _vd_form(spoken_text: str, voice: str, pose: str | None, speed: int | None) 
 _V5_TAG_MARKS = str.maketrans({"[": "（", "［": "（", "<": "（", "＜": "（", "]": "）", "］": "）", ">": "）", "＞": "）"})
 
 
+def _close_quoted_yo(spoken_text: str) -> str:
+    """かぎかっこの終わりの「よ」の後に句点を足す ('よ」と' → 'よ。」と')。v5 へ渡す文だけに使う。
+
+    WHY: この版の声は、「…大丈夫ですよ」と… を「…大丈夫ですと…」と、「よ」を落として読むことがある (どの声でも起き、
+         言い回しで決まる)。かっこの中に句点があると落ちなかった (作った文で確かめた。長さは少しのびる)。
+         ほかの形 (『…よ』、「…ね」、かっこの無い「…よと」) は、落ちないか、ごくまれなので変えない。
+
+    Args:
+        spoken_text: 喋る文
+
+    Returns:
+        直した文。当てはまる所が無ければ、そのまま (もう句点のある 'よ。」と' にも足さない)
+    """
+    return spoken_text.replace("よ」と", "よ。」と")
+
+
 def _v5_form(spoken_text: str, voice: str, pose: str | None, speed: int | None) -> dict:
     """v5 への頼み方を作る。項目は sidecar/engine_v5.py。voices-v5.json に声があるときだけ呼ぶ。
 
@@ -1578,8 +1594,9 @@ def _v5_form(spoken_text: str, voice: str, pose: str | None, speed: int | None) 
     """
     entry = _resolve_v5_voice(voice)
     control = entry["pose_map"].get(pose or "", {})
+    text = _close_quoted_yo(spoken_text).translate(_V5_TAG_MARKS)
     form = {
-        "text": control.get("tags", entry["tags"]).replace("{}", spoken_text.translate(_V5_TAG_MARKS)),
+        "text": control.get("tags", entry["tags"]).replace("{}", text),
         "style": (entry["style"] if control.get("base_style", True) else "") + control.get("style", ""),
         "duration_scale": _speed_to_duration_scale(speed, _V5_MIN_SCALE),
         "num_steps": entry["num_steps"],
