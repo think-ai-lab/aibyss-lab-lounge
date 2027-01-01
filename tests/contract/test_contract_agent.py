@@ -57,10 +57,14 @@ def _native_type_name(provider: str, sent) -> str:
 
 
 def _answer(who: str, speed: int) -> dict:
-    """who の、応答の型どおりの答え。立ち絵の名前（pose）は、設定文に一覧があるキャラだけが書く（オクタメイドには無い）。"""
+    """who の、応答の型どおりの答え。
+
+    立ち絵の名前（pose）と、途中で話し方を替える所（changes）は、設定文に書き方があるキャラだけが書く。
+    """
     answer = {"response": "こんにちは", "speed": speed}
-    listed = '"pose"' in load_system_prompt(get_character(who.partition("@")[0]))
-    return {**answer, "pose": "neutral"} if listed else answer
+    prompt = load_system_prompt(get_character(who.partition("@")[0]))
+    optional = {"pose": "neutral", "changes": []}
+    return {**answer, **{key: value for key, value in optional.items() if f'"{key}"' in prompt}}
 
 
 def _run(env, who: str):

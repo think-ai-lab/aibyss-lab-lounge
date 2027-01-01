@@ -31,7 +31,50 @@
         "candidateCount": 1,
         "maxOutputTokens": 4096,
         "responseJsonSchema": {
+          "$defs": {
+            "ChisameChange": {
+              "properties": {
+                "pose": {
+                  "default": "<str>",
+                  "description": "<str>",
+                  "title": "Pose",
+                  "type": "string"
+                },
+                "speed": {
+                  "anyOf": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "<str>",
+                  "maximum": 200,
+                  "minimum": 50,
+                  "title": "Speed"
+                },
+                "start": {
+                  "default": "<str>",
+                  "description": "<str>",
+                  "title": "Start",
+                  "type": "string"
+                }
+              },
+              "title": "ChisameChange",
+              "type": "object"
+            }
+          },
           "properties": {
+            "changes": {
+              "description": "<str>",
+              "items": {
+                "$ref": "<str>"
+              },
+              "title": "Changes",
+              "type": "array"
+            },
             "pose": {
               "default": "<str>",
               "description": "<str>",

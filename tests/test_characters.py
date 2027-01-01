@@ -212,6 +212,24 @@ class TestAnswerExamples:
             assert SPEED_RANGE[0] <= data["speed"] <= SPEED_RANGE[1], f"例 {number} の速さが、決まりの外"
             assert data["pose"] in poses, f"例 {number} の表情が、設定文の一覧に無い"
 
+    def test_changes_point_into_the_answer(self):
+        """途中で話し方を替える印 (changes) は、本文の途中を 1 か所だけ指し、速さと表情も決まりの中にある。
+
+        WHY: 指す言葉が本文に無いと、声は替わらない。お手本がそうなっていると、モデルも外れた印をまねる。
+        """
+        from lab_lounge.tts import SPEED_RANGE
+        prompt, _, examples = self._load()
+        poses = set(re.findall(r"^  - (\w+) : ", prompt, re.MULTILINE))
+        changed = 0
+        for number, (_, answer) in enumerate(examples, 1):
+            data = json.loads(answer)
+            for change in data["changes"]:
+                assert data["response"].count(change["start"]) == 1, f"例 {number} の印が、本文の 1 か所を指していない"
+                assert data["response"].index(change["start"]) > 0, f"例 {number} の印が、本文の始めを指している"
+                assert SPEED_RANGE[0] <= change["speed"] <= SPEED_RANGE[1] and change["pose"] in poses, f"例 {number} の印の値が、決まりの外"
+                changed += 1
+        assert 0 < changed < len(examples), "替えるお手本と、替えないお手本の、両方を見せる"
+
     def test_answer_is_spoken_text(self):
         """答えの本文は、声に出す文だけでできている (設定文が禁じている箇条書きや記号を、お手本が破らない)。"""
         _, _, examples = self._load()
