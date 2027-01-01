@@ -462,6 +462,56 @@ class TestSetPose:
         # 同 chisame は cache 済み → 増えない
         assert client.get_group_scene_item_list.call_count == 2
 
+    def _aruka_groups(self, *groups: str) -> MagicMock:
+        """アルカの立ち絵 2 枚が、渡した名前のグループごとに入っている OBS。番号は 10 の位がグループの順。"""
+        client = _make_mock_client({
+            (group, f"aruka_{pose}"): 10 * tens + ones
+            for tens, group in enumerate(groups, 1) for ones, pose in enumerate(("neutral", "special_misty"))
+        })
+        client.get_group_list.return_value.groups = ["mimi", *groups]
+        obs_mod._set_client_for_tests(client, connected=True)
+        return client
+
+    def test_copied_groups_are_switched_too(self):
+        """OBS で複製したグループ（「aruka 2」など）も、元と一緒に替える。名前が似ているだけの物には触らない。"""
+        client = self._aruka_groups("aruka", "aruka 2", "aruka 12", "aruka old", "aruka2")
+
+        obs_mod.set_pose("aruka", "special_misty")
+
+        assert {call.args for call in client.set_scene_item_enabled.call_args_list} == {
+            ("aruka", 10, False), ("aruka", 11, True), ("aruka 2", 20, False), ("aruka 2", 21, True),
+            ("aruka 12", 30, False), ("aruka 12", 31, True),
+        }
+        obs_mod.set_pose("aruka", "neutral")
+        assert client.get_group_list.call_count == 1  # グループの一覧を聞くのは、最初だけ
+
+    def test_refusal_in_one_group_does_not_stop_the_copy(self, caplog):
+        """元のグループで断られても、写しは替える。全部は替わっていないので、「完了」とは書かない。"""
+        client = self._aruka_groups("aruka", "aruka 2")
+
+        def refuse_the_original(group, item_id, enabled):
+            if group == "aruka":
+                raise OBSSDKRequestError("API error")
+
+        client.set_scene_item_enabled.side_effect = refuse_the_original
+        with caplog.at_level("INFO", logger=obs_mod.logger.name):
+            obs_mod.set_pose("aruka", "special_misty")
+
+        assert ("aruka 2", 21, True) in {call.args for call in client.set_scene_item_enabled.call_args_list}
+        assert "切替失敗" in caplog.text and "切替完了" not in caplog.text
+        obs_mod.set_pose("aruka", "neutral")
+        assert client.get_group_list.call_count == 2  # OBS で作り直したのかもしれないので、一覧も聞き直す
+
+    def test_refused_group_list_leaves_the_original(self):
+        """グループの一覧を断られたら、元のグループだけを替える。つなぎ直しもしない。"""
+        client = self._aruka_groups("aruka", "aruka 2")
+        client.get_group_list.side_effect = OBSSDKRequestError("API error")
+
+        obs_mod.set_pose("aruka", "special_misty")
+
+        assert {call.args[0] for call in client.set_scene_item_enabled.call_args_list} == {"aruka"}
+        assert obs_mod._connected is True
+
     def test_set_scene_item_enabled_failure_logged_not_raised(self):
         """set_scene_item_enabled が断られても例外を伝播させない。つなぎ直しもしない。"""
         client = _make_mock_client({

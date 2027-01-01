@@ -738,7 +738,7 @@ uv run --frozen --all-extras python -m lab_lounge.stream_record --day 2027-01-05
 - **フィラー** (`filler.py`) — 「えーっと」等のつなぎ発話を事前生成・キャッシュし、LLM 応答までの沈黙を埋める。VOICEPEAK キャラは emotion 付き。
 - **失敗のときの定型句と劣化の帯** (`filler.py`, `graph.py`, `degradation.py`) — LLM や TTS が失敗しても（課金切れ、429、拒否、出力の打ち切りなど）、API のエラー文や `None` を読み上げず、無音でターンを消さない。提供元が混雑を理由に長く待つよう求めても、60 秒を超える待ちには従わない。代わりにキャラの定型句（`data/filler_phrases/<slug>.txt` の `[degraded]` の節）を話す。定型句は前もって WAV を作っておけば合成せずに鳴る（`scripts/generate_filler_cache.py`）。ただし、話し手の声（irodori と VOICEVOX）だけが作れなかったときは、定型句を鳴らさず、決まった役が知らせる（下の「声が地上に届かないとき」）。失敗の連続は `system.degraded` として V2 の `/status` に赤い帯で出す。
 - **声の道の見張りと、不調の知らせ** (`voice_paths.py`, `voice_notices.py`) — irodori と VOICEVOX の声が届かないときに、決まった役が声で知らせ、画面にも残す（下の「声が地上に届かないとき」）。
-- **OBS 立ち絵連携** (`obs.py`) — OBS WebSocket でキャラの pose/emotion ソースを切り替え、発話タイミングと同期。途中で切れても声は待たせず、裏でつなぎ直す（「[OBS との接続が切れたとき](#obs-との接続が切れたとき)」）。
+- **OBS 立ち絵連携** (`obs.py`) — OBS WebSocket でキャラの pose/emotion ソースを切り替え、発話タイミングと同期。OBS で複製したグループ（`aruka 2` など）も一緒に替えるので、どの場面を映していてもよい。途中で切れても声は待たせず、裏でつなぎ直す（「[OBS との接続が切れたとき](#obs-との接続が切れたとき)」）。
 - **VAD（発話検知）** (`audio_io.py`) — WebRTC VAD（推奨、`aggressiveness` 0–3）または RMS 閾値方式。
 - **配信文脈** (`stream_context.py`) — 「今日の配信内容」を全キャラのシステムプロンプトに重ねる（下記参照）。協働の相手として答えるときも、同じ配信文脈と今日の日付が入る。
 

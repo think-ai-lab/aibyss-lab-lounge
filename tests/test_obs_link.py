@@ -34,6 +34,7 @@ class FakeObs:
         silent: True の間、依頼に答えない (接続は保つ)
         loading: True の間、どの依頼も「まだ準備ができていない」と断る (起動の途中の OBS。接続は受け付ける)
         first_id: ソースの番号の始まり。起動し直した OBS で番号が変わるのをまねるために変える
+        groups: あるグループの名前。「mimi 2」は、mimi を複製したもの（中のソースの名前は同じ）
     """
 
     def __init__(self) -> None:
@@ -41,6 +42,7 @@ class FakeObs:
         self.silent = False
         self.loading = False
         self.first_id = 1
+        self.groups = ["mimi", "chisame"]
         self.pings = 0
         self._server = None
         self.port = 0
@@ -82,10 +84,12 @@ class FakeObs:
         if kind == "GetVersion":
             self.pings += 1
             return {"obsVersion": "32.0.0", "obsWebSocketVersion": "5.5.0", "rpcVersion": 1}
-        group = data["sceneName"]  # グループの一覧を頼むときも、項目の名前は sceneName
-        if group not in ("mimi", "chisame"):
+        if kind == "GetGroupList":
+            return {"groups": self.groups}
+        group = data["sceneName"]  # グループの中身を頼むときも、項目の名前は sceneName
+        if group not in self.groups:
             return None
-        names = [f"{group}_{pose}" for pose in _POSES]
+        names = [f"{group.split()[0]}_{pose}" for pose in _POSES]
         if kind == "GetGroupSceneItemList":
             return {"sceneItems": [
                 {"sourceName": name, "sceneItemId": self.first_id + index} for index, name in enumerate(names)
@@ -166,6 +170,19 @@ def test_sources_made_again_are_looked_up_again(fake, monkeypatch, sent):
     obs_mod.set_pose("mimi", "neutral")
     obs_mod.set_pose("mimi", "special_sulky")
     assert fake.shown["mimi"] == {"mimi_special_sulky"} and sent == []
+
+
+def test_a_group_copied_while_obs_was_closed_follows(fake, monkeypatch, sent):
+    """複製したグループ（「mimi 2」）の立ち絵も、一緒に替わる。つなぎ直したときは、グループの一覧も聞き直す。"""
+    _connect(monkeypatch, fake.port)
+    obs_mod.set_pose("mimi", "happy")
+    fake.quit()
+    _until(lambda: not obs_mod._connected, "切断に気づかない")
+    fake.groups.append("mimi 2")
+    fake.start()
+    _until(lambda: fake.shown.get("mimi 2") == {"mimi_happy"}, "写しの立ち絵が戻らない")
+    obs_mod.set_pose("mimi", "sad")
+    assert fake.shown == {"mimi": {"mimi_sad"}, "mimi 2": {"mimi_sad"}}
 
 
 def test_silent_obs_does_not_hold_the_voice(fake, monkeypatch, sent):

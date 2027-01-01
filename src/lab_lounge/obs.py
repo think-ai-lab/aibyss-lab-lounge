@@ -41,6 +41,8 @@ obs.py — OBS WebSocket クライアント（立ち絵切り替え用）
 
   ※ OBS WebSocket API では Group は内部的に "Scene" として扱われるため、
      API 呼び出し時の scene_name にはキャラクター slug（グループ名）を渡す。
+  ※ OBS でグループを複製すると、「aruka 2」のように番号の付いた写しができる（中のソースの名前は同じ）。
+     どの場面に置いても替わるように、元と写しの全部を替える。
   ※ 各キャラの利用可能 pose 集合は system_prompts/system_*.txt が真実源。
      LLM が pose を出力する範囲は system_prompt のスキーマで縛られているため、
      VALID_POSES は全キャラの和集合をフラットに保持する（キャラ違反は
@@ -62,6 +64,7 @@ obs.py — OBS WebSocket クライアント（立ち絵切り替え用）
 import functools
 import logging
 import os
+import re
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -117,6 +120,8 @@ _item_id_cache: dict[tuple[str, str], int] = {}
 # OBS 側にソースが動的に追加されることは想定しない。動的追加時は disconnect_obs()
 # でクリアできる。つなぎ直したときと、番号を断られたとき (OBS でソースを作り直した) は、調べ直すために消す。
 _loaded_groups: set[str] = set()
+# OBS にあるグループの名前の一覧 (GetGroupList)。None なら、まだ聞いていない。上の 2 つと同じときに消す。
+_group_names: list[str] | None = None
 
 # やり取りのスレッドとの受け渡し。下の 4 つと、起動の後の _client / _connected の書き換えは、_cond で守る。
 _cond = threading.Condition()
@@ -310,7 +315,7 @@ def _reconnect(stop: threading.Event) -> bool:
     Returns:
         つながったか
     """
-    global _client, _connected
+    global _client, _connected, _group_names
     client = None
     try:
         with _quiet_library():
@@ -325,9 +330,10 @@ def _reconnect(stop: threading.Event) -> bool:
         stopped = stop.is_set()
         if not stopped:
             _client, _connected = client, True
-            # OBS が起動し直していると、ソースの番号が変わっていることがある
+            # OBS が起動し直していると、ソースの番号や、写しのグループが変わっていることがある
             _item_id_cache.clear()
             _loaded_groups.clear()
+            _group_names = None
             _unsent[:] = _wanted
     if stopped:
         _close(client)
@@ -422,7 +428,9 @@ def _ensure_group_loaded(group_name: str) -> None:
 
 
 def _forget_group(group_name: str) -> None:
-    """覚えた番号を捨て、次に使うときに調べ直す。"""
+    """覚えた番号と、グループの一覧を捨て、次に使うときに調べ直す。"""
+    global _group_names
+    _group_names = None
     _loaded_groups.discard(group_name)
     for key in [key for key in _item_id_cache if key[0] == group_name]:
         del _item_id_cache[key]
@@ -442,12 +450,36 @@ def _get_item_id(group_name: str, source_name: str) -> int | None:
     return _item_id_cache.get((group_name, source_name))
 
 
+def _groups_of(character_slug: str) -> list[str]:
+    """
+    キャラクターの立ち絵が入っているグループの名前を、元（slug と同じ名前）、写し（「aruka 2」など）の順に返す。
+
+    WHY 写しも: OBS でグループを複製すると、番号の付いた別のグループになり、中のソースの名前は元と同じまま残る。
+        元だけを替えると、写しを映している場面では立ち絵が替わらない。それでも OBS は成功と答えるので、ログでは
+        気づけない。
+
+    Raises:
+        Exception: OBS が答えなかった (型は切れ方による)
+    """
+    global _group_names
+    if _group_names is None:
+        try:
+            names = getattr(_client.get_group_list(), "groups", None)
+        except Exception as exc:  # noqa: BLE001
+            if not _is_refusal(exc):
+                raise
+            names = None  # 一覧を断られたら、元のグループだけを替える
+        _group_names = names if isinstance(names, list) else []
+    copy = re.compile(rf"{re.escape(character_slug)} \d+")
+    return [character_slug, *(name for name in _group_names if copy.fullmatch(name))]
+
+
 def set_pose(character_slug: str, pose: str) -> None:
     """
     指定キャラクターの立ち絵を pose に切り替える。
 
     同キャラクターの他 pose ソースは非表示にし、target のみ表示する。
-    OBS Group 構成前提: グループ名 = キャラクター slug。
+    OBS Group 構成前提: グループ名 = キャラクター slug（写しのグループがあれば、それも替える）。
     未知 pose 値は "neutral" にフォールバック。例外は外へ出さない。
 
     送るのは裏のスレッドで、ここでは替わるのを最大 _APPLY_WAIT_SEC だけ待つ。間に合わなくても、依頼は残る。
@@ -497,18 +529,31 @@ def _apply_pose(character_slug: str, pose: str) -> None:
     Raises:
         Exception: OBS が答えなかった (型は切れ方による)。ソースが無い・断られたときは、ログだけで続ける
     """
-    # グループ名 = キャラクター slug として API を呼ぶ
+    # グループの名前を、場面の名前として API に渡す
     # (OBS WebSocket API v5 では Group が Scene として扱われるため)
-    group_name = character_slug
     target_name = f"{character_slug}_{pose}"
 
     # ターゲットソース存在確認
-    target_id = _get_item_id(group_name, target_name)
-    if target_id is None:
+    groups = [name for name in _groups_of(character_slug) if _get_item_id(name, target_name) is not None]
+    if not groups:
         logger.info("OBS pose 切替スキップ: %s_%s が存在しません", character_slug, pose)
         return
 
-    # 同キャラクターの全 pose ソースを enabled=(p == pose) に設定
+    # WHY 全部を試してから見る: 1 つのグループで断られても、ほかのグループは替える
+    if all([_show_only(name, character_slug, pose) for name in groups]):
+        several = f" (グループ {len(groups)} つ)" if len(groups) > 1 else ""
+        logger.info("OBS pose 切替完了: %s → %s%s", character_slug, pose, several)
+
+
+def _show_only(group_name: str, character_slug: str, pose: str) -> bool:
+    """1 つのグループの中で、pose のソースだけを表示し、同じキャラクターのほかの pose を隠す。
+
+    Returns:
+        替えられたか。OBS に断られたら、ログに残して False
+
+    Raises:
+        Exception: OBS が答えなかった (型は切れ方による)
+    """
     for p in VALID_POSES:
         source_name = f"{character_slug}_{p}"
         item_id = _get_item_id(group_name, source_name)
@@ -523,9 +568,8 @@ def _apply_pose(character_slug: str, pose: str) -> None:
             logger.warning("%s 切替失敗: %s", source_name, exc)
             # OBS でソースを作り直すと、番号が変わる。次に頼まれたときに、調べ直す
             _forget_group(group_name)
-            return
-
-    logger.info("OBS pose 切替完了: %s → %s", character_slug, pose)
+            return False
+    return True
 
 
 def _clear_state() -> Any:
@@ -534,7 +578,7 @@ def _clear_state() -> Any:
     Returns:
         手放した接続（無ければ None）。閉じるのは、呼ぶ側
     """
-    global _client, _connected, _connect, _init_attempted, _asked, _handled
+    global _client, _connected, _connect, _init_attempted, _asked, _handled, _group_names
     # WHY 先に止める: 止めた後は、裏のスレッドが新しい接続を _client へ入れない。その前に読むと、入れ違いで閉じ残る
     _stop_worker()
     with _cond:
@@ -544,6 +588,7 @@ def _clear_state() -> Any:
         _init_attempted = False
         _item_id_cache.clear()
         _loaded_groups.clear()
+        _group_names = None
         _wanted.clear()
         _unsent.clear()
         _asked = _handled = 0
